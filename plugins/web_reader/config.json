@@ -1,6 +1,7 @@
 {
   "name": "网页解析",
   "trigger": "web_reader",
+  "library": true,
   "llm_command": "web_reader",
   "aliases": [
     "网页解析",

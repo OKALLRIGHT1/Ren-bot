@@ -28,10 +28,9 @@ try:
     )
 except Exception:
     ROUTE_TASK_OPTIONS = [
-        ("default", "闲聊", "主回复", ("chat",), True),
-        ("tool_reasoning", "推理", "工具规划；空则用闲聊", ("chat",), True),
-        ("summary", "总结", "摘要压缩；空则用闲聊", ("chat",), True),
-        ("vision", "识图", "聊天模型不能看图时用来描述图片", ("vision",), False),
+        ("default", "主对话", "日常陪聊与原生工具调用", ("chat",), True),
+        ("summary", "轻量 / 后台", "心跳、看门人、记忆反刍与摘要；空则用主对话", ("chat",), True),
+        ("vision", "识图", "主对话模型不能看图时用来描述图片", ("vision",), False),
         ("web_search", "联网搜索", "搜索插件", ("web_search", "chat"), False),
         ("image_gen", "画图", "文生图和图生图共用；带参考图时走图生图接口", ("image_gen",), False),
     ]
@@ -85,7 +84,7 @@ class LlmSettingsPage(QtWidgets.QWidget):
         title_wrap.setSpacing(2)
         title_wrap.addWidget(QtWidgets.QLabel("聊天模型", objectName="header"))
         page_hint = QtWidgets.QLabel(
-            "标签是模型能力。闲聊、推理、总结没单独配就共用闲聊；聊天模型勾了视觉，发图和屏幕吐槽会直接给它看。"
+            "标签是模型能力。路由已精简为 5 项：主对话承担聊天与工具调用，轻量/后台承担心跳、看门人与记忆反刍（空则共用主对话）；主对话模型勾了视觉可直接看图。"
         )
         page_hint.setStyleSheet("color:#6B7280;")
         page_hint.setWordWrap(True)
@@ -143,10 +142,10 @@ class LlmSettingsPage(QtWidgets.QWidget):
         header.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeMode.Fixed)
-        self.llm_table.setColumnWidth(0, 110)
-        self.llm_table.setColumnWidth(2, 76)
-        self.llm_table.setColumnWidth(3, 120)
-        self.llm_table.setColumnWidth(5, 124)
+        self.llm_table.setColumnWidth(0, 104)
+        self.llm_table.setColumnWidth(2, 72)
+        self.llm_table.setColumnWidth(3, 88)
+        self.llm_table.setColumnWidth(5, 112)
         # 省略号从尾部截断：保留开头最可辨认的部分
         # （如 “gemini-3-fla…” / “https://api.tomo…”），不再用中间省略。
         self.llm_table.setTextElideMode(QtCore.Qt.TextElideMode.ElideRight)
@@ -160,7 +159,8 @@ class LlmSettingsPage(QtWidgets.QWidget):
         self.llm_table.setShowGrid(False)
         self.llm_table.setAlternatingRowColors(True)
         self.llm_table.verticalHeader().setVisible(False)
-        self.llm_table.setMinimumHeight(160)
+        self.llm_table.setMinimumWidth(0)
+        self.llm_table.setMinimumHeight(200)
         self.llm_table.verticalHeader().setDefaultSectionSize(34)
         model_layout.addWidget(self.llm_table)
         body_layout.addWidget(model_card)
@@ -188,30 +188,38 @@ class LlmSettingsPage(QtWidgets.QWidget):
         for index, (task, label, desc, _purposes, _allow) in enumerate(ROUTE_TASK_OPTIONS):
             row_card = QtWidgets.QFrame()
             row_card.setObjectName("launchCard")
+            row_card.setMinimumWidth(0)
+            row_card.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Preferred,
+            )
             row_layout = QtWidgets.QVBoxLayout(row_card)
-            row_layout.setContentsMargins(8, 6, 8, 6)
-            row_layout.setSpacing(3)
+            row_layout.setContentsMargins(10, 8, 10, 8)
+            row_layout.setSpacing(4)
 
-            head = QtWidgets.QHBoxLayout()
-            head.setSpacing(6)
             title = QtWidgets.QLabel(label)
             title.setObjectName("launchTitle")
             title.setStyleSheet("font-size: 13px; font-weight: 700;")
             desc_label = QtWidgets.QLabel(desc)
             desc_label.setObjectName("launchDesc")
             desc_label.setStyleSheet("color: #6B7280; font-size: 11px;")
+            desc_label.setWordWrap(True)
+            desc_label.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Ignored,
+                QtWidgets.QSizePolicy.Policy.Preferred,
+            )
             desc_label.setToolTip(desc)
             self.router_desc_ui[task] = desc_label
-            head.addWidget(title)
-            head.addWidget(desc_label, 1)
-            row_layout.addLayout(head)
+            row_layout.addWidget(title)
+            row_layout.addWidget(desc_label)
 
             line_wrap = QtWidgets.QHBoxLayout()
-            line_wrap.setContentsMargins(0, 0, 0, 0)
+            line_wrap.setContentsMargins(0, 2, 0, 0)
             line_wrap.setSpacing(6)
             line = QtWidgets.QLineEdit()
             line.setReadOnly(True)
             line.setPlaceholderText("未配置")
+            line.setMinimumWidth(0)
             line.setFixedHeight(28)
             line.setStyleSheet("background:#f3f4f6; font-size: 11px; padding: 2px 6px;")
             self.router_ui[task] = line
@@ -227,7 +235,14 @@ class LlmSettingsPage(QtWidgets.QWidget):
         route_layout.addLayout(route_grid)
         body_layout.addWidget(route_card)
         body_layout.addStretch(1)
-        layout.addWidget(wrap_in_scroll_area(body), 1)
+        body.setMinimumWidth(0)
+        layout.addWidget(
+            wrap_in_scroll_area(
+                body,
+                horizontal=QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
+            ),
+            1,
+        )
 
         llm_action_bar = QtWidgets.QFrame()
         llm_action_bar.setObjectName("settingsActionBar")

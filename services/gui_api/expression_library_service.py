@@ -271,7 +271,7 @@ class ExpressionLibraryGuiService:
         if self._update_runtime is None:
             return {"ok": False, "error": "runtime_store_unavailable"}
         try:
-            self._update_runtime(patch)
+            self._update_runtime({key: patch[key] for key in RUNTIME_KEYS if key in body})
         except Exception as exc:
             return {"ok": False, "error": str(exc) or "save_failed"}
         return {"ok": True, "data": self._runtime_settings()}

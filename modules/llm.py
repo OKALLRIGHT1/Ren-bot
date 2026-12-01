@@ -268,6 +268,14 @@ def _record_metric(entry: dict):
         _METRICS.append(entry)
         if len(_METRICS) > _MAX_METRICS:
             del _METRICS[: len(_METRICS) - _MAX_METRICS]
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        from core.llm.usage_store import get_token_usage_store
+
+        get_token_usage_store().record_metric_entry(entry)
+    except Exception:
+        pass
 
 
 def _warn_caller_task_check(check, *, prefix: str, trace: str = "") -> None:
@@ -575,29 +583,16 @@ def _openai_default_headers() -> dict:
     }
 
 
-def _openai_sync_http_client(timeout_sec: float):
-    import httpx
+def _openai_sync_http_client(timeout_sec: float, base_url: str = ""):
+    from core.llm.pool import get_sync_http_client
 
-    return httpx.Client(
-        timeout=float(timeout_sec),
-        headers=_openai_default_headers(),
-        event_hooks={"request": [_drop_sdk_fingerprint_headers]},
-        trust_env=False,
-    )
+    return get_sync_http_client(base_url=base_url, timeout_sec=float(timeout_sec))
 
 
-def _openai_async_http_client(timeout_sec: float):
-    import httpx
+def _openai_async_http_client(timeout_sec: float, base_url: str = ""):
+    from core.llm.pool import get_async_http_client
 
-    async def _hook(request):
-        _drop_sdk_fingerprint_headers(request)
-
-    return httpx.AsyncClient(
-        timeout=float(timeout_sec),
-        headers=_openai_default_headers(),
-        event_hooks={"request": [_hook]},
-        trust_env=False,
-    )
+    return get_async_http_client(base_url=base_url, timeout_sec=float(timeout_sec))
 
 
 def _build_openai_client(*, api_key, base_url, timeout_sec: float):
@@ -606,11 +601,19 @@ def _build_openai_client(*, api_key, base_url, timeout_sec: float):
         "base_url": base_url,
         "default_headers": _openai_default_headers(),
     }
+    used_pool = False
     try:
-        kwargs["http_client"] = _openai_sync_http_client(timeout_sec)
+        kwargs["http_client"] = _openai_sync_http_client(timeout_sec, str(base_url or ""))
+        used_pool = True
     except Exception:
         pass
-    return OpenAI(**kwargs)
+    client = OpenAI(**kwargs)
+    if used_pool:
+        try:
+            setattr(client, "_uses_shared_pool", True)
+        except Exception:
+            pass
+    return client
 
 
 def _build_async_openai_client(*, api_key, base_url, timeout_sec: float):
@@ -619,14 +622,24 @@ def _build_async_openai_client(*, api_key, base_url, timeout_sec: float):
         "base_url": base_url,
         "default_headers": _openai_default_headers(),
     }
+    used_pool = False
     try:
-        kwargs["http_client"] = _openai_async_http_client(timeout_sec)
+        kwargs["http_client"] = _openai_async_http_client(timeout_sec, str(base_url or ""))
+        used_pool = True
     except Exception:
         pass
-    return AsyncOpenAI(**kwargs)
+    client = AsyncOpenAI(**kwargs)
+    if used_pool:
+        try:
+            setattr(client, "_uses_shared_pool", True)
+        except Exception:
+            pass
+    return client
 
 
 def _close_openai_client(client) -> None:
+    if getattr(client, "_uses_shared_pool", False):
+        return
     closer = getattr(client, "close", None)
     if not callable(closer):
         return
@@ -637,6 +650,8 @@ def _close_openai_client(client) -> None:
 
 
 async def _aclose_openai_client(client) -> None:
+    if getattr(client, "_uses_shared_pool", False):
+        return
     closer = getattr(client, "close", None)
     if not callable(closer):
         return
@@ -979,146 +994,27 @@ async def chat_with_ai_stream(
     caller: str = "",
     request_id: str = "",
     call_metadata: dict = None,
+    *,
+    cancel_event=None,
 ) -> AsyncGenerator[str, None]:
-    caller = caller or "unknown"
-    request_id = request_id or uuid.uuid4().hex[:8]
-    check = check_caller_task(caller, task_type)
-    _warn_caller_task_check(check, prefix="[LLM Stream]")
-    model_keys = _task_model_keys(task_type)
-    if not model_keys:
-        yield "（配置错误：无可用模型）"
-        return
+    from core.llm.client import get_async_model_client
+    from core.llm.types import ModelRequest
 
-    preferred_model = None if LLM_ROUTER_STRICT_ORDER else get_preferred_model(task_type)
-    if preferred_model and preferred_model in model_keys:
-        model_keys = [preferred_model] + [m for m in model_keys if m != preferred_model]
-
-    for idx, key in enumerate(model_keys, 1):
-        remaining = _model_cooldown_remaining(key)
-        if remaining > 0:
-            _trace_log(
-                f"[LLM Stream] 跳过冷却模型 model={key} remaining={remaining:.1f}s"
-            )
-            continue
-        config = MODELS.get(key)
-        if not config:
-            continue
-        config = _resolve_model_config(config)
-
-        print(f"[LLM Stream] 尝试 {idx}/{len(model_keys)}: {key}")
-        yielded_any = False
-        t0 = time.time()
-        attempts = _build_attempt_order(config, key)
-        preferred = get_preferred_transport(key)
-        print(
-            f"[LLM Stream] 传输顺序 model={key}: {attempts} preferred={preferred or '-'}"
-        )
-
-        for method_idx, method in enumerate(attempts):
-            try:
-                if method == "openai":
-                    client = _build_async_openai_client(
-                        api_key=config["api_key"],
-                        base_url=config["base_url"],
-                        timeout_sec=20,
-                    )
-                    try:
-                        response = await client.chat.completions.create(
-                            model=config["model"],
-                            messages=messages_context,
-                            stream=True,
-                            timeout=20,
-                            stream_options={"include_usage": True},
-                        )
-                        stream_usage = None
-                        async for chunk in response:
-                            choices = getattr(chunk, "choices", None)
-                            if choices:
-                                delta = getattr(choices[0], "delta", None)
-                                content = getattr(delta, "content", None) if delta else None
-                                if content:
-                                    yielded_any = True
-                                    yield content
-                            # final chunk carries usage with empty choices
-                            cu = getattr(chunk, "usage", None)
-                            if cu is not None:
-                                stream_usage = cu
-                    finally:
-                        await _aclose_openai_client(client)
-                elif method == "openai_responses":
-                    text = _chat_with_openai_responses(
-                        messages_context, config, timeout=20
-                    )
-                    if text:
-                        yielded_any = True
-                        yield text
-                elif method == "gemini_native":
-                    text = _chat_with_gemini_native(
-                        messages_context, config, timeout=20
-                    )
-                    if text:
-                        yielded_any = True
-                        yield text
-                else:
-                    raise RuntimeError(f"unsupported transport: {method}")
-
-                _clear_model_cooldown(key, summary="模型调用恢复")
-                record_success(key, method)
-                record_task_model_success(task_type, key)
-                _record_metric(
-                    {
-                        "ts": time.time(),
-                        "mode": "stream",
-                        "task_type": task_type,
-                        "model_key": key,
-                        "transport": method,
-                        "success": True,
-                        "duration_ms": int((time.time() - t0) * 1000),
-                        "error": "",
-                        "request_id": request_id,
-                    }
-                )
-                # --- snapshot: extract usage and feed back to RequestContext ---
-                usage = extract_usage(
-                    {"usage": stream_usage} if stream_usage else None, method
-                )
-                req_ctx = (
-                    call_metadata.get("_request_context")
-                    if isinstance(call_metadata, dict)
-                    else None
-                )
-                if req_ctx is not None:
-                    req_ctx.record_usage(usage)
-                return
-            except Exception as e:
-                safe_error = redact_sensitive_text(e)
-                record_failure(key, method, safe_error)
-                print(f"[LLM Stream] 失败: {safe_error} (model={key}, transport={method})")
-                _record_metric(
-                    {
-                        "ts": time.time(),
-                        "mode": "stream",
-                        "task_type": task_type,
-                        "model_key": key,
-                        "transport": method,
-                        "success": False,
-                        "duration_ms": int((time.time() - t0) * 1000),
-                        "error": safe_error[:300],
-                        "request_id": request_id,
-                    }
-                )
-                cooldown_delay = _start_model_cooldown(
-                    key,
-                    e,
-                    all_transports_failed=method_idx >= len(attempts) - 1,
-                )
-                if yielded_any:
-                    return
-                if cooldown_delay is not None:
-                    break
-                continue
-
-    yield "（所有模型连接失败，请检查网络或 Key）"
+    client = get_async_model_client()
+    req = ModelRequest(
+        messages=list(messages_context or []),
+        task_type=task_type,
+        caller=caller or "unknown",
+        request_id=request_id,
+        timeout_sec=25.0,
+        call_metadata=call_metadata,
+        cancel_event=cancel_event,
+    )
+    async for evt in client.astream(req):
+        if evt.kind == "text_delta" and evt.text:
+            yield evt.text
+        elif evt.kind == "error" and evt.error:
+            yield evt.error
 
 
 def _openai_chat_create(client, create_kwargs):
@@ -1294,6 +1190,8 @@ def chat_complete(
                 _clear_model_cooldown(key, summary="模型调用恢复")
                 record_success(key, method)
                 record_task_model_success(task_type, key)
+                # --- snapshot: extract usage and persist with metric ---
+                usage = extract_usage(response, method)
                 _record_metric(
                     {
                         "ts": time.time(),
@@ -1301,15 +1199,19 @@ def chat_complete(
                         "task_type": task_type,
                         "caller": caller,
                         "model_key": key,
+                        "model_name": str(config.get("model") or ""),
                         "transport": method,
                         "success": True,
                         "duration_ms": int((time.time() - t0) * 1000),
+                        "prompt_tokens": (usage or {}).get("prompt_tokens") or 0,
+                        "cached_tokens": (usage or {}).get("cached_tokens") or 0,
+                        "reasoning_tokens": (usage or {}).get("reasoning_tokens") or 0,
+                        "completion_tokens": (usage or {}).get("completion_tokens") or 0,
+                        "total_tokens": (usage or {}).get("total_tokens") or 0,
                         "error": "",
                         "request_id": request_id,
                     }
                 )
-                # --- snapshot: extract usage and feed back to RequestContext ---
-                usage = extract_usage(response, method)
                 req_ctx = (
                     call_metadata.get("_request_context")
                     if isinstance(call_metadata, dict)
@@ -1387,3 +1289,63 @@ def chat_with_ai(
         max_tokens=max_tokens,
     )
     return result.text
+
+
+async def acomplete(
+    messages_context,
+    task_type="default",
+    caller: str = "",
+    request_id: str = "",
+    timeout_sec: float = 30,
+    model_keys_override=None,
+    call_metadata=None,
+    max_tokens=None,
+    tools=None,
+    tool_choice="auto",
+    cancel_event=None,
+) -> ChatCompletionResult:
+    from core.llm.client import get_async_model_client
+    from core.llm.types import ModelRequest
+
+    legacy_shim = os.environ.get("TOOL_INVOCATION_MODE", "").strip().lower() == "cmd"
+    client = get_async_model_client(allow_legacy_cmd_shim=legacy_shim)
+    return await client.acomplete(
+        ModelRequest(
+            messages=list(messages_context or []),
+            task_type=task_type,
+            caller=caller or "unknown",
+            request_id=request_id,
+            timeout_sec=float(timeout_sec),
+            max_tokens=max_tokens,
+            tools=tools,
+            tool_choice=tool_choice,
+            model_keys_override=model_keys_override,
+            call_metadata=call_metadata,
+            cancel_event=cancel_event,
+        )
+    )
+
+
+async def achat_with_ai(
+    messages_context,
+    task_type="default",
+    caller: str = "",
+    request_id: str = "",
+    timeout_sec: float = 30,
+    model_keys_override=None,
+    call_metadata=None,
+    max_tokens=None,
+    cancel_event=None,
+) -> str:
+    res = await acomplete(
+        messages_context,
+        task_type=task_type,
+        caller=caller,
+        request_id=request_id,
+        timeout_sec=timeout_sec,
+        model_keys_override=model_keys_override,
+        call_metadata=call_metadata,
+        max_tokens=max_tokens,
+        cancel_event=cancel_event,
+    )
+    return res.text

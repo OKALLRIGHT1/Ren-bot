@@ -1,0 +1,1168 @@
+/* ==========================================================================
+   Physical Paper Notebook resting on a Theme-Lit Study Desk
+   + Floating Electronic Console HUD Strip (matches WebUI 4 themes)
+   ========================================================================== */
+
+.maigo-diary-desk {
+  /* Study desk ambient tokens (Midnight Aurora default) */
+  --nb-desk-bg: #0c1422;
+  --nb-desk-photo-opacity: 0.42;
+  --nb-desk-photo-filter: saturate(0.45) brightness(0.55) contrast(1.06);
+  --nb-desk-tint: rgba(56, 189, 248, 0.14);
+  --nb-lamp-beam: rgba(255, 232, 192, 0.24);
+  --nb-lamp-ambient: rgba(56, 189, 248, 0.12);
+
+  /* Physical paper tokens — ALWAYS REAL PAPER (cozy low-glare reading parchment) */
+  --nb-paper-l-top: #f2ece0;
+  --nb-paper-l-mid: #ece4d5;
+  --nb-paper-l-bot: #e3dac8;
+  --nb-paper-r-top: #eee7da;
+  --nb-paper-r-bot: #e1d7c4;
+  --nb-paper-fiber-opacity: 0.42;
+  --nb-paper-warm-veil: rgba(15, 23, 42, 0.04);
+
+  /* Physical ink & ruled lines (authentic fountain pen + cyan rules) */
+  --nb-ink: #243040;
+  --nb-ink-soft: #435061;
+  --nb-ink-faint: #7b8696;
+  --nb-title: #225c75;
+  --nb-line-soft: rgba(82, 146, 170, 0.27);
+  --nb-margin-red: rgba(196, 108, 104, 0.44);
+  --nb-head-border: rgba(110, 134, 150, 0.24);
+
+  /* Translucent paper slips on ruled sheet */
+  --nb-card-bg: linear-gradient(180deg, rgba(255, 253, 248, 0.62), rgba(246, 239, 226, 0.46));
+  --nb-card-hover: linear-gradient(180deg, rgba(255, 254, 250, 0.86), rgba(249, 243, 232, 0.72));
+  --nb-card-selected: linear-gradient(180deg, rgba(255, 254, 250, 0.94), rgba(238, 246, 249, 0.84));
+  --nb-card-border: rgba(86, 68, 46, 0.14);
+  --nb-card-hover-border: rgba(34, 92, 117, 0.42);
+  --nb-card-inset: rgba(255, 255, 255, 0.52);
+
+  --nb-margin-box-bg: rgba(255, 252, 245, 0.64);
+  --nb-margin-box-border: rgba(86, 116, 132, 0.28);
+  --nb-tag-bg: rgba(34, 92, 117, 0.1);
+  --nb-tag-fg: #225c75;
+  --nb-tag-border: rgba(34, 92, 117, 0.22);
+
+  --nb-pill-bg: rgba(252, 248, 240, 0.92);
+  --nb-pill-border: rgba(80, 62, 42, 0.16);
+  --nb-pill-fg: #435061;
+  --nb-pill-hover-bg: rgba(34, 92, 117, 0.11);
+  --nb-pill-hover-fg: #225c75;
+
+  --nb-ink-btn-bg: rgba(34, 92, 117, 0.09);
+  --nb-ink-btn-fg: #225c75;
+  --nb-ink-btn-border: rgba(34, 92, 117, 0.26);
+  --nb-ink-btn-primary-bg: #225c75;
+  --nb-ink-btn-primary-fg: #f8f5ee;
+
+  --nb-font-serif: "Shippori Mincho", "Noto Serif SC", "Songti SC", Georgia, serif;
+  --nb-font-hand: "Klee One", "KaiTi", "STKaiti", "Noto Serif SC", serif;
+  --nb-line-height: 1.92rem;
+
+  position: relative;
+  flex: 1 1 auto;
+  min-height: calc(100vh - 57px);
+  display: flex;
+  flex-direction: column;
+  padding: 0.9rem 1rem 1.25rem;
+  background-color: var(--nb-desk-bg);
+  color: var(--nb-ink);
+  overflow-x: hidden;
+  transition: background-color 0.5s ease;
+}
+
+.maigo-diary-desk.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  min-height: 100vh;
+  overflow-y: auto;
+  padding: 1.2rem 1.25rem 1.5rem;
+}
+
+/* ==================== Theme Study Desk Lighting + Paper Tint ==================== */
+/* Sakura Daylight: sunlit sakura-wood desk + bright ivory-blush paper */
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="sakura"] {
+  --nb-desk-bg: #e7d5e0;
+  --nb-desk-photo-opacity: 0.24;
+  --nb-desk-photo-filter: sepia(0.32) saturate(0.6) brightness(1.42);
+  --nb-desk-tint: rgba(244, 114, 182, 0.14);
+  --nb-lamp-beam: rgba(255, 245, 250, 0.65);
+  --nb-lamp-ambient: rgba(244, 114, 182, 0.14);
+
+  --nb-paper-l-top: #fdf9f5;
+  --nb-paper-l-mid: #f9f2ec;
+  --nb-paper-l-bot: #f2e8e0;
+  --nb-paper-r-top: #faf3ed;
+  --nb-paper-r-bot: #efe4dc;
+  --nb-paper-warm-veil: transparent;
+
+  --nb-ink: #2c2434;
+  --nb-ink-soft: #4e4459;
+  --nb-title: #a82c68;
+  --nb-line-soft: rgba(164, 124, 152, 0.25);
+  --nb-margin-red: rgba(219, 86, 138, 0.42);
+  --nb-card-hover-border: rgba(168, 44, 104, 0.38);
+  --nb-tag-bg: rgba(168, 44, 104, 0.09);
+  --nb-tag-fg: #a82c68;
+  --nb-tag-border: rgba(168, 44, 104, 0.22);
+  --nb-ink-btn-bg: rgba(168, 44, 104, 0.09);
+  --nb-ink-btn-fg: #a82c68;
+  --nb-ink-btn-border: rgba(168, 44, 104, 0.24);
+  --nb-ink-btn-primary-bg: #be2d72;
+}
+
+/* Suzu Velvet: mahogany-plum night desk + warm vintage cream paper */
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="velvet"] {
+  --nb-desk-bg: #1a1020;
+  --nb-desk-photo-opacity: 0.46;
+  --nb-desk-photo-filter: saturate(0.55) hue-rotate(-24deg) brightness(0.52);
+  --nb-desk-tint: rgba(232, 121, 249, 0.12);
+  --nb-lamp-beam: rgba(255, 214, 170, 0.26);
+  --nb-lamp-ambient: rgba(244, 114, 182, 0.12);
+
+  --nb-paper-l-top: #f4ece0;
+  --nb-paper-l-mid: #ede4d5;
+  --nb-paper-l-bot: #e4d8c6;
+  --nb-paper-r-top: #efe6d8;
+  --nb-paper-r-bot: #e2d5c3;
+  --nb-paper-warm-veil: rgba(36, 18, 44, 0.035);
+
+  --nb-ink: #2e2433;
+  --nb-ink-soft: #4e4254;
+  --nb-title: #8b3260;
+  --nb-line-soft: rgba(140, 112, 146, 0.26);
+  --nb-margin-red: rgba(196, 98, 126, 0.44);
+  --nb-card-hover-border: rgba(139, 50, 96, 0.4);
+  --nb-tag-bg: rgba(139, 50, 96, 0.1);
+  --nb-tag-fg: #8b3260;
+  --nb-tag-border: rgba(139, 50, 96, 0.22);
+  --nb-ink-btn-bg: rgba(139, 50, 96, 0.09);
+  --nb-ink-btn-fg: #8b3260;
+  --nb-ink-btn-border: rgba(139, 50, 96, 0.24);
+  --nb-ink-btn-primary-bg: #8b3260;
+}
+
+/* Emerald Terminal: Banker's-Lamp green study desk + warm sage-ivory paper */
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="emerald"] {
+  --nb-desk-bg: #0b1914;
+  --nb-desk-photo-opacity: 0.44;
+  --nb-desk-photo-filter: saturate(0.48) hue-rotate(65deg) brightness(0.54);
+  --nb-desk-tint: rgba(16, 185, 129, 0.13);
+  --nb-lamp-beam: rgba(226, 250, 214, 0.22);
+  --nb-lamp-ambient: rgba(16, 185, 129, 0.12);
+
+  --nb-paper-l-top: #f0f1e5;
+  --nb-paper-l-mid: #e8ebd9;
+  --nb-paper-l-bot: #dee2cf;
+  --nb-paper-r-top: #eceee1;
+  --nb-paper-r-bot: #dce0cc;
+  --nb-paper-warm-veil: rgba(8, 28, 22, 0.03);
+
+  --nb-ink: #22302b;
+  --nb-ink-soft: #3f524b;
+  --nb-title: #1b6552;
+  --nb-line-soft: rgba(74, 138, 122, 0.26);
+  --nb-margin-red: rgba(190, 114, 96, 0.42);
+  --nb-card-hover-border: rgba(27, 101, 82, 0.42);
+  --nb-tag-bg: rgba(27, 101, 82, 0.1);
+  --nb-tag-fg: #1b6552;
+  --nb-tag-border: rgba(27, 101, 82, 0.22);
+  --nb-ink-btn-bg: rgba(27, 101, 82, 0.09);
+  --nb-ink-btn-fg: #1b6552;
+  --nb-ink-btn-border: rgba(27, 101, 82, 0.24);
+  --nb-ink-btn-primary-bg: #1b6552;
+}
+
+/* Classic Maigo Oak Wood Desk override */
+.maigo-diary-desk[data-desk-mode="oak"] {
+  --nb-desk-bg: #3b2414;
+  --nb-desk-photo-opacity: 0.92;
+  --nb-desk-photo-filter: none;
+  --nb-paper-l-top: #f7f2e8;
+  --nb-paper-l-mid: #f4efe4;
+  --nb-paper-l-bot: #ebe4d6;
+  --nb-paper-r-top: #f3eee3;
+  --nb-paper-r-bot: #ebe4d6;
+  --nb-paper-warm-veil: transparent;
+  --nb-title: #2c6670;
+  --nb-tag-fg: #2c6670;
+  --nb-ink-btn-fg: #2c6670;
+  --nb-ink-btn-primary-bg: #2c6670;
+}
+
+/* 4 Time-of-Day Desk Lamp Moods (cast subtle real lighting over the desk & paper) */
+.maigo-diary-desk[data-period="dawn"] {
+  --nb-lamp-beam: rgba(255, 198, 166, 0.28);
+  --nb-desk-tint: rgba(255, 178, 146, 0.14);
+}
+.maigo-diary-desk[data-period="day"] {
+  --nb-lamp-beam: rgba(255, 240, 205, 0.2);
+}
+.maigo-diary-desk[data-period="dusk"] {
+  --nb-lamp-beam: rgba(255, 162, 98, 0.26);
+  --nb-desk-tint: rgba(255, 128, 72, 0.14);
+}
+.maigo-diary-desk[data-period="night"] {
+  --nb-lamp-beam: rgba(255, 206, 134, 0.26);
+  --nb-paper-warm-veil: rgba(14, 18, 34, 0.06);
+}
+
+/* Desk background layers */
+.maigo-desk-photo {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background-image: url("/webui/assets/notebook/wood-desk-a.jpg");
+  background-size: cover;
+  background-position: center;
+  transform: scale(1.02);
+  opacity: var(--nb-desk-photo-opacity);
+  filter: var(--nb-desk-photo-filter);
+  transition: opacity 0.6s ease, filter 0.6s ease;
+  pointer-events: none;
+}
+
+.maigo-desk-light,
+.maigo-desk-shade,
+.maigo-desk-grain {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  transition: opacity 0.6s ease, background 0.6s ease;
+}
+
+.maigo-desk-light {
+  background:
+    radial-gradient(ellipse 62% 48% at 50% 8%, var(--nb-lamp-beam), transparent 72%),
+    radial-gradient(ellipse 46% 36% at 15% 85%, var(--nb-lamp-ambient), transparent 70%),
+    linear-gradient(180deg, var(--nb-desk-tint), transparent 50%);
+  mix-blend-mode: soft-light;
+}
+
+.maigo-desk-shade {
+  background:
+    radial-gradient(ellipse 92% 76% at 50% 45%, transparent 32%, rgba(0, 0, 0, 0.28) 100%),
+    linear-gradient(90deg, rgba(0, 0, 0, 0.16), transparent 16%, transparent 84%, rgba(0, 0, 0, 0.16));
+}
+
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="sakura"] .maigo-desk-shade {
+  background:
+    radial-gradient(ellipse 92% 76% at 50% 45%, transparent 45%, rgba(145, 95, 130, 0.14) 100%);
+}
+
+.maigo-desk-grain {
+  opacity: 0.1;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+  background-size: 160px 160px;
+  mix-blend-mode: soft-light;
+}
+
+/* ==================== Electronic Console HUD Bar (follows WebUI theme directly!) ==================== */
+.maigo-hud-bar {
+  position: relative;
+  z-index: 6;
+  width: 100%;
+  max-width: 1320px;
+  margin: 0 auto 0.85rem;
+  padding: 0.55rem 0.9rem;
+  border-radius: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  background: linear-gradient(180deg, var(--bg-card-top), var(--bg-card-bottom));
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-card);
+  color: var(--text-primary);
+  backdrop-filter: blur(14px);
+  flex-shrink: 0;
+}
+
+.maigo-hud__brand {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.maigo-hud__mark {
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.65rem;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+
+.maigo-hud__title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.maigo-hud__badge {
+  font-size: 0.62rem;
+  font-weight: 600;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  background: rgba(244, 232, 206, 0.22);
+  border: 1px solid rgba(214, 184, 132, 0.42);
+  color: var(--accent);
+}
+
+.maigo-hud__sub {
+  margin: 0.04rem 0 0;
+  font-size: 0.66rem;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.maigo-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  height: 1.9rem;
+  padding: 0 0.68rem;
+  border-radius: 0.65rem;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  background: var(--bg-soft);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.maigo-hud-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--accent-border);
+}
+
+.maigo-hud-btn--accent {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: var(--accent-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.maigo-hud-btn--accent:hover {
+  color: var(--accent-fg);
+  opacity: 0.92;
+}
+
+.maigo-hud-select {
+  height: 1.9rem;
+  padding: 0 0.6rem;
+  border-radius: 0.65rem;
+  font-size: 0.72rem;
+  color: var(--text-primary);
+  background: var(--bg-input);
+  border: 1px solid var(--border-color);
+  outline: none;
+  cursor: pointer;
+}
+
+.maigo-hud-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  height: 1.9rem;
+  padding: 0 0.65rem;
+  border-radius: 0.65rem;
+  background: var(--bg-input);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.maigo-hud-search input {
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: inherit;
+  font-size: 0.72rem;
+  width: 8.8rem;
+}
+
+.maigo-hud-search input::placeholder {
+  color: var(--text-muted);
+}
+
+/* Mobile ribbon strip */
+.maigo-mobile-tabs {
+  position: relative;
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.45rem;
+  margin: 0 auto 0.75rem;
+}
+
+.maigo-mobile-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.36rem 0.85rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  opacity: 0.84;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.maigo-mobile-tab.is-active {
+  opacity: 1;
+  transform: translateY(-1px);
+}
+
+/* ==================== Physical Open Paper Notebook Stage ==================== */
+.maigo-stage {
+  position: relative;
+  z-index: 3;
+  width: 100%;
+  max-width: 1320px;
+  margin: 0 auto;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.maigo-notebook {
+  position: relative;
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: 1fr;
+  min-height: 540px;
+  box-shadow:
+    0 26px 56px rgba(10, 5, 0, 0.42),
+    0 6px 16px rgba(10, 5, 0, 0.24);
+  margin-bottom: 0.7rem;
+}
+
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="sakura"] .maigo-notebook {
+  box-shadow:
+    0 22px 46px rgba(105, 58, 86, 0.2),
+    0 6px 14px rgba(105, 58, 86, 0.12);
+}
+
+.maigo-notebook::after {
+  content: "";
+  position: absolute;
+  left: 4%;
+  right: 4%;
+  bottom: -16px;
+  height: 24px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at center, rgba(0, 0, 0, 0.34), transparent 72%);
+  z-index: 0;
+  pointer-events: none;
+  filter: blur(3px);
+}
+
+/* Real 3D Book Block Thickness (layered paper-texture.jpg edges!) */
+.maigo-book-block {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.maigo-book-edge-left,
+.maigo-book-edge-right {
+  display: none;
+}
+
+.maigo-book-stack {
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  bottom: -10px;
+  height: 10px;
+  border-radius: 0 0 6px 6px;
+  background:
+    linear-gradient(180deg, rgba(40, 25, 10, 0.12), transparent 55%),
+    url("/webui/assets/notebook/paper-texture.jpg");
+  background-size: auto, 260px auto;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.4) inset,
+    0 7px 14px rgba(0, 0, 0, 0.22);
+  opacity: 0.94;
+}
+
+.maigo-book-stack::before,
+.maigo-book-stack::after {
+  content: "";
+  position: absolute;
+  left: 2.5%;
+  right: 2.5%;
+  height: 100%;
+  border-radius: inherit;
+  background: inherit;
+  background-size: inherit;
+  z-index: -1;
+}
+.maigo-book-stack::before {
+  bottom: -3px;
+  opacity: 0.58;
+}
+.maigo-book-stack::after {
+  bottom: -5px;
+  opacity: 0.32;
+}
+
+.maigo-gutter {
+  display: none;
+}
+
+.maigo-side-tabs {
+  display: none;
+}
+
+/* Maigo Ribbon Bookmark Colors */
+.maigo-tab--toc {
+  background: linear-gradient(90deg, #f4ebe0, #e2d2bf 55%, #c9b49a);
+  color: #4a3a2c;
+}
+.maigo-tab--read {
+  background: linear-gradient(90deg, #c8e8a8, #9fd46a);
+  color: #2a4a1c;
+}
+.maigo-tab--notes {
+  background: linear-gradient(90deg, #ffb6d0, #f472b6);
+  color: #5a1a38;
+}
+.maigo-tab--write {
+  background: linear-gradient(90deg, #d8c4f5, #b794e8);
+  color: #3b2760;
+}
+
+/* ==================== Physical Cotton-Paper Sheets ==================== */
+.maigo-sheet {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--nb-paper-l-mid);
+  background-image:
+    linear-gradient(var(--nb-paper-warm-veil), var(--nb-paper-warm-veil)),
+    radial-gradient(ellipse 120% 80% at 50% 0%, rgba(255, 255, 255, 0.34), transparent 55%),
+    radial-gradient(ellipse 80% 50% at 100% 100%, rgba(165, 135, 95, 0.1), transparent 50%),
+    linear-gradient(180deg, var(--nb-paper-l-top) 0%, var(--nb-paper-l-mid) 22%, var(--nb-paper-l-bot) 100%);
+  min-height: 460px;
+  overflow: hidden;
+  border-radius: 5px;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.55) inset,
+    0 -1px 0 rgba(110, 82, 46, 0.08) inset;
+}
+
+/* Real photographic paper-texture.jpg pure cotton paper fiber layer! */
+.maigo-sheet::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: var(--nb-paper-fiber-opacity);
+  background-image:
+    url("/webui/assets/notebook/paper-texture.jpg"),
+    url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.38'/%3E%3C/svg%3E");
+  background-size: 520px auto, 220px 220px;
+  background-repeat: repeat, repeat;
+  mix-blend-mode: multiply;
+}
+
+/* Subtle paper edge curl & warm vignette */
+.maigo-sheet::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.28),
+    inset 0 0 32px rgba(90, 68, 38, 0.06);
+}
+
+.maigo-sheet__head {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.68rem 1.35rem 0.34rem;
+  font-size: 0.68rem;
+  letter-spacing: 0.14em;
+  color: var(--nb-ink-faint);
+  border-bottom: 1px solid var(--nb-head-border);
+  flex-shrink: 0;
+}
+
+.maigo-sheet__head span {
+  min-width: 28%;
+  padding-bottom: 0.12rem;
+  border-bottom: 1px solid var(--nb-head-border);
+}
+
+.maigo-sheet__head span:last-child {
+  text-align: right;
+}
+
+/* Cyan Ruled Notebook Lines + Vintage Red Vertical Margin */
+.maigo-sheet__lines {
+  position: relative;
+  z-index: 2;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0.85rem 1.35rem 3.35rem 1.9rem;
+  background-image:
+    linear-gradient(
+      90deg,
+      transparent 0 1.25rem,
+      var(--nb-margin-red) 1.25rem,
+      var(--nb-margin-red) calc(1.25rem + 1px),
+      transparent calc(1.25rem + 1px)
+    ),
+    repeating-linear-gradient(
+      to bottom,
+      transparent 0,
+      transparent calc(var(--nb-line-height) - 1px),
+      var(--nb-line-soft) calc(var(--nb-line-height) - 1px),
+      var(--nb-line-soft) var(--nb-line-height)
+    );
+  background-position: 0 0, 0 0.15rem;
+  line-height: var(--nb-line-height);
+}
+
+/* Ink Typography */
+.maigo-running {
+  margin: 0;
+  font-size: 0.64rem;
+  letter-spacing: 0.22em;
+  color: var(--nb-ink-faint);
+  line-height: 1.5;
+}
+
+.maigo-title {
+  margin: 0.1rem 0 0;
+  font-family: var(--nb-font-serif);
+  font-weight: 600;
+  font-size: 1.26rem;
+  letter-spacing: 0.06em;
+  color: var(--nb-title);
+  line-height: 1.55;
+}
+
+.maigo-hand-para {
+  margin: 0 0 0.35rem;
+  font-family: var(--nb-font-hand);
+  font-size: 0.95rem;
+  color: var(--nb-ink-soft);
+  line-height: var(--nb-line-height);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.maigo-margin-box {
+  margin-top: 0.75rem;
+  padding: 0.68rem 0.9rem;
+  border: 1px solid var(--nb-margin-box-border);
+  border-radius: 0.5rem;
+  background: var(--nb-margin-box-bg);
+  line-height: 1.5;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.5) inset;
+}
+
+.maigo-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.52rem;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  line-height: 1.4;
+  background: var(--nb-tag-bg);
+  color: var(--nb-tag-fg);
+  border: 1px solid var(--nb-tag-border);
+}
+
+/* Equal-height TOC Directory Cards (translucent paper slips showing ruled lines!) */
+.maigo-toc-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-template-rows: repeat(var(--toc-rows, 6), minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.maigo-toc-card {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 2.7rem 1fr auto;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.45rem 0.7rem 0.45rem 0.55rem;
+  text-align: left;
+  color: var(--nb-ink);
+  border-radius: 0.72rem;
+  border: 1px solid var(--nb-card-border);
+  background: var(--nb-card-bg);
+  backdrop-filter: blur(4px);
+  box-shadow:
+    0 1px 0 var(--nb-card-inset) inset,
+    0 1px 4px rgba(40, 30, 18, 0.05);
+  transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+  cursor: pointer;
+  line-height: 1.32;
+}
+
+.maigo-toc-card:hover {
+  transform: translateY(-1px);
+  border-color: var(--nb-card-hover-border);
+  background: var(--nb-card-hover);
+  box-shadow:
+    0 1px 0 var(--nb-card-inset) inset,
+    0 4px 12px rgba(40, 30, 18, 0.1);
+}
+
+.maigo-toc-card.is-selected {
+  border-color: var(--nb-card-hover-border);
+  background: var(--nb-card-selected);
+}
+
+.maigo-toc-thumb {
+  width: 2.7rem;
+  height: 2.7rem;
+  border-radius: 0.58rem;
+  display: grid;
+  place-items: center;
+  color: #2f2a38;
+  font-size: 0.72rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.52);
+}
+
+.maigo-toc-thumb--0 { background: linear-gradient(145deg, rgba(239, 228, 207, 0.88), rgba(221, 205, 176, 0.82)); }
+.maigo-toc-thumb--1 { background: linear-gradient(145deg, rgba(247, 213, 228, 0.88), rgba(238, 184, 206, 0.82)); }
+.maigo-toc-thumb--2 { background: linear-gradient(145deg, rgba(201, 229, 245, 0.88), rgba(168, 210, 236, 0.82)); }
+.maigo-toc-thumb--3 { background: linear-gradient(145deg, rgba(215, 239, 176, 0.88), rgba(188, 222, 150, 0.82)); }
+.maigo-toc-thumb--4 { background: linear-gradient(145deg, rgba(216, 196, 245, 0.88), rgba(192, 166, 234, 0.82)); }
+.maigo-toc-thumb--5 { background: linear-gradient(145deg, rgba(255, 224, 138, 0.88), rgba(240, 198, 92, 0.82)); }
+
+/* Pastel Sticky Notes (ふせん) */
+.maigo-sticky-board {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem 0.8rem;
+  margin-top: 0.45rem;
+  line-height: 1.45;
+}
+
+.maigo-sticky {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  gap: 0.35rem;
+  padding: 1rem 0.9rem;
+  min-height: 7.5rem;
+  color: #362f3e;
+  border-radius: 14px;
+  border: 1px solid rgba(70, 55, 40, 0.08);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.5) inset,
+    0 4px 12px rgba(40, 28, 16, 0.12);
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+  cursor: pointer;
+}
+
+.maigo-sticky:hover {
+  transform: translateY(-3px) rotate(0deg) !important;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.6) inset,
+    0 8px 18px rgba(40, 28, 16, 0.18);
+  z-index: 2;
+}
+
+.maigo-sticky--0 { background: #cfe8fb; transform: rotate(-1.3deg); border-radius: 18px 14px 20px 12px; }
+.maigo-sticky--1 { background: #d9f0a8; transform: rotate(1.1deg); border-radius: 24px 10px 24px 10px; }
+.maigo-sticky--2 { background: #f8d5e5; transform: rotate(-1deg); border-radius: 16px 22px 16px 22px; }
+.maigo-sticky--3 { background: #ffe4b5; transform: rotate(1.4deg); border-radius: 12px 18px 14px 20px; }
+.maigo-sticky--4 { background: #dfd3f8; transform: rotate(-1.4deg); border-radius: 20px 14px 18px 16px; }
+.maigo-sticky--5 { background: #c5f0e2; transform: rotate(0.9deg); border-radius: 14px 20px 14px 18px; }
+
+.maigo-sticky blockquote {
+  margin: 0;
+  font-family: var(--nb-font-hand);
+  font-size: 0.86rem;
+  font-weight: 600;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.maigo-sticky figcaption {
+  font-size: 0.68rem;
+  color: rgba(45, 52, 64, 0.65);
+}
+
+/* Ruled-paper editor inputs */
+.maigo-paper-input {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px dashed var(--nb-margin-box-border);
+  color: var(--nb-ink);
+  outline: none;
+  padding: 0.15rem 0;
+  font-family: var(--nb-font-serif);
+}
+
+.maigo-paper-input::placeholder {
+  color: var(--nb-ink-faint);
+}
+
+.maigo-paper-input:focus {
+  border-bottom-color: var(--nb-title);
+}
+
+.maigo-paper-textarea {
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 300px;
+  resize: none;
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: var(--nb-ink);
+  font-family: var(--nb-font-hand);
+  font-size: 0.95rem;
+  line-height: var(--nb-line-height);
+}
+
+.maigo-paper-textarea::placeholder {
+  color: var(--nb-ink-faint);
+}
+
+/* Floating leaf pagination pill */
+.maigo-leaf-nav {
+  position: absolute;
+  left: 50%;
+  bottom: 0.72rem;
+  transform: translateX(-50%);
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.28rem 0.55rem;
+  border-radius: 999px;
+  background: var(--nb-pill-bg);
+  border: 1px solid var(--nb-pill-border);
+  box-shadow: 0 4px 14px rgba(30, 18, 6, 0.14);
+  backdrop-filter: blur(6px);
+}
+
+.maigo-leaf-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.24rem 0.58rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  letter-spacing: 0.05em;
+  color: var(--nb-pill-fg);
+  transition: background 0.15s ease, color 0.15s ease;
+  cursor: pointer;
+}
+
+.maigo-leaf-btn:hover:not(:disabled) {
+  background: var(--nb-pill-hover-bg);
+  color: var(--nb-pill-hover-fg);
+}
+
+.maigo-leaf-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+.maigo-leaf-status {
+  min-width: 3.2rem;
+  text-align: center;
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  color: var(--nb-ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Inline fountain-pen buttons on paper */
+.maigo-ink-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.28rem 0.72rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  line-height: 1.3;
+  color: var(--nb-ink-btn-fg);
+  background: var(--nb-ink-btn-bg);
+  border: 1px solid var(--nb-ink-btn-border);
+  transition: opacity 0.15s ease;
+  cursor: pointer;
+}
+
+.maigo-ink-btn:hover {
+  opacity: 0.86;
+}
+
+.maigo-ink-btn--primary {
+  background: var(--nb-ink-btn-primary-bg);
+  color: var(--nb-ink-btn-primary-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.maigo-ink-btn--danger {
+  color: #b43c4e;
+  background: rgba(180, 60, 78, 0.09);
+  border-color: rgba(180, 60, 78, 0.25);
+}
+
+/* Desktop Open Double-Page Spread + Real Gutter Crease + Swallowtail Side Ribbon Tabs */
+@media (min-width: 1024px) {
+  .maigo-diary-desk {
+    padding: 0.9rem 6.4rem 1.2rem;
+  }
+
+  .maigo-diary-desk.is-fullscreen {
+    padding: 1.25rem 7.2rem 1.55rem;
+  }
+
+  .maigo-mobile-tabs {
+    display: none;
+  }
+
+  .maigo-notebook {
+    grid-template-columns: 1fr 1fr;
+    min-height: calc(100vh - 188px);
+    max-height: 820px;
+  }
+
+  .maigo-diary-desk.is-fullscreen .maigo-notebook {
+    min-height: calc(100vh - 142px);
+    max-height: 920px;
+  }
+
+  .maigo-book-edge-left,
+  .maigo-book-edge-right {
+    display: block;
+    position: absolute;
+    top: 10px;
+    bottom: 14px;
+    width: 13px;
+    z-index: 1;
+    opacity: 0.95;
+    filter: saturate(0.82) brightness(1.02);
+  }
+
+  .maigo-book-edge-left {
+    left: -11px;
+    border-radius: 4px 0 0 4px;
+    background:
+      linear-gradient(270deg, rgba(40, 25, 12, 0.16), transparent 55%),
+      url("/webui/assets/notebook/paper-texture.jpg");
+    background-size: auto, cover;
+    box-shadow:
+      -5px 8px 14px rgba(0, 0, 0, 0.2),
+      inset -1px 0 0 rgba(255, 255, 255, 0.25);
+  }
+
+  .maigo-book-edge-right {
+    right: -11px;
+    border-radius: 0 4px 4px 0;
+    background:
+      linear-gradient(90deg, rgba(40, 25, 12, 0.16), transparent 55%),
+      url("/webui/assets/notebook/paper-texture.jpg");
+    background-size: auto, cover;
+    box-shadow:
+      5px 8px 14px rgba(0, 0, 0, 0.2),
+      inset 1px 0 0 rgba(255, 255, 255, 0.25);
+  }
+
+  /* Authentic center spine gutter using gutter-crease.svg + soft shadow */
+  .maigo-gutter {
+    display: block;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 40px;
+    transform: translateX(-50%);
+    z-index: 5;
+    pointer-events: none;
+    background-image:
+      url("/webui/assets/notebook/gutter-crease.svg"),
+      linear-gradient(
+        90deg,
+        rgba(70, 52, 34, 0) 0%,
+        rgba(48, 34, 20, 0.16) 30%,
+        rgba(28, 18, 10, 0.34) 50%,
+        rgba(48, 34, 20, 0.16) 70%,
+        rgba(70, 52, 34, 0) 100%
+      );
+    background-size: 100% 100%, 100% 100%;
+    opacity: 0.96;
+  }
+
+  .maigo-sheet--left {
+    border-radius: 5px 0 0 5px;
+    background-image:
+      linear-gradient(var(--nb-paper-warm-veil), var(--nb-paper-warm-veil)),
+      linear-gradient(90deg, transparent 68%, rgba(35, 24, 12, 0.12) 100%),
+      radial-gradient(ellipse 120% 80% at 50% 0%, rgba(255, 255, 255, 0.24), transparent 55%),
+      linear-gradient(180deg, var(--nb-paper-l-top) 0%, var(--nb-paper-l-mid) 22%, var(--nb-paper-l-bot) 100%);
+    box-shadow:
+      inset -28px 0 42px rgba(32, 22, 10, 0.14),
+      -6px 12px 20px rgba(20, 10, 0, 0.12);
+  }
+
+  .maigo-sheet--right {
+    border-radius: 0 5px 5px 0;
+    background-image:
+      linear-gradient(var(--nb-paper-warm-veil), var(--nb-paper-warm-veil)),
+      linear-gradient(270deg, transparent 68%, rgba(35, 24, 12, 0.12) 100%),
+      radial-gradient(ellipse 120% 80% at 50% 0%, rgba(255, 255, 255, 0.18), transparent 55%),
+      linear-gradient(180deg, var(--nb-paper-r-top) 0%, var(--nb-paper-r-bot) 100%);
+    box-shadow:
+      inset 28px 0 42px rgba(32, 22, 10, 0.13),
+      6px 12px 20px rgba(20, 10, 0, 0.12);
+  }
+
+  .maigo-sheet--left .maigo-sheet__lines {
+    padding-right: 2.2rem;
+  }
+
+  .maigo-sheet--right .maigo-sheet__lines {
+    padding-left: 2.25rem;
+  }
+
+  /* Side swallowtail ribbon tabs */
+  .maigo-side-tabs {
+    display: block;
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .maigo-side-tab {
+    pointer-events: auto;
+    position: absolute;
+    top: calc(1.9rem + (var(--slot, 0) * 3.15rem));
+    height: 2.3rem;
+    width: 6.1rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.28rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    border: 0;
+    cursor: pointer;
+    z-index: 2;
+    box-shadow:
+      0 1px 0 rgba(255, 255, 255, 0.4) inset,
+      0 2px 6px rgba(20, 10, 0, 0.2);
+    transition: transform 0.16s ease, width 0.16s ease, filter 0.15s ease;
+    filter: saturate(0.92) brightness(0.97);
+  }
+
+  .maigo-side-tab.is-active {
+    width: 7rem;
+    height: 2.45rem;
+    z-index: 12;
+    filter: none;
+    box-shadow:
+      0 1px 0 rgba(255, 255, 255, 0.55) inset,
+      0 4px 12px rgba(20, 10, 0, 0.26);
+  }
+
+  .maigo-side-tab.is-left {
+    left: 0;
+    clip-path: polygon(0% 0%, 100% 0%, 100% 100%, 0% 100%, 26% 50%);
+    padding: 0 0.55rem 0 1.3rem;
+    transform: translateX(-95%);
+  }
+
+  .maigo-side-tab.is-left.is-active {
+    transform: translateX(-83%);
+  }
+
+  .maigo-side-tab.is-left:hover {
+    transform: translateX(-89%);
+    filter: brightness(1.04);
+  }
+
+  .maigo-side-tab.is-left.is-active:hover {
+    transform: translateX(-79%);
+  }
+
+  .maigo-side-tab.is-right {
+    right: 0;
+    clip-path: polygon(0% 0%, 100% 0%, 74% 50%, 100% 100%, 0% 100%);
+    padding: 0 1.3rem 0 0.55rem;
+    transform: translateX(95%);
+  }
+
+  .maigo-side-tab.is-right.is-active {
+    transform: translateX(83%);
+  }
+
+  .maigo-side-tab.is-right:hover {
+    transform: translateX(89%);
+    filter: brightness(1.04);
+  }
+
+  .maigo-side-tab.is-right.is-active:hover {
+    transform: translateX(79%);
+  }
+}
+
+.maigo-foot {
+  position: relative;
+  z-index: 3;
+  width: 100%;
+  max-width: 1320px;
+  margin: 0.45rem auto 0;
+  text-align: center;
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  color: rgba(255, 244, 224, 0.68);
+  flex-shrink: 0;
+}
+
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="sakura"] .maigo-foot {
+  color: rgba(94, 72, 92, 0.72);
+}

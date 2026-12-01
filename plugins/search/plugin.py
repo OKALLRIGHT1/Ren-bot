@@ -112,11 +112,47 @@ NUMERIC_UNITS = (
 )
 
 
+WEB_READER_ALIASES = frozenset(
+    {"网页解析", "网页阅读", "读网页", "解析链接", "打开链接", "网页内容", "web_reader"}
+)
+_URL_DETECT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+
+
 class Plugin:
     type = "delegate"
+    llm_commands = ["search", "web_reader"]
+
+    def __init__(self):
+        self._web_reader = None
+        try:
+            from plugins.composite_plugin import attach_inner_config
+            from plugins.web_reader.plugin import Plugin as WebReaderPlugin
+
+            reader = WebReaderPlugin()
+            attach_inner_config(reader, "web_reader")
+            self._web_reader = reader
+        except Exception:
+            self._web_reader = None
+
+    def _sync_web_reader_settings(self) -> None:
+        reader = getattr(self, "_web_reader", None)
+        if reader is None:
+            return
+        settings = getattr(self, "settings", None) or {}
+        if not isinstance(settings, dict):
+            return
+        cur = dict(getattr(reader, "settings", None) or {})
+        if "web_reader_timeout_sec" in settings:
+            cur["request_timeout_sec"] = settings["web_reader_timeout_sec"]
+        if "web_reader_max_chars" in settings:
+            cur["max_chars"] = settings["web_reader_max_chars"]
+        reader.settings = cur
+
+    def reload_config(self):
+        self._sync_web_reader_settings()
 
     def get_tool_schema(self):
-        return {
+        search_schema = {
             "name": "search",
             "description": "联网搜索当前事实、新闻或需要出处的问题。不要用本工具查天气、气温、温度或几度，那些请走 info_gateway。",
             "parameters": {
@@ -127,9 +163,56 @@ class Plugin:
                 "required": ["query"],
             },
         }
+        reader = getattr(self, "_web_reader", None)
+        if reader is not None and hasattr(reader, "get_tool_schema"):
+            reader_schema = reader.get_tool_schema()
+            if isinstance(reader_schema, dict):
+                return [search_schema, reader_schema]
+        return search_schema
 
-    def format_invocation(self, arguments):
-        return str((arguments or {}).get("query") or "").strip()
+    def get_capabilities(self):
+        reader = getattr(self, "_web_reader", None)
+        if reader is None or not hasattr(reader, "get_capabilities"):
+            return []
+        caps = []
+        for cap in reader.get_capabilities() or []:
+            caps.append(cap)
+        return caps
+
+    def format_invocation(self, arguments, tool_name=None):
+        args = dict(arguments or {})
+        reader = getattr(self, "_web_reader", None)
+        if reader is not None and (
+            str(tool_name or "").strip().lower() == "web_reader"
+            or ("url" in args and "query" not in args)
+        ):
+            return reader.format_invocation(args)
+        return str(args.get("query") or "").strip()
+
+    def resolve_access_control(
+        self,
+        context=None,
+        *,
+        invoked_tool: str = "",
+        invoked_alias: str = "",
+        args: str = "",
+    ):
+        del context
+        reader = getattr(self, "_web_reader", None)
+        if reader is not None and self._is_web_reader_call(invoked_tool, invoked_alias, args):
+            return getattr(reader, "access_control", None)
+        return getattr(self, "access_control", None)
+
+    @staticmethod
+    def _is_web_reader_call(invoked_tool: str, invoked_alias: str, args: str) -> bool:
+        if str(invoked_tool or "").strip().lower() == "web_reader":
+            return True
+        if str(invoked_alias or "").strip() in WEB_READER_ALIASES:
+            return True
+        text = str(args or "").strip()
+        if _URL_DETECT_RE.search(text):
+            return True
+        return False
 
     async def gui_check_endpoints(self) -> str:
         settings = getattr(self, "settings", {}) or {}
@@ -210,10 +293,20 @@ class Plugin:
 
     @handle_plugin_errors("联网搜索")
     async def run(self, args, ctx):
-        if not bool((ctx or {}).get("delegate_mode", False)):
+        ctx_dict = ctx if isinstance(ctx, dict) else {}
+        invoked_tool = str(ctx_dict.get("invoked_tool") or "")
+        invoked_alias = str(ctx_dict.get("invoked_alias") or "")
+        raw_args = str(args or "").strip()
+
+        reader = getattr(self, "_web_reader", None)
+        if reader is not None and self._is_web_reader_call(invoked_tool, invoked_alias, raw_args):
+            self._sync_web_reader_settings()
+            return await reader.run(raw_args, ctx_dict)
+
+        if not bool(ctx_dict.get("delegate_mode", False)):
             return "search_web 现在仅允许通过副脑委托执行。"
 
-        query = self._resolve_search_query(str(args or "").strip(), ctx)
+        query = self._resolve_search_query(raw_args, ctx)
         if not query:
             logger.warning("搜索词为空")
             return "❌ 搜索词不能为空。"

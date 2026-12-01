@@ -1148,7 +1148,7 @@ class MemoryCoreService:
         selected_ids = [str(item["id"]) for item in selected]
         memory_text = self._format_memory_reference(
             selected,
-            max_chars=min(400, int(self.context_max_chars or 400)),
+            max_chars=max(1, int(self.context_max_chars or 1200)),
         )
         self.repository.save_query_log(
             session_id=session_id,

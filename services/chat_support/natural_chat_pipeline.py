@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
 
 from config import PROMPT_SNAPSHOT_ENABLED
+from services.security.actor import resolve_actor_context
 from services.chat_support.snapshot import (
     RequestContext,
     make_request_id,
@@ -766,13 +767,21 @@ async def assemble_chat_context_messages(
             )
         except Exception:
             pass
-    desk_context = ""
-    try:
-        from plugins.smart_desk.plugin import latest_desk_context_block
+    extension_context_blocks: List[str] = []
+    ext_bus = getattr(hooks.plugin_manager, "extension_bus", None) if hooks.plugin_manager is not None else None
+    if ext_bus is None and hooks.plugin_manager is not None:
+        try:
+            from core.extension_bus import ExtensionBus
 
-        desk_context = latest_desk_context_block()
-    except Exception:
-        desk_context = ""
+            ext_bus = ExtensionBus(plugin_manager=hooks.plugin_manager)
+            setattr(hooks.plugin_manager, "extension_bus", ext_bus)
+        except Exception:
+            ext_bus = None
+    if ext_bus is not None:
+        try:
+            extension_context_blocks = ext_bus.collect_context_snippets(ctx)
+        except Exception:
+            extension_context_blocks = []
     prompt_parts = make_chat_prompt_parts(
         invocation_mode=invocation_mode,
         runtime_sections=(
@@ -782,7 +791,7 @@ async def assemble_chat_context_messages(
             thought_block,
             expression_block,
             hooks.build_live2d_self_awareness_hint(ctx),
-            desk_context,
+            *tuple(extension_context_blocks),
             *tuple(extra_runtime_sections or ()),
         ),
         tool_sections=tool_sections,
@@ -798,6 +807,7 @@ async def assemble_chat_context_messages(
         session_id=conversation_session_id,
         memory_session_id=memory_session_id,
         person_id=hooks.get_memory_person_id(ctx) or "owner",
+        include_owner_tasks=resolve_actor_context(ctx).has_owner_task_access,
         conversation_scope=conversation_scope,
     )
     context_messages = await _clean_prompt_messages(list(context_messages or []))

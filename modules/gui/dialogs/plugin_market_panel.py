@@ -1,4 +1,4 @@
-"""Plugin market cards with modern theme-aware styling, group pills, and status filters."""
+"""Plugin market cards with modern theme-aware styling, vector icons, and unified filter bar."""
 
 from __future__ import annotations
 
@@ -7,6 +7,12 @@ import os
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from modules.gui.dialogs.plugin_icons import (
+    build_plugin_icon_tile,
+    is_dark_palette,
+    make_vector_icon,
+    render_vector_pixmap,
+)
 from modules.gui.styles import get_ui_palette, hex_to_rgba
 from modules.gui.user_ia import (
     CAPABILITY_GROUP_LABELS,
@@ -28,18 +34,7 @@ from modules.plugin_market import (
 
 
 def _is_dark_palette(palette: dict) -> bool:
-    bg = str(palette.get("bg_card") or "#FFFFFF").strip().lstrip("#")
-    if len(bg) == 3:
-        bg = "".join(ch * 2 for ch in bg)
-    if len(bg) == 6:
-        try:
-            r = int(bg[0:2], 16)
-            g = int(bg[2:4], 16)
-            b = int(bg[4:6], 16)
-            return (0.299 * r + 0.587 * g + 0.114 * b) < 128
-        except ValueError:
-            return False
-    return False
+    return is_dark_palette(palette)
 
 
 def _badge_style(group: str, palette: dict | None = None) -> str:
@@ -47,33 +42,34 @@ def _badge_style(group: str, palette: dict | None = None) -> str:
     dark = _is_dark_palette(p)
     if dark:
         table = {
-            "companion": ("rgba(99, 102, 241, 0.20)", "#A5B4FC", "rgba(129, 140, 248, 0.36)"),
-            "desktop": ("rgba(16, 185, 129, 0.18)", "#6EE7B7", "rgba(52, 211, 153, 0.34)"),
-            "qq": ("rgba(59, 130, 246, 0.20)", "#93C5FD", "rgba(96, 165, 250, 0.36)"),
-            "developer": ("rgba(245, 158, 11, 0.20)", "#FCD34D", "rgba(251, 191, 36, 0.36)"),
+            "companion": ("rgba(129, 140, 248, 0.16)", "#A5B4FC", "rgba(129, 140, 248, 0.28)"),
+            "desktop": ("rgba(52, 211, 153, 0.15)", "#6EE7B7", "rgba(52, 211, 153, 0.28)"),
+            "qq": ("rgba(96, 165, 250, 0.16)", "#93C5FD", "rgba(96, 165, 250, 0.28)"),
+            "developer": ("rgba(251, 191, 36, 0.16)", "#FCD34D", "rgba(251, 191, 36, 0.28)"),
         }
         default_tuple = (
-            hex_to_rgba(p.get("bg_soft", "#27272A"), 0.9),
-            p.get("text_secondary", "#A1A1AA"),
-            hex_to_rgba(p.get("border", "#3F3F46"), 0.8),
+            hex_to_rgba(p.get("bg_soft", "#252830"), 0.9),
+            p.get("text_secondary", "#A1A6B2"),
+            hex_to_rgba(p.get("border", "#2E323C"), 0.8),
         )
     else:
         table = {
-            "companion": ("#EEF2FF", "#4338CA", "#C7D2FE"),
-            "desktop": ("#ECFDF5", "#047857", "#A7F3D0"),
-            "qq": ("#EFF6FF", "#1D4ED8", "#BFDBFE"),
-            "developer": ("#FEF3C7", "#B45309", "#FDE68A"),
+            "companion": ("#EEF2FF", "#4F46E5", "#DBEAFE"),
+            "desktop": ("#ECFDF5", "#059669", "#D1FAE5"),
+            "qq": ("#EFF6FF", "#2563EB", "#DBEAFE"),
+            "developer": ("#FEF3C7", "#D97706", "#FDE68A"),
         }
-        default_tuple = ("#F3F4F6", "#4B5563", "#E5E7EB")
+        default_tuple = ("#F3F4F6", "#52525B", "#E4E4E7")
 
     background, foreground, border = table.get(group, default_tuple)
     return (
         f"background-color: {background}; color: {foreground}; border: 1px solid {border};"
-        "padding: 1px 7px; border-radius: 7px; font-size: 10px; font-weight: 600;"
+        "padding: 1px 7px; border-radius: 6px; font-size: 10.5px; font-weight: 600;"
     )
 
 
 def _group_icon_spec(group: str, palette: dict | None = None) -> tuple[str, str, str]:
+    """Legacy helper kept for external imports; maps to crisp palette tokens."""
     p = palette or get_ui_palette()
     dark = _is_dark_palette(p)
     icons = {
@@ -85,10 +81,10 @@ def _group_icon_spec(group: str, palette: dict | None = None) -> tuple[str, str,
     glyph = icons.get(group, "✦")
     if dark:
         colors = {
-            "companion": ("rgba(99, 102, 241, 0.22)", "#A5B4FC"),
-            "desktop": ("rgba(16, 185, 129, 0.20)", "#6EE7B7"),
-            "qq": ("rgba(59, 130, 246, 0.22)", "#93C5FD"),
-            "developer": ("rgba(245, 158, 11, 0.22)", "#FCD34D"),
+            "companion": ("rgba(129, 140, 248, 0.18)", "#A5B4FC"),
+            "desktop": ("rgba(52, 211, 153, 0.16)", "#6EE7B7"),
+            "qq": ("rgba(96, 165, 250, 0.18)", "#93C5FD"),
+            "developer": ("rgba(251, 191, 36, 0.18)", "#FCD34D"),
         }
     else:
         colors = {
@@ -134,6 +130,59 @@ class _ElidedLabel(QtWidgets.QLabel):
         super().setText(elided)
 
 
+class _TwoLineLabel(QtWidgets.QLabel):
+    """Clean 2-line wrapped description label with graceful truncation."""
+
+    def __init__(self, text: str = "", parent: QtWidgets.QWidget | None = None):
+        super().__init__(parent)
+        self._full_text = ""
+        self.setWordWrap(True)
+        self.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop
+        )
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.setFixedHeight(36)
+        self.set_full_text(text)
+
+    def set_full_text(self, text: str) -> None:
+        self._full_text = " ".join(str(text or "").split())
+        self._update_clamped()
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._update_clamped()
+
+    def _update_clamped(self) -> None:
+        text = self._full_text
+        if not text:
+            super().setText("")
+            return
+        avail = max(140, self.width() - 4) if self.width() > 40 else 300
+        fm = self.fontMetrics()
+        if fm.horizontalAdvance(text) <= avail:
+            super().setText(text)
+            return
+        # Split into at most 2 visual lines, eliding the 2nd line cleanly.
+        line1_end = 0
+        for i in range(1, len(text) + 1):
+            if fm.horizontalAdvance(text[:i]) <= avail:
+                line1_end = i
+            else:
+                break
+        if line1_end <= 0:
+            line1_end = 1
+        line1 = text[:line1_end].rstrip()
+        rest = text[line1_end:].lstrip()
+        line2 = fm.elidedText(rest, QtCore.Qt.TextElideMode.ElideRight, avail)
+        super().setText(f"{line1}\n{line2}" if line2 else line1)
+
+
 class _MarketJob(QtCore.QThread):
     succeeded = QtCore.Signal(object)
     failed = QtCore.Signal(str)
@@ -156,6 +205,8 @@ class _MarketJob(QtCore.QThread):
 
 class PluginMarketPanel(QtWidgets.QWidget):
     plugins_changed = QtCore.Signal()
+    status_changed = QtCore.Signal(str, bool)  # (status_text, busy)
+    count_changed = QtCore.Signal(int)
 
     def __init__(
         self,
@@ -163,11 +214,13 @@ class PluginMarketPanel(QtWidgets.QWidget):
         parent=None,
         installed_root=None,
         catalog_cache_path=None,
+        embedded_in_manager: bool = False,
     ):
         super().__init__(parent)
         self.plugin_manager = plugin_manager
         self.installed_root = installed_root or default_installed_root()
         self.catalog_cache_path = catalog_cache_path or default_catalog_cache_path()
+        self._embedded_in_manager = bool(embedded_in_manager)
         self._developer_visible = False
         self._listings: list[dict] = []
         self._cards: list[dict] = []
@@ -185,89 +238,97 @@ class PluginMarketPanel(QtWidgets.QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        # 顶部控制工作台卡片
-        self.toolbar_card = QtWidgets.QFrame(self)
-        self.toolbar_card.setObjectName("pluginToolbarCard")
-        toolbar_layout = QtWidgets.QVBoxLayout(self.toolbar_card)
-        toolbar_layout.setContentsMargins(12, 10, 12, 10)
-        toolbar_layout.setSpacing(8)
-
-        # 第一行：搜索 + 统计胶囊 + 刷新清单按钮
-        search_row = QtWidgets.QHBoxLayout()
+        # Row 1 (shown standalone; hidden when mounted under PluginManagerDialog's unified bar)
+        self.toolbar_row = QtWidgets.QWidget(self)
+        search_row = QtWidgets.QHBoxLayout(self.toolbar_row)
         search_row.setContentsMargins(0, 0, 0, 0)
         search_row.setSpacing(8)
 
-        self.search_input = QtWidgets.QLineEdit()
+        self.search_input = QtWidgets.QLineEdit(self.toolbar_row)
         self.search_input.setObjectName("pluginSearchInput")
-        self.search_input.setPlaceholderText("搜索市场插件名称、说明或触发词…")
+        self.search_input.setPlaceholderText("搜索插件市场名称、说明或触发词…")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setFixedHeight(34)
         self.search_input.textChanged.connect(self._apply_filter)
+        self._search_icon_action = self.search_input.addAction(
+            make_vector_icon("search", "#8E929B", 14),
+            QtWidgets.QLineEdit.ActionPosition.LeadingPosition,
+        )
 
-        self.stats_label = QtWidgets.QLabel("")
+        self.stats_label = QtWidgets.QLabel("", self.toolbar_row)
         self.stats_label.setObjectName("marketStatsBadge")
         self.stats_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
-        self.refresh_button = QtWidgets.QPushButton("↻ 刷新清单")
+        self.refresh_button = QtWidgets.QPushButton("刷新清单", self.toolbar_row)
         self.refresh_button.setObjectName("marketToolBtn")
         self.refresh_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.refresh_button.setFixedHeight(34)
+        self.refresh_button.setIconSize(QtCore.QSize(14, 14))
         self.refresh_button.clicked.connect(self.refresh_catalog)
 
         search_row.addWidget(self.search_input, 1)
         search_row.addWidget(self.stats_label)
         search_row.addWidget(self.refresh_button)
-        toolbar_layout.addLayout(search_row)
+        self.toolbar_row.setVisible(not self._embedded_in_manager)
+        layout.addWidget(self.toolbar_row)
 
-        # 第二行：分组胶囊 + 状态筛选胶囊 + 说明文案
-        pills_row = QtWidgets.QHBoxLayout()
-        pills_row.setContentsMargins(0, 0, 0, 0)
-        pills_row.setSpacing(6)
+        # Row 2: Clean inline filter strip (category tabs left + segmented status right)
+        filter_row = QtWidgets.QHBoxLayout()
+        filter_row.setContentsMargins(2, 0, 2, 0)
+        filter_row.setSpacing(10)
 
-        self.group_pills_host = QtWidgets.QWidget(self.toolbar_card)
+        self.group_pills_host = QtWidgets.QWidget(self)
         self.group_pills_layout = QtWidgets.QHBoxLayout(self.group_pills_host)
         self.group_pills_layout.setContentsMargins(0, 0, 0, 0)
-        self.group_pills_layout.setSpacing(5)
-        pills_row.addWidget(self.group_pills_host)
+        self.group_pills_layout.setSpacing(4)
+        filter_row.addWidget(self.group_pills_host)
 
-        sep = QtWidgets.QFrame(self.toolbar_card)
-        sep.setObjectName("filterPillSep")
-        sep.setFixedSize(1, 16)
-        pills_row.addWidget(sep)
+        filter_row.addStretch(1)
 
+        self.status_shell = QtWidgets.QFrame(self)
+        self.status_shell.setObjectName("statusSegmentShell")
+        status_layout = QtWidgets.QHBoxLayout(self.status_shell)
+        status_layout.setContentsMargins(2, 2, 2, 2)
+        status_layout.setSpacing(2)
         for status_key, label in (
-            ("", "全部状态"),
+            ("", "全部"),
             ("absent", "可安装"),
             ("update", "可更新"),
             ("installed", "已安装"),
         ):
-            btn = QtWidgets.QPushButton(label, self.toolbar_card)
-            btn.setObjectName("filterPillBtn")
+            btn = QtWidgets.QPushButton(label, self.status_shell)
+            btn.setObjectName("statusSegBtn")
             btn.setCheckable(True)
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(26)
+            btn.setFixedHeight(24)
+            btn.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Minimum,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
             btn.clicked.connect(functools.partial(self._set_status_filter, status_key))
             self._status_buttons[status_key] = btn
-            pills_row.addWidget(btn)
+            status_layout.addWidget(btn)
+        filter_row.addWidget(self.status_shell)
+        layout.addLayout(filter_row)
 
-        pills_row.addStretch(1)
-
-        self.hint_label = QtWidgets.QLabel("安装后进入「本机能力」，不影响自带插件")
-        self.hint_label.setObjectName("marketHintLabel")
-        pills_row.addWidget(self.hint_label)
-
-        toolbar_layout.addLayout(pills_row)
-        layout.addWidget(self.toolbar_card)
-
-        # 下载/状态进度条（忙碌时展开）
-        self.progress_bar = QtWidgets.QProgressBar(self)
+        # Slim progress bar & busy notice (only visible while downloading/refreshing)
+        self.busy_strip = QtWidgets.QFrame(self)
+        self.busy_strip.setObjectName("marketBusyStrip")
+        busy_layout = QtWidgets.QVBoxLayout(self.busy_strip)
+        busy_layout.setContentsMargins(0, 0, 0, 0)
+        busy_layout.setSpacing(4)
+        self.busy_label = QtWidgets.QLabel("", self.busy_strip)
+        self.busy_label.setObjectName("marketHintLabel")
+        self.progress_bar = QtWidgets.QProgressBar(self.busy_strip)
         self.progress_bar.setObjectName("marketProgressBar")
-        self.progress_bar.setFixedHeight(6)
+        self.progress_bar.setFixedHeight(4)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setVisible(False)
-        layout.addWidget(self.progress_bar)
+        busy_layout.addWidget(self.busy_label)
+        busy_layout.addWidget(self.progress_bar)
+        self.busy_strip.setVisible(False)
+        layout.addWidget(self.busy_strip)
 
-        # 滚动卡片网格
+        # Card scroll grid
         self.cards_scroll = QtWidgets.QScrollArea()
         self.cards_scroll.setWidgetResizable(True)
         self.cards_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -281,13 +342,13 @@ class PluginMarketPanel(QtWidgets.QWidget):
         self.cards_container = QtWidgets.QWidget()
         self.cards_container.setAutoFillBackground(False)
         outer = QtWidgets.QVBoxLayout(self.cards_container)
-        outer.setContentsMargins(0, 2, 2, 4)
+        outer.setContentsMargins(0, 2, 2, 6)
         outer.setSpacing(10)
 
         self.cards_grid = QtWidgets.QGridLayout()
         self.cards_grid.setContentsMargins(0, 0, 0, 0)
         self.cards_grid.setHorizontalSpacing(12)
-        self.cards_grid.setVerticalSpacing(10)
+        self.cards_grid.setVerticalSpacing(12)
         self.cards_grid.setColumnStretch(0, 1)
         self.cards_grid.setColumnStretch(1, 1)
         outer.addLayout(self.cards_grid)
@@ -295,12 +356,16 @@ class PluginMarketPanel(QtWidgets.QWidget):
         self.empty_frame = QtWidgets.QFrame(self.cards_container)
         self.empty_frame.setObjectName("pluginEmptyCard")
         empty_layout = QtWidgets.QVBoxLayout(self.empty_frame)
-        empty_layout.setContentsMargins(24, 34, 24, 34)
-        empty_layout.setSpacing(8)
-        empty_icon = QtWidgets.QLabel("📦", self.empty_frame)
-        empty_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        empty_icon.setStyleSheet("font-size: 26px; background: transparent;")
-        empty_layout.addWidget(empty_icon)
+        empty_layout.setContentsMargins(24, 36, 24, 36)
+        empty_layout.setSpacing(10)
+        self.empty_icon = QtWidgets.QLabel(self.empty_frame)
+        self.empty_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.empty_icon.setFixedSize(44, 44)
+        empty_icon_row = QtWidgets.QHBoxLayout()
+        empty_icon_row.addStretch(1)
+        empty_icon_row.addWidget(self.empty_icon)
+        empty_icon_row.addStretch(1)
+        empty_layout.addLayout(empty_icon_row)
 
         self.empty_label = QtWidgets.QLabel("点「刷新清单」读取插件仓库", self.empty_frame)
         self.empty_label.setObjectName("pluginEmptyTitle")
@@ -332,87 +397,112 @@ class PluginMarketPanel(QtWidgets.QWidget):
         p = get_ui_palette()
         dark = _is_dark_palette(p)
         card_bg = p.get("bg_card", "#FFFFFF")
-        soft_bg = p.get("bg_soft", "#F4F5F7")
-        border = p.get("border", "#E5E7EB")
-        accent = p.get("accent", "#2563EB")
-        accent_hover = p.get("accent_hover", "#1D4ED8")
-        accent_soft = p.get("accent_soft", "#EFF6FF")
-        text_primary = p.get("text_primary", "#111827")
-        text_secondary = p.get("text_secondary", "#6B7280")
-        text_muted = p.get("text_muted", "#9CA3AF")
-        danger = p.get("danger", "#DC2626")
-        disabled_card_bg = hex_to_rgba(soft_bg, 0.68 if dark else 0.78)
-        hover_card_bg = hex_to_rgba(accent_soft, 0.22 if dark else 0.35)
+        soft_bg = p.get("bg_soft", "#F3F4F6")
+        border = p.get("border", "#E2E5EA")
+        border_strong = p.get("border_strong", "#CBD0D8")
+        accent = p.get("accent", "#0A84FF")
+        accent_hover = p.get("accent_hover", "#0071E3")
+        accent_soft = p.get("accent_soft", "#EBF4FF")
+        text_primary = p.get("text_primary", "#18181B")
+        text_secondary = p.get("text_secondary", "#52525B")
+        text_muted = p.get("text_muted", "#8E929B")
+        danger = p.get("danger", "#EF4444")
+        success_bg = "rgba(52, 211, 153, 0.14)" if dark else "#ECFDF3"
+        success_fg = "#6EE7B7" if dark else "#15803D"
+        hover_bg = "#22252D" if dark else "#F7F9FC"
+        checked_fg = accent if dark else accent_hover
+        divider = hex_to_rgba(border, 0.55)
+        primary_fg = "#0B1120" if (dark and QtGui.QColor(accent).lightness() > 165) else "#FFFFFF"
+
+        self._search_icon_action.setIcon(make_vector_icon("search", text_muted, 14))
+        self.refresh_button.setIcon(make_vector_icon("refresh", text_secondary, 14))
+        self.empty_icon.setPixmap(render_vector_pixmap("package", text_muted, 24, stroke=1.6))
+        self.empty_icon.setStyleSheet(
+            f"background: {soft_bg}; border-radius: 12px; border: 1px solid {border};"
+        )
 
         self.setStyleSheet(
             f"""
-            QFrame#pluginToolbarCard {{
-                background: {card_bg};
-                border: 1px solid {border};
-                border-radius: 14px;
-            }}
             QLineEdit#pluginSearchInput {{
-                background: {soft_bg};
+                background: {card_bg};
                 color: {text_primary};
                 border: 1px solid {border};
                 border-radius: 10px;
-                padding: 5px 12px;
-                font-size: 12px;
+                padding: 4px 10px;
+                font-size: 12.5px;
             }}
             QLineEdit#pluginSearchInput:focus {{
-                background: {card_bg};
                 border: 1.5px solid {accent};
             }}
             QLabel#marketStatsBadge {{
-                background: {soft_bg};
-                color: {text_secondary};
-                border: 1px solid {border};
-                border-radius: 9px;
-                padding: 4px 10px;
-                font-size: 11px;
+                color: {text_muted};
+                font-size: 11.5px;
                 font-weight: 600;
+                background: transparent;
+                padding: 0 4px;
             }}
             QLabel#marketHintLabel {{
                 color: {text_muted};
-                font-size: 11px;
+                font-size: 11.5px;
                 background: transparent;
             }}
-            QFrame#filterPillSep {{
-                background: {border};
+            QFrame#marketBusyStrip {{
+                background: transparent;
                 border: none;
             }}
-            QPushButton#filterPillBtn {{
+            QPushButton#filterTabBtn {{
                 background: transparent;
                 color: {text_secondary};
-                border: 1px solid transparent;
-                border-radius: 13px;
-                padding: 2px 10px;
-                font-size: 11px;
+                border: none;
+                border-radius: 8px;
+                padding: 4px 10px;
+                font-size: 12px;
                 font-weight: 600;
             }}
-            QPushButton#filterPillBtn:hover {{
+            QPushButton#filterTabBtn:hover {{
                 background: {soft_bg};
                 color: {text_primary};
             }}
-            QPushButton#filterPillBtn:checked {{
+            QPushButton#filterTabBtn:checked {{
                 background: {accent_soft};
-                color: {accent_hover if not dark else accent};
-                border: 1px solid {hex_to_rgba(accent, 0.45)};
+                color: {checked_fg};
+                font-weight: 700;
+            }}
+            QFrame#statusSegmentShell {{
+                background: {soft_bg};
+                border: 1px solid {border};
+                border-radius: 8px;
+            }}
+            QPushButton#statusSegBtn {{
+                background: transparent;
+                color: {text_muted};
+                border: none;
+                border-radius: 6px;
+                padding: 2px 9px;
+                font-size: 11.5px;
+                font-weight: 600;
+            }}
+            QPushButton#statusSegBtn:hover {{
+                color: {text_primary};
+            }}
+            QPushButton#statusSegBtn:checked {{
+                background: {card_bg};
+                color: {text_primary};
                 font-weight: 700;
             }}
             QPushButton#marketToolBtn {{
                 background: {card_bg};
-                color: {text_primary};
+                color: {text_secondary};
                 border: 1px solid {border};
                 border-radius: 10px;
-                padding: 5px 12px;
-                font-size: 12px;
+                padding: 4px 12px;
+                font-size: 12.5px;
                 font-weight: 600;
             }}
             QPushButton#marketToolBtn:hover {{
-                background: {accent_soft};
-                color: {accent_hover if not dark else accent};
-                border-color: {hex_to_rgba(accent, 0.5)};
+                background: {hover_bg};
+                color: {text_primary};
+                border-color: {border_strong};
             }}
             QPushButton#marketToolBtn:disabled {{
                 color: {text_muted};
@@ -421,69 +511,88 @@ class PluginMarketPanel(QtWidgets.QWidget):
             QProgressBar#marketProgressBar {{
                 background: {soft_bg};
                 border: none;
-                border-radius: 3px;
+                border-radius: 2px;
             }}
             QProgressBar#marketProgressBar::chunk {{
                 background: {accent};
-                border-radius: 3px;
+                border-radius: 2px;
             }}
-            QFrame#pluginCard {{
+            QFrame#pluginCard, QFrame#pluginCardDisabled {{
                 background: {card_bg};
                 border: 1px solid {border};
-                border-radius: 14px;
+                border-radius: 13px;
             }}
-            QFrame#pluginCard:hover {{
-                border-color: {hex_to_rgba(accent, 0.55)};
-                background: {hover_card_bg};
+            QFrame#pluginCard:hover, QFrame#pluginCardDisabled:hover {{
+                border-color: {hex_to_rgba(accent, 0.42)};
+                background: {hover_bg};
             }}
-            QFrame#pluginCardDisabled {{
-                background: {disabled_card_bg};
-                border: 1px solid {hex_to_rgba(border, 0.8)};
-                border-radius: 14px;
-            }}
-            QFrame#pluginCardDisabled:hover {{
-                border-color: {border};
-                background: {card_bg};
+            QFrame#cardFootDivider {{
+                background: {divider};
+                border: none;
+                min-height: 1px;
+                max-height: 1px;
             }}
             QPushButton#marketInstallBtn {{
                 background: {accent};
-                color: #FFFFFF;
-                border: 1px solid {accent_hover};
-                border-radius: 9px;
-                padding: 3px 12px;
-                font-size: 11px;
+                color: {primary_fg};
+                border: none;
+                border-radius: 7px;
+                padding: 4px 13px;
+                font-size: 11.5px;
                 font-weight: 700;
-                min-width: 56px;
+                min-width: 52px;
             }}
             QPushButton#marketInstallBtn:hover {{
                 background: {accent_hover};
             }}
+            QPushButton#marketUpdateBtn {{
+                background: {accent_soft};
+                color: {checked_fg};
+                border: 1px solid {hex_to_rgba(accent, 0.32)};
+                border-radius: 7px;
+                padding: 3px 11px;
+                font-size: 11.5px;
+                font-weight: 700;
+                min-width: 52px;
+            }}
+            QPushButton#marketUpdateBtn:hover {{
+                background: {accent};
+                color: {primary_fg};
+                border-color: {accent};
+            }}
+            QPushButton#marketInstalledBadge {{
+                background: {success_bg};
+                color: {success_fg};
+                border: none;
+                border-radius: 6px;
+                padding: 3px 9px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
             QPushButton#marketStateBtn {{
                 background: {soft_bg};
                 color: {text_muted};
-                border: 1px solid {border};
-                border-radius: 9px;
-                padding: 3px 10px;
+                border: none;
+                border-radius: 6px;
+                padding: 3px 9px;
                 font-size: 11px;
                 font-weight: 600;
-                min-width: 56px;
             }}
             QPushButton#marketRemoveBtn {{
                 background: transparent;
-                color: {text_secondary};
-                border: 1px solid {border};
-                border-radius: 9px;
-                padding: 3px 9px;
-                font-size: 11px;
+                color: {text_muted};
+                border: none;
+                border-radius: 7px;
+                padding: 3px 8px;
+                font-size: 11.5px;
                 font-weight: 600;
             }}
             QPushButton#marketRemoveBtn:hover {{
                 background: {hex_to_rgba(danger, 0.12)};
                 color: {danger};
-                border-color: {hex_to_rgba(danger, 0.45)};
             }}
             QFrame#pluginEmptyCard {{
-                background: {hex_to_rgba(soft_bg, 0.55)};
+                background: {card_bg};
                 border: 1px dashed {border};
                 border-radius: 14px;
             }}
@@ -518,10 +627,10 @@ class PluginMarketPanel(QtWidgets.QWidget):
 
         for group_key, label in specs:
             btn = QtWidgets.QPushButton(label, self.group_pills_host)
-            btn.setObjectName("filterPillBtn")
+            btn.setObjectName("filterTabBtn")
             btn.setCheckable(True)
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(26)
+            btn.setFixedHeight(28)
             btn.clicked.connect(functools.partial(self._set_group_filter, group_key))
             self._group_buttons[group_key] = btn
             self.group_pills_layout.addWidget(btn)
@@ -678,9 +787,11 @@ class PluginMarketPanel(QtWidgets.QWidget):
             base = "全部" if key == "" else capability_group_label(key)
             cnt = group_counts.get(key, 0)
             btn.setText(f"{base} {cnt}" if self._listings else base)
+            btn.adjustSize()
+            btn.updateGeometry()
 
         status_titles = {
-            "": "全部状态",
+            "": "全部",
             "absent": "可安装",
             "update": "可更新",
             "installed": "已安装",
@@ -688,11 +799,16 @@ class PluginMarketPanel(QtWidgets.QWidget):
         for key, btn in self._status_buttons.items():
             base = status_titles.get(key, key)
             cnt = status_counts.get(key, 0)
-            if key == "" or not self._listings:
+            if key == "" or not self._listings or cnt == 0:
                 btn.setText(base)
             else:
                 btn.setText(f"{base} {cnt}")
+            btn.adjustSize()
+            btn.updateGeometry()
+        if hasattr(self, "status_shell"):
+            self.status_shell.updateGeometry()
 
+        self.count_changed.emit(len(self._cards))
         self._apply_filter()
 
     def _create_card(
@@ -700,109 +816,123 @@ class PluginMarketPanel(QtWidgets.QWidget):
     ) -> QtWidgets.QFrame:
         name = str(listing.get("name") or listing.get("id") or "")
         trigger = str(listing.get("trigger") or "")
-        version = str(listing.get("version") or "0.0.0")
+        version = str(listing.get("version") or "0.0.0").lstrip("v")
         summary = str(listing.get("summary") or "").strip() or f"触发词：{trigger}"
         active_card = status in {"installed", "update", "builtin"}
 
-        text_primary = palette.get("text_primary", "#111827")
-        text_secondary = palette.get("text_secondary", "#4B5563")
-        text_muted = palette.get("text_muted", "#9CA3AF")
+        text_primary = palette.get("text_primary", "#18181B")
+        text_secondary = palette.get("text_secondary", "#52525B")
+        text_muted = palette.get("text_muted", "#8E929B")
 
         card = QtWidgets.QFrame(self.cards_container)
         card.setObjectName("pluginCard" if active_card else "pluginCardDisabled")
-        card.setMinimumHeight(92)
-        card.setMaximumHeight(104)
+        card.setFixedHeight(134)
         card.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed,
         )
 
-        outer_row = QtWidgets.QHBoxLayout(card)
-        outer_row.setContentsMargins(13, 11, 13, 11)
-        outer_row.setSpacing(11)
+        root = QtWidgets.QVBoxLayout(card)
+        root.setContentsMargins(15, 13, 15, 10)
+        root.setSpacing(8)
 
-        glyph, icon_bg, icon_fg = _group_icon_spec(group, palette)
-        icon_badge = QtWidgets.QLabel(glyph, card)
-        icon_badge.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        icon_badge.setFixedSize(36, 36)
-        icon_badge.setStyleSheet(
-            f"background-color: {icon_bg}; color: {icon_fg};"
-            "border-radius: 10px; font-size: 15px; font-weight: 700;"
-        )
-        outer_row.addWidget(icon_badge, 0, QtCore.Qt.AlignmentFlag.AlignTop)
-
-        body_col = QtWidgets.QVBoxLayout()
-        body_col.setContentsMargins(0, 0, 0, 0)
-        body_col.setSpacing(4)
-
+        # Top row: crisp semantic vector icon + title + submeta
         top_row = QtWidgets.QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(6)
+        top_row.setSpacing(11)
 
-        name_label = QtWidgets.QLabel(name, card)
-        name_label.setStyleSheet(
-            f"font-weight: 700; font-size: 13px; color: {text_primary}; background: transparent;"
+        icon_tile = build_plugin_icon_tile(
+            trigger=trigger,
+            group=group,
+            palette=palette,
+            name=name,
+            size=38,
+            radius=10,
+            muted=False,
+            parent=card,
         )
-        top_row.addWidget(name_label)
+        top_row.addWidget(icon_tile, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
-        group_label = QtWidgets.QLabel(capability_group_label(group), card)
-        group_label.setStyleSheet(_badge_style(group, palette))
-        group_label.setFixedHeight(19)
-        top_row.addWidget(group_label)
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
 
-        version_label = QtWidgets.QLabel(f"v{version.lstrip('v')}", card)
-        version_label.setStyleSheet(_badge_style("", palette))
-        version_label.setFixedHeight(19)
-        top_row.addWidget(version_label)
-        top_row.addStretch(1)
+        name_label = _ElidedLabel(name, card)
+        name_label.setStyleSheet(
+            f"font-weight: 700; font-size: 13.5px; color: {text_primary}; background: transparent;"
+        )
+        title_col.addWidget(name_label)
+
+        submeta = _ElidedLabel(
+            f"{capability_group_label(group)}  ·  {trigger}  ·  v{version}", card
+        )
+        submeta.setStyleSheet(
+            f"font-size: 11px; color: {text_muted}; background: transparent;"
+        )
+        title_col.addWidget(submeta)
+        top_row.addLayout(title_col, 1)
+        root.addLayout(top_row)
+
+        # Middle: clean 2-line description
+        description = _TwoLineLabel(summary, card)
+        description.setStyleSheet(
+            f"font-size: 12px; color: {text_secondary}; background: transparent;"
+        )
+        root.addWidget(description)
+
+        # Subtle hairline divider
+        divider = QtWidgets.QFrame(card)
+        divider.setObjectName("cardFootDivider")
+        root.addWidget(divider)
+
+        # Bottom row: source/status text left + clear action buttons right
+        foot_row = QtWidgets.QHBoxLayout()
+        foot_row.setContentsMargins(0, 0, 0, 0)
+        foot_row.setSpacing(6)
+
+        meta = _ElidedLabel(self._status_text(status), card)
+        meta.setStyleSheet(
+            f"font-size: 11px; color: {text_muted}; background: transparent;"
+        )
+        foot_row.addWidget(meta, 1)
 
         action = QtWidgets.QPushButton(self._action_text(status), card)
         action.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        action.setFixedHeight(26)
+        action.setFixedHeight(25)
         can_act = status in {"absent", "update"}
-        action.setObjectName("marketInstallBtn" if can_act else "marketStateBtn")
+        if status == "absent":
+            action.setObjectName("marketInstallBtn")
+        elif status == "update":
+            action.setObjectName("marketUpdateBtn")
+        elif status == "installed":
+            action.setObjectName("marketInstalledBadge")
+        else:
+            action.setObjectName("marketStateBtn")
         action.setEnabled(can_act)
         if can_act:
             action.clicked.connect(functools.partial(self._install, dict(listing), status))
-        top_row.addWidget(action)
+        foot_row.addWidget(action, 0)
 
         if status in {"installed", "update"}:
             remove_button = QtWidgets.QPushButton("移除", card)
             remove_button.setObjectName("marketRemoveBtn")
             remove_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            remove_button.setFixedHeight(26)
+            remove_button.setFixedHeight(25)
             remove_button.clicked.connect(functools.partial(self._remove, dict(listing)))
-            top_row.addWidget(remove_button)
+            foot_row.addWidget(remove_button, 0)
 
-        body_col.addLayout(top_row)
-
-        description = _ElidedLabel(summary, card)
-        description.setStyleSheet(
-            f"font-size: 11.5px; color: {text_secondary}; background: transparent;"
-        )
-        body_col.addWidget(description)
-
-        meta = _ElidedLabel(
-            f"⚡ {trigger}   ·   {self._status_text(status)}", card
-        )
-        meta.setStyleSheet(
-            f"font-size: 10.5px; color: {text_muted}; background: transparent;"
-        )
-        body_col.addWidget(meta)
-
-        outer_row.addLayout(body_col, 1)
+        root.addLayout(foot_row)
 
         tooltip = "\n".join(
             [
                 f"名称：{name}",
-                f"版本：{version}",
+                f"版本：v{version}",
                 f"触发词：{trigger}",
                 f"说明：{summary}",
             ]
         )
         card.setToolTip(tooltip)
         description.setToolTip(tooltip)
-        meta.setToolTip(tooltip)
         return card
 
     @staticmethod
@@ -817,11 +947,11 @@ class PluginMarketPanel(QtWidgets.QWidget):
     @staticmethod
     def _status_text(status: str) -> str:
         return {
-            "absent": "未安装",
-            "update": "有新版本可更新",
-            "installed": "已安装到本机",
-            "builtin": "主程序自带",
-        }.get(status, "未安装")
+            "absent": "插件仓库 · 安装后进入本机能力",
+            "update": "插件仓库 · 有新版本可更新",
+            "installed": "已安装到本机 · 不影响内置能力",
+            "builtin": "主程序内置能力",
+        }.get(status, "插件仓库")
 
     def _apply_filter(self, _text=None):
         text = (
@@ -857,11 +987,15 @@ class PluginMarketPanel(QtWidgets.QWidget):
 
         installable = sum(1 for entry in visible if entry["status"] == "absent")
         if not self._busy:
-            self.stats_label.setText(f"显示 {len(visible)} 项 · 可安装 {installable}")
+            summary_txt = f"{len(visible)} 项 · 可安装 {installable}"
+            self.stats_label.setText(summary_txt)
+            self.status_changed.emit(summary_txt, False)
 
         has_any_filter = bool(text or self._active_group or self._active_status)
         self.empty_frame.setVisible(not visible)
-        self.empty_reset_btn.setVisible(not visible and has_any_filter and bool(self._listings))
+        self.empty_reset_btn.setVisible(
+            not visible and has_any_filter and bool(self._listings)
+        )
         if not self._listings:
             self.empty_label.setText("清单是空的，点右上角「刷新清单」重试")
         elif not visible:
@@ -892,7 +1026,7 @@ class PluginMarketPanel(QtWidgets.QWidget):
 
         self._start_job(
             work,
-            lambda _result: self._finish_change(f"✓ 「{name}」已安装"),
+            lambda _result: self._finish_change(f"已完成 · 「{name}」已安装"),
             busy_text=f"正在安装「{name}」…",
         )
 
@@ -927,6 +1061,7 @@ class PluginMarketPanel(QtWidgets.QWidget):
         self.plugins_changed.emit()
         self._rebuild_cards()
         self.stats_label.setText(message)
+        self.status_changed.emit(message, False)
 
     def _start_job(
         self, work, on_success, busy_text: str, *, report_error: bool = True
@@ -936,8 +1071,10 @@ class PluginMarketPanel(QtWidgets.QWidget):
         self._on_success = on_success
         self.refresh_button.setEnabled(False)
         self.stats_label.setText(busy_text)
+        self.busy_label.setText(busy_text)
         self.progress_bar.setRange(0, 0)
-        self.progress_bar.setVisible(True)
+        self.busy_strip.setVisible(True)
+        self.status_changed.emit(busy_text, True)
         job = _MarketJob(work, self)
         self._job = job
         # Bound methods stay on the interface thread. A lambda would run inside
@@ -951,12 +1088,15 @@ class PluginMarketPanel(QtWidgets.QWidget):
         if total:
             self.progress_bar.setRange(0, total)
             self.progress_bar.setValue(done)
-            self.stats_label.setText(f"正在下载 {done}/{total}")
+            text = f"正在下载 {done}/{total}"
+            self.stats_label.setText(text)
+            self.busy_label.setText(text)
+            self.status_changed.emit(text, True)
 
     def _release_job(self):
         self._busy = False
         self.refresh_button.setEnabled(True)
-        self.progress_bar.setVisible(False)
+        self.busy_strip.setVisible(False)
         self._on_success = None
         job = self._job
         self._job = None
@@ -973,6 +1113,7 @@ class PluginMarketPanel(QtWidgets.QWidget):
         report = self._report_error
         self._release_job()
         self.stats_label.setText(message)
+        self.status_changed.emit(message, False)
         if not self._cards:
             self.empty_label.setText(message)
             self.empty_frame.setVisible(True)

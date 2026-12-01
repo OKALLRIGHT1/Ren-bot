@@ -1,6 +1,9 @@
 import json
 import os
 import tempfile
+import threading
+from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict
 
@@ -10,6 +13,7 @@ from modules.paths import data_path
 # 否则保持 './data/runtime_settings.json' 相对路径（开发模式行为不变）。
 RUNTIME_SETTINGS_PATH = Path(data_path("runtime_settings.json"))
 _settings_revision = 0
+_settings_lock = threading.Lock()
 EMBEDDING_MODEL_ID_KEY = "embedding_model_id"
 EMBEDDING_MODEL_IDS_KEY = "embedding_model_ids"
 OLLAMA_AUTOSTART_KEY = "ollama_autostart_enabled"
@@ -19,13 +23,13 @@ class RuntimeSettingsError(RuntimeError):
     pass
 
 
-def _read_runtime_settings(*, strict: bool) -> Dict[str, Any]:
-    path = RUNTIME_SETTINGS_PATH
-    if not path.exists():
-        return {}
+def _read_runtime_settings(*, strict: bool, path: Path | None = None) -> Dict[str, Any]:
+    path = RUNTIME_SETTINGS_PATH if path is None else path
     try:
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
+    except FileNotFoundError:
+        return {}
     except Exception as exc:
         if strict:
             raise RuntimeSettingsError(f"无法读取运行时设置：{path}") from exc
@@ -50,41 +54,70 @@ def runtime_settings_revision() -> int:
     return _settings_revision
 
 
-def save_runtime_settings(settings: Dict[str, Any], *, path: Path | None = None) -> bool:
+@contextmanager
+def _writer_lock(path: Path):
+    # Lock a stable sibling; replacing the JSON changes its file identity.
+    with _settings_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_name(path.name + ".lock").open("a+b") as lock_file:
+            if os.name == "nt":
+                import msvcrt
+
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield  # Closing the handle releases the OS lock, including on error.
+
+
+def _write_settings(path: Path, settings: Dict[str, Any]) -> None:
     global _settings_revision
-    path = RUNTIME_SETTINGS_PATH if path is None else path
     temp_path = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, raw_temp_path = tempfile.mkstemp(
-            prefix=f"{path.name}.",
-            suffix=".tmp",
-            dir=str(path.parent),
-        )
-        os.close(fd)
-        temp_path = Path(raw_temp_path)
-        with temp_path.open("w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-            f.write("\n")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=path.name + ".", suffix=".tmp", delete=False,
+        ) as stream:
+            temp_path = Path(stream.name)
+            json.dump(settings, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
         os.replace(temp_path, path)
-        if path == RUNTIME_SETTINGS_PATH:
+        if path.absolute() == RUNTIME_SETTINGS_PATH.absolute():
             _settings_revision += 1
-        return True
-    except Exception:
-        return False
     finally:
-        if temp_path is not None and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
-def update_runtime_settings(patch: Dict[str, Any]) -> Dict[str, Any]:
-    settings = load_runtime_settings()
-    settings.update(patch or {})
-    save_runtime_settings(settings)
-    return settings
+def save_runtime_settings(settings: Dict[str, Any], *, path: Path | None = None) -> bool:
+    """Explicit whole-file replacement for existing callers."""
+    target = RUNTIME_SETTINGS_PATH if path is None else path
+    try:
+        with _writer_lock(target):
+            _write_settings(target, settings)
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def edit_runtime_settings(
+    edit: Callable[[Dict[str, Any]], Dict[str, Any] | None], *, path: Path | None = None,
+) -> Dict[str, Any]:
+    """Read, edit and commit under one lock. Returning None skips the write."""
+    target = RUNTIME_SETTINGS_PATH if path is None else path
+    with _writer_lock(target):
+        current = _read_runtime_settings(strict=True, path=target)
+        updated = edit(current)
+        if updated is None:
+            return current
+        _write_settings(target, updated)
+        return updated
+
+
+def update_runtime_settings(patch: Dict[str, Any], *, path: Path | None = None) -> Dict[str, Any]:
+    return edit_runtime_settings(lambda current: {**current, **(patch or {})}, path=path)
 
 
 def _normalize_embedding_ids(value: Any) -> list[str]:
@@ -117,26 +150,22 @@ def save_embedding_model_selection(model_id: str = "", model_ids: Any = None) ->
     Accepts either a single model_id (legacy) or an ordered model_ids list.
     Empty selection clears both keys so runtime falls back to EMBEDDING_CONFIG.
     """
-    settings = load_runtime_settings_strict()
     if model_ids is not None:
         chain = _normalize_embedding_ids(model_ids)
     else:
         chain = _normalize_embedding_ids(model_id)
 
-    if chain:
-        settings[EMBEDDING_MODEL_IDS_KEY] = chain
-        settings[EMBEDDING_MODEL_ID_KEY] = chain[0]
-    else:
-        settings.pop(EMBEDDING_MODEL_IDS_KEY, None)
-        settings.pop(EMBEDDING_MODEL_ID_KEY, None)
-    if not save_runtime_settings(settings):
-        raise OSError(f"无法保存运行时设置：{RUNTIME_SETTINGS_PATH}")
-    return settings
+    def select(settings):
+        if chain:
+            settings[EMBEDDING_MODEL_IDS_KEY] = chain
+            settings[EMBEDDING_MODEL_ID_KEY] = chain[0]
+        else:
+            settings.pop(EMBEDDING_MODEL_IDS_KEY, None)
+            settings.pop(EMBEDDING_MODEL_ID_KEY, None)
+        return settings
+
+    return edit_runtime_settings(select)
 
 
 def save_ollama_autostart(enabled: bool) -> Dict[str, Any]:
-    settings = load_runtime_settings_strict()
-    settings[OLLAMA_AUTOSTART_KEY] = bool(enabled)
-    if not save_runtime_settings(settings):
-        raise OSError(f"无法保存运行时设置：{RUNTIME_SETTINGS_PATH}")
-    return settings
+    return update_runtime_settings({OLLAMA_AUTOSTART_KEY: bool(enabled)})

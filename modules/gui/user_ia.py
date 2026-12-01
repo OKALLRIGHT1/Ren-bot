@@ -113,6 +113,14 @@ SETTINGS_PAGES: List[Dict[str, Any]] = [
         "init_label": "表情包库",
     },
     {
+        "id": "heartbeat",
+        "group": "companion",
+        "nav": "主动陪伴",
+        "title": "主动陪伴与心跳",
+        "desc": "她会不会主动找你说话、离开电脑时是否自动转发到 QQ 私聊、每日上限与夜间免打扰。",
+        "init_label": "主动陪伴与心跳",
+    },
+    {
         "id": "sedentary",
         "group": "companion",
         "nav": "久坐提醒",
@@ -157,6 +165,14 @@ SETTINGS_PAGES: List[Dict[str, Any]] = [
         "title": "能力",
         "desc": "她被允许做什么。按陪伴 / 桌面 / QQ 分组；开发类能力要打开开发者选项才显示。",
         "init_label": "插件工具",
+    },
+    {
+        "id": "token_usage",
+        "group": "connect",
+        "nav": "Web 控制台",
+        "title": "Web 监控与远程控制台",
+        "desc": "在浏览器中打开可视化总控台（总控首页、主动陪伴、插件市场、模型路由、Token 用量与远程控制）并管理远程令牌。",
+        "init_label": "Web 控制台",
     },
     {
         "id": "mcp",
@@ -236,6 +252,7 @@ CAPABILITY_GROUPS: Dict[str, str] = {
     "meme_pack": "companion",
     "dice_roll": "companion",
     "egg_search": "companion",
+    "pokemon_battle": "companion",
     "xinsanguo_voice": "companion",
     "播放音乐": "companion",
     "magic_daily": "companion",

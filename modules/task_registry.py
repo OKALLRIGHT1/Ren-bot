@@ -48,10 +48,21 @@ CALLER_TASK_REGISTRY: dict[str, str] = {
     "character_thought": "gatekeeper",
     "forbidden_phrase_retry": "gatekeeper",
     "group_reply_planner": "gatekeeper",
+    "agent_loop_companion": "default",
+    "agent_loop_utility": "default",
+    "agent_loop_tool_step": "default",
+    "sleep_time_consolidate": "summary",
+    "heartbeat_eval": "summary",
+    "heartbeat_speak": "default",
+    "subagent_polish": "default",
 }
 
 CALLER_TASK_PATTERNS: dict[str, str] = {
     "natural_reply_polish_*": "reply_polish",
+    "agent_loop_step_*": "default",
+    "chat_tool_reasoning_*": "tool_reasoning",
+    "chat_delegate_reasoning_*": "tool_reasoning",
+    "chat_default_reply_*": "default",
 }
 
 CALLER_DESCRIPTIONS: dict[str, str] = {
@@ -97,10 +108,18 @@ CALLER_DESCRIPTIONS: dict[str, str] = {
     "character_thought": "角色自然对话的轻量内心草稿（立场/情绪档/意图）。",
     "forbidden_phrase_retry": "自然对话禁词命中后的约束重写。",
     "group_reply_planner": "QQ 群免 @ 时，用看门人模型判断这条要不要开口。",
+    "agent_loop_companion": "V2 主循环陪聊（桌面 / QQ 私聊）。",
+    "agent_loop_utility": "V2 主循环群聊互动与工具执行。",
+    "agent_loop_tool_step": "V2 主循环工具推理步骤。",
+    "sleep_time_consolidate": "后台空闲期智能记忆反刍（Sleep-Time）。",
+    "heartbeat_eval": "自主心跳评估（判断是否主动搭话）。",
+    "heartbeat_speak": "自主心跳主动发言。",
+    "subagent_polish": "后台副脑完成回报的自然润色。",
 }
 
 CALLER_PATTERN_DESCRIPTIONS: dict[str, str] = {
     "natural_reply_polish_*": "不同场景下的自然回复润色。",
+    "agent_loop_step_*": "V2 主循环多步工具回调推理。",
 }
 
 

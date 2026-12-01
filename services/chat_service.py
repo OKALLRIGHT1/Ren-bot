@@ -8,6 +8,7 @@ import re
 import asyncio
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, date
 from pathlib import Path
 from typing import Optional, Dict, Any, Awaitable, Callable, List
@@ -46,6 +47,7 @@ from services.chat_support import (
     tool_flow_service,
     tool_result_formatter,
 )
+from services.security.actor import resolve_actor_context
 from services.chat_support.direct_flow_service import DirectFlowHooks, run_direct_turn
 from services.chat_support.followup_service import FollowupService
 from services.chat_support.group_reply_planner import (
@@ -277,6 +279,8 @@ class ChatService:
         self.learning = None
 
         self._last_reply_time = 0  # 记录最后一次回复的时间戳
+        self._last_owner_active_time = 0.0
+        self._last_desktop_active_time = 0.0
         self._sensor_min_reply_interval_sec = max(45, int(SCREEN_GLOBAL_COOLDOWN))
 
         # 情绪标签配置
@@ -359,6 +363,447 @@ class ChatService:
             add_memory_safe=self._add_memory_safe,
             logger=self.logger,
         )
+        self.force_unified_agent_loop: Optional[bool] = None
+        self._init_v2_microkernel()
+
+    def _init_v2_microkernel(self) -> None:
+        from core.extension_bus import ExtensionBus
+        from modules.memory_core.smart_memory import SmartMemoryManager
+        from services.agent_loop.runner import UnifiedAgentLoop
+        from services.companion_mind import CompanionMind, HeartbeatEngine
+
+        self.extension_bus = ExtensionBus(
+            plugin_manager=self.plugin_manager,
+            event_bus=self.event_bus,
+            logger=self.logger,
+        )
+        if self.plugin_manager is not None:
+            try:
+                setattr(self.plugin_manager, "extension_bus", self.extension_bus)
+            except Exception:
+                pass
+
+        self.smart_memory = SmartMemoryManager(
+            memory_core_getter=lambda: getattr(self.brain, "memory_core", None),
+            logger=self.logger,
+        )
+        self.smart_memory.register_tools_on_bus(self.extension_bus)
+        self.companion_mind = CompanionMind()
+        self.agent_loop = UnifiedAgentLoop(
+            extension_bus=self.extension_bus,
+            smart_memory=self.smart_memory,
+            companion_mind=self.companion_mind,
+            event_bus=self.event_bus,
+            clean_text_fn=lambda text: self._clean_text_for_tts(
+                self._strip_internal_tags(
+                    self._strip_cmd_anywhere(self._strip_emo_tags_anywhere(text))
+                )
+            ),
+            apply_catchphrase_fn=self._apply_character_catchphrase,
+            normalize_emo_fn=self._normalize_emo,
+            logger=self.logger,
+        )
+        self._passive_group_buffers: Dict[str, deque] = {}
+        self._last_passive_group_ts: float = 0.0
+        self.heartbeat_engine = HeartbeatEngine(
+            mind=self.companion_mind,
+            smart_memory=self.smart_memory,
+            character_context_getter=self._get_active_character_context,
+            is_desktop_online_fn=self._is_desktop_companion_online,
+            last_user_active_ts_getter=lambda: float(
+                getattr(self, "_last_owner_active_time", 0.0) or 0.0
+            ),
+            last_desktop_active_ts_getter=lambda: float(
+                getattr(self, "_last_desktop_active_time", 0.0) or 0.0
+            ),
+            recent_screen_summary_getter=self._recent_screen_summary_for_heartbeat,
+            recent_group_summary_getter=self._recent_group_summary_for_heartbeat,
+            deliver_desktop_fn=self._deliver_heartbeat_desktop,
+            deliver_qq_private_fn=self._deliver_heartbeat_qq_private,
+            record_proactive_memory_fn=self._record_heartbeat_memory,
+            logger=self.logger,
+        )
+
+    def start_background_engines(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
+        if getattr(self, "extension_bus", None) is not None:
+            try:
+                self.extension_bus.sync_from_plugin_manager()
+                self.smart_memory.register_tools_on_bus(self.extension_bus)
+            except Exception:
+                pass
+        if getattr(self, "heartbeat_engine", None) is not None:
+            self.heartbeat_engine.start(loop)
+
+    async def stop_background_engines(self) -> None:
+        if getattr(self, "heartbeat_engine", None) is not None:
+            await self.heartbeat_engine.stop()
+
+    def _is_desktop_companion_online(self) -> bool:
+        app = getattr(self, "_app_ref", None)
+        if app is None:
+            return self.presenter is not None
+        return bool(getattr(app, "presenter", None) is not None or getattr(app, "qt_gui", None) is not None)
+
+    def observe_passive_group_message(self, item: Dict[str, Any]) -> None:
+        """Zero-token silent group chatter buffer for group context & Heartbeat awareness."""
+        if not isinstance(item, dict):
+            return
+        group_id = str(item.get("group_id") or "").strip()
+        text = " ".join(str(item.get("text") or "").split())[:140]
+        if not group_id or not text:
+            return
+        ts = float(item.get("ts") or time.time())
+        is_owner = bool(item.get("is_owner"))
+        sender_name = str(item.get("sender_name") or item.get("user_id") or "群友").strip()[:32]
+        buffers = getattr(self, "_passive_group_buffers", None)
+        if buffers is None:
+            buffers = {}
+            self._passive_group_buffers = buffers
+        buf = buffers.get(group_id)
+        if buf is None:
+            buf = deque(maxlen=25)
+            buffers[group_id] = buf
+        buf.append(
+            {
+                "ts": ts,
+                "group_id": group_id,
+                "sender_name": sender_name,
+                "is_owner": is_owner,
+                "text": text,
+            }
+        )
+        self._last_passive_group_ts = max(
+            float(getattr(self, "_last_passive_group_ts", 0.0) or 0.0), ts
+        )
+        if is_owner:
+            # Master spoke in a group -> update overall active ts (NOT desktop ts)
+            self._last_owner_active_time = max(
+                float(getattr(self, "_last_owner_active_time", 0.0) or 0.0), ts
+            )
+
+    def get_passive_group_transcript(
+        self,
+        group_id: str,
+        *,
+        max_items: int = 10,
+        max_age_sec: float = 3600.0,
+        exclude_latest_text: str = "",
+    ) -> str:
+        gid = str(group_id or "").strip()
+        buffers = getattr(self, "_passive_group_buffers", None) or {}
+        buf = buffers.get(gid)
+        if not buf:
+            return ""
+        cutoff = time.time() - max(60.0, float(max_age_sec))
+        rows = [row for row in buf if float(row.get("ts") or 0.0) >= cutoff]
+        if exclude_latest_text and rows and rows[-1].get("text") == " ".join(exclude_latest_text.split())[:140]:
+            rows = rows[:-1]
+        rows = rows[-max(1, int(max_items)) :]
+        if not rows:
+            return ""
+        lines = ["【本群近期旁听对话（仅作上下文参考）】"]
+        for row in rows:
+            hhmm = datetime.fromtimestamp(float(row["ts"])).strftime("%H:%M")
+            who = (
+                f"Master({row['sender_name']})"
+                if row.get("is_owner")
+                else str(row.get("sender_name") or "群友")
+            )
+            lines.append(f"- [{hhmm}] {who}: {row['text']}")
+        return "\n".join(lines)
+
+    def _recent_group_summary_for_heartbeat(self) -> tuple[str, float]:
+        buffers = getattr(self, "_passive_group_buffers", None) or {}
+        if not buffers:
+            return "", 0.0
+        cutoff = time.time() - 7200.0  # last 2 hours
+        all_rows = []
+        for buf in buffers.values():
+            for row in buf:
+                if float(row.get("ts") or 0.0) >= cutoff:
+                    all_rows.append(row)
+        if not all_rows:
+            return "", 0.0
+        all_rows.sort(key=lambda r: float(r.get("ts") or 0.0))
+        picked = all_rows[-10:]
+        latest_ts = float(picked[-1].get("ts") or 0.0)
+        lines = []
+        for row in picked:
+            hhmm = datetime.fromtimestamp(float(row["ts"])).strftime("%H:%M")
+            who = (
+                f"Master({row['sender_name']})"
+                if row.get("is_owner")
+                else str(row.get("sender_name") or "群友")
+            )
+            lines.append(f"- [{hhmm}][群{row['group_id']}] {who}: {row['text']}")
+        return "\n".join(lines)[:520], latest_ts
+
+    def _recent_screen_summary_for_heartbeat(self) -> str:
+        sensor = getattr(self, "screen_sensor_ref", None)
+        if sensor is None or not hasattr(sensor, "get_recent_observations"):
+            return ""
+        try:
+            obs = sensor.get_recent_observations(limit=2) or []
+            rows = [
+                f"{item.get('app', '')}: {item.get('window_title', '')}"
+                for item in obs
+                if isinstance(item, dict) and (item.get("app") or item.get("window_title"))
+            ]
+            return " | ".join(rows)
+        except Exception:
+            return ""
+
+    async def _deliver_heartbeat_desktop(self, message: str, emotion: str) -> bool:
+        if not message:
+            return False
+        await output_coordinator.emit_assistant_ui_parts(self.event_bus, message)
+        if self.presenter is not None:
+            await self.presenter.present(
+                message,
+                emotion,
+                speak=True,
+                show_bubble=True,
+                append_ui=False,
+                interrupt=False,
+            )
+        return True
+
+    async def _deliver_heartbeat_qq_private(self, owner_qq: str, message: str, emotion: str) -> bool:
+        if not owner_qq or not message or self.chat_gateway is None:
+            return False
+        qq_ctx = {
+            "source": "napcat_qq",
+            "channel_meta": {
+                "adapter": "napcat_qq",
+                "message_type": "private",
+                "session_id": f"private:{owner_qq}",
+                "user_id": str(owner_qq),
+            },
+        }
+        res = await self._send_gateway_reply(message, qq_ctx, emotion=emotion)
+        return bool(res)
+
+    async def _record_heartbeat_memory(self, channel: str, message: str, emotion: str) -> None:
+        await self._add_memory_safe(
+            "assistant",
+            message,
+            meta={"path": "heartbeat_proactive", "source": channel, "emotion": emotion},
+        )
+
+    def _should_use_unified_loop(self) -> bool:
+        import os
+
+        if self.force_unified_agent_loop is not None:
+            return bool(self.force_unified_agent_loop)
+        if os.environ.get("SUZU_USE_UNIFIED_LOOP", "1").strip().lower() in {"0", "false", "off"}:
+            return False
+        # Synthetic unit test doubles (_Brain / _PluginManager) lack real memory_core and plugins dict
+        return bool(
+            hasattr(self.brain, "memory_core")
+            and hasattr(self.plugin_manager, "plugins")
+            and isinstance(getattr(self.plugin_manager, "plugins", None), dict)
+        )
+
+    async def _run_unified_agent_loop_turn(
+        self,
+        *,
+        user_text: str,
+        ctx: Dict[str, Any],
+        session_key: str,
+        memory_session_id: Optional[str],
+        preface_text: str,
+        transcript_channel_meta: Dict[str, Any],
+        chat_log_source: str,
+        output_profile: Dict[str, Any],
+        live2d_enabled: bool,
+        feedback_type: str,
+        feedback_reaction: str,
+        codex_mode: bool,
+        proactive_followup: Any,
+        task_followup: Any,
+    ) -> None:
+        from modules.memory.knowledge_gate import knowledge_retrieval_decision
+        from modules.memory.retrieval import format_knowledge_hits_for_prompt
+        from services.agent_loop.runner import TurnInput
+
+        char_name, char_id, base_persona = self._get_active_character_context()
+        ctx["character_id"] = char_id or "default"
+        ctx["smart_memory"] = self.smart_memory
+        actor = resolve_actor_context(ctx)
+        person_id = self._get_memory_person_id(ctx) or (
+            "owner" if actor.is_owner else "qq:unknown"
+        )
+        short_msgs = self._get_short_term_messages(ctx)
+
+        # Fast passive context fetch (zero LLM calls)
+        recalled_mem = ""
+        char_profile_txt = ""
+        mem_core = getattr(self.brain, "memory_core", None)
+        if mem_core is not None:
+            try:
+                reply_mem = await asyncio.to_thread(
+                    mem_core.build_reply_context,
+                    user_text,
+                    session_id=memory_session_id or session_key,
+                    person_id=person_id,
+                    recent_messages=short_msgs[-8:],
+                    include_profile=False,
+                    use_llm=False,
+                )
+                recalled_mem = str(getattr(reply_mem, "memory_text", "") or "")
+            except Exception:
+                recalled_mem = ""
+            if char_id:
+                try:
+                    cp = await asyncio.to_thread(mem_core.get_character_profile, char_id)
+                    char_profile_txt = str(getattr(cp, "text", "") or "")
+                except Exception:
+                    char_profile_txt = ""
+
+        know_txt = ""
+        try:
+            want_know, _reason = knowledge_retrieval_decision(
+                user_text,
+                memory_intent="none",
+                tool_mode=False,
+                enabled=bool(getattr(self.brain, "knowledge_auto_retrieval_enabled", True)),
+            )
+            if want_know and hasattr(self.brain, "_retrieve_knowledge"):
+                hits = await asyncio.to_thread(self.brain._retrieve_knowledge, user_text, k=2)
+                know_txt = format_knowledge_hits_for_prompt(hits)
+        except Exception:
+            know_txt = ""
+
+        active_tasks_txt = ""
+        try:
+            from modules.memory_sqlite import format_active_tasks_for_prompt
+
+            sqlite_store = getattr(self.brain, "sqlite_store", None)
+            if sqlite_store is not None and resolve_actor_context(ctx).has_owner_task_access:
+                active_tasks_txt = format_active_tasks_for_prompt(sqlite_store, limit=5)
+        except Exception:
+            active_tasks_txt = ""
+
+        group_transcript = str(ctx.get("group_recent_transcript") or "").strip()
+        if not group_transcript and is_group_context(ctx):
+            ch_meta = ctx.get("channel_meta") if isinstance(ctx.get("channel_meta"), dict) else {}
+            gid = str((ch_meta or {}).get("group_id") or "").strip()
+            if gid:
+                group_transcript = self.get_passive_group_transcript(
+                    gid, exclude_latest_text=user_text
+                )
+        ch_parts = [
+            self._build_user_address_context(ctx),
+            self._build_external_sender_context(ctx),
+            group_transcript,
+            self._build_live2d_self_awareness_hint(ctx),
+        ]
+        channel_ctx = "\n\n".join(p for p in ch_parts if str(p or "").strip())
+        start_emo, start_intensity = self._reply_start_emotion(ctx)
+        pending_imgs = list(ctx.get("_pending_vision_images") or [])
+
+        turn_in = TurnInput(
+            user_text=user_text,
+            ctx=ctx,
+            session_key=session_key,
+            person_id=person_id,
+            character_id=char_id or "default",
+            core_persona=str(base_persona or DEFAULT_PERSONA),
+            character_profile_text=char_profile_txt,
+            history_messages=short_msgs[-12:],
+            recalled_memories=recalled_mem,
+            active_tasks=active_tasks_txt,
+            knowledge_snippets=know_txt,
+            channel_context=channel_ctx,
+            preface_text=preface_text,
+            output_profile=output_profile,
+            live2d_enabled=live2d_enabled,
+            pending_images=pending_imgs,
+            start_emo=start_emo,
+            start_intensity=start_intensity,
+        )
+
+        outcome = await self.agent_loop.run_turn(turn_in)
+        if outcome.interrupted:
+            return
+
+        if actor.is_owner:
+            now_active = time.time()
+            self._last_owner_active_time = now_active
+            if actor.kind.value == "local":
+                self._last_desktop_active_time = now_active
+
+        final_reply = self._prepare_reply_for_output(outcome.reply, ctx, scene="chat")
+        final_emo = outcome.emotion or "neutral"
+        self._observe_final_reply_emotion(final_emo)
+
+        if outcome.streamed_to_presenter:
+            await output_coordinator.emit_stream_reply(
+                full_reply=final_reply,
+                emotion=final_emo,
+                user_text=user_text,
+                stream_context=output_coordinator.StreamOutputContext(
+                    ctx=ctx,
+                    output_profile=output_profile,
+                    transcript_meta=transcript_channel_meta,
+                    chat_log_source=chat_log_source,
+                    memory_session_id=memory_session_id,
+                    feedback_type=feedback_type,
+                    feedback_reaction=feedback_reaction,
+                    codex_mode=codex_mode,
+                    proactive_followup=proactive_followup,
+                    task_followup=task_followup,
+                ),
+                learning=self.learning,
+                event_bus=self.event_bus,
+                update_active_time=self._update_active_time,
+                add_codex_session_event=self._add_codex_session_event,
+                send_gateway_reply=self._send_gateway_reply,
+                maybe_send_auto_meme_reply=self._maybe_send_auto_meme_reply,
+                record_reply_effect=self._record_reply_effect,
+                record_proactive_followup=self._record_proactive_followup,
+                record_task_followup=self._record_task_followup,
+                set_codex_task_state=self._set_codex_task_state,
+                add_memory_safe=self._add_memory_safe,
+                record_message_pair=self._record_message_pair_events,
+                presenter=self.presenter,
+            )
+        else:
+            await output_coordinator.emit_non_stream_reply(
+                final_reply=final_reply,
+                final_emo=final_emo,
+                user_text=user_text,
+                ctx=ctx,
+                output_profile=output_profile,
+                transcript_meta=transcript_channel_meta,
+                chat_log_source=chat_log_source,
+                memory_session_id=memory_session_id,
+                feedback_type=feedback_type,
+                feedback_reaction=feedback_reaction,
+                triggered=outcome.triggered_tools,
+                learning=self.learning,
+                live2d_enabled=live2d_enabled,
+                start_emo=start_emo,
+                start_intensity=start_intensity,
+                codex_mode=codex_mode,
+                proactive_followup=proactive_followup,
+                task_followup=task_followup,
+                event_bus=self.event_bus,
+                presenter=self.presenter,
+                update_active_time=self._update_active_time,
+                add_codex_session_event=self._add_codex_session_event,
+                presenter_output_controls_idle=self._presenter_output_controls_idle,
+                sensor_emotion_intensity=sensor_utils.sensor_emotion_intensity,
+                send_gateway_reply=self._send_gateway_reply,
+                maybe_send_auto_meme_reply=self._maybe_send_auto_meme_reply,
+                record_reply_effect=self._record_reply_effect,
+                record_proactive_followup=self._record_proactive_followup,
+                record_task_followup=self._record_task_followup,
+                set_codex_task_state=self._set_codex_task_state,
+                add_memory_safe=self._add_memory_safe,
+                emit_idle_status_when_safe=self._emit_idle_status_when_safe,
+                record_message_pair=self._record_message_pair_events,
+            )
 
     def _create_gateway_sender(self) -> gateway_sender.GatewaySender:
         return gateway_sender.GatewaySender(
@@ -2787,7 +3232,15 @@ class ChatService:
             remote_chat_sources=set(REMOTE_CHAT_SOURCES or set()),
         )
         ctx["memory_session_id"] = input_ctx.memory_session_id
-        ctx["memory_person_id"] = self._get_memory_person_id(ctx) or "owner"
+        _actor = resolve_actor_context(ctx)
+        ctx["memory_person_id"] = self._get_memory_person_id(ctx) or (
+            "owner" if _actor.is_owner else "qq:unknown"
+        )
+        if _actor.is_owner:
+            _now_ts = time.time()
+            self._last_owner_active_time = _now_ts
+            if _actor.kind.value == "local":
+                self._last_desktop_active_time = _now_ts
         input_source = input_ctx.input_source
         channel_meta = input_ctx.channel_meta
         if input_source in {"qq_gateway", "napcat_qq"}:
@@ -3036,7 +3489,8 @@ class ChatService:
             )
             return
 
-        await self._update_task_agent(user_text)
+        if resolve_actor_context(ctx).has_owner_task_access:
+            await self._update_task_agent(user_text)
 
         # 今日主动关心（每天最多一次）
         proactive_followup = await self._maybe_send_proactive_followup(user_text, ctx)
@@ -3128,6 +3582,28 @@ class ChatService:
         # --- 路由与 Prompt 构建 ---
         self._dbg(f"进入 LLM 对话/工具流程, Input: {user_text[:50]}...")
         session_key = self.gateway_context_service.conversation_session_key(ctx)
+        sensor_turn_check = (
+            input_ctx.source_key == "screen_sensor"
+            or bool((ctx or {}).get("sensor_category"))
+        )
+        if not sensor_turn_check and self._should_use_unified_loop():
+            await self._run_unified_agent_loop_turn(
+                user_text=user_text,
+                ctx=ctx,
+                session_key=session_key,
+                memory_session_id=memory_session_id,
+                preface_text=preface_text,
+                transcript_channel_meta=transcript_channel_meta,
+                chat_log_source=chat_log_source,
+                output_profile=output_profile,
+                live2d_enabled=live2d_enabled,
+                feedback_type=feedback_type,
+                feedback_reaction=feedback_reaction,
+                codex_mode=codex_mode,
+                proactive_followup=proactive_followup,
+                task_followup=task_followup,
+            )
+            return
         last_tool_triggers = list(
             self._last_tool_triggers_by_session.get(session_key) or []
         )

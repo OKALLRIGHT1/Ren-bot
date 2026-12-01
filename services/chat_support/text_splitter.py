@@ -27,6 +27,14 @@ def split_chat_text_parts(text: str, *, max_len: int = 55) -> List[str]:
         return []
     if "```" in clean:
         return [clean]
+    # Support explicit natural multi-bubble pause marker `||`
+    if "||" in clean and not re.search(r"https?://\S*\|\|", clean):
+        explicit_segments = [seg.strip() for seg in clean.split("||") if seg.strip()]
+        if len(explicit_segments) > 1:
+            merged_segments: List[str] = []
+            for seg in explicit_segments:
+                merged_segments.extend(split_chat_text_parts(seg, max_len=max_len))
+            return [item for item in merged_segments if item]
     clean = re.sub(r"\n{3,}", "\n\n", clean)
 
     blocks = [block.strip() for block in re.split(r"\n\s*\n", clean) if block.strip()]

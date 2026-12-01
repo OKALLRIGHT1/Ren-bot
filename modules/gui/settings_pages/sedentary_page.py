@@ -16,7 +16,7 @@ except Exception:
         return {}
 
     def update_runtime_settings(patch):
-        return patch or {}
+        raise RuntimeError("运行时设置存储不可用")
 
 
 try:
@@ -228,6 +228,8 @@ class SedentarySettingsPage(QtWidgets.QWidget):
             int(state["sedentary_popup_auto_close_seconds"])
         )
 
+        self._loaded_state = self.collect_state()
+
     def collect_state(self) -> dict:
         return {
             "sedentary_reminder_minutes": int(self.sedentary_reminder_minutes.value()),
@@ -281,8 +283,14 @@ class SedentarySettingsPage(QtWidgets.QWidget):
         show_sedentary_popup_dialog(self, options)
 
     def save_state(self) -> None:
-        new_settings = self.collect_state()
-        update_runtime_settings(new_settings)
+        state = self.collect_state()
+        new_settings = {key: value for key, value in state.items() if self._loaded_state[key] != value}
+        try:
+            update_runtime_settings(new_settings)
+        except (OSError, RuntimeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "久坐提醒", f"配置保存失败：{exc}")
+            return
+        self._loaded_state = state
         apply_result = {}
         if getattr(self.main_app, "apply_external_settings", None):
             try:

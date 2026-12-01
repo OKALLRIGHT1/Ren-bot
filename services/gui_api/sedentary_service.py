@@ -164,22 +164,18 @@ class SedentaryGuiService:
         body = _as_dict(payload)
         if not body:
             return {"ok": False, "error": "empty_payload"}
-        current = self._normalize(self._runtime())
-        merged = dict(current)
-        for key in SEDENTARY_KEYS:
-            if key in body:
-                merged[key] = body.get(key)
-        settings = self._normalize(merged)
+        normalized = self._normalize(body)
+        patch = {key: normalized[key] for key in SEDENTARY_KEYS if key in body}
         if self._update_runtime is None:
             return {"ok": False, "error": "runtime_store_unavailable"}
         try:
-            self._update_runtime(settings)
+            settings = self._normalize(self._update_runtime(patch))
         except Exception as exc:
             return {"ok": False, "error": str(exc) or "save_failed"}
         apply_result: Dict[str, Any] = {}
         if self._apply_settings is not None:
             try:
-                raw = self._apply_settings(settings)
+                raw = self._apply_settings(patch)
                 apply_result = _as_dict(raw)
             except Exception as exc:
                 apply_result = {"error": str(exc)}

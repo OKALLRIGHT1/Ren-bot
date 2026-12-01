@@ -73,12 +73,16 @@ def mask_model_row(model_id: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         "model": str(row.get("model") or ""),
         "base_url": str(row.get("base_url") or ""),
         "provider": str(row.get("provider") or ""),
-        "api_style": str(row.get("api_style") or row.get("api_mode") or ""),
+        "api_style": str(row.get("api_style") or ""),
+        "api_mode": str(row.get("api_mode") or ""),
+        "api_key_env": str(row.get("api_key_env") or ""),
         "purposes": purposes,
         "has_api_key": bool(api_key.strip()),
         "embedding_dimension": row.get("embedding_dimension"),
+        "embedding_api_url": str(row.get("embedding_api_url") or ""),
         "embedding_endpoint_path": row.get("embedding_endpoint_path") or "",
         "embedding_provider": row.get("embedding_provider") or "",
+        "embedding_timeout": row.get("embedding_timeout"),
         "endpoint_path": row.get("endpoint_path") or "",
         "edit_endpoint_path": row.get("edit_endpoint_path") or "",
         "notes": str(row.get("notes") or ""),
@@ -183,14 +187,38 @@ class ModelsCatalogService:
                 return renamed
         current = dict(data["models"].get(model_id) or {})
         secret = SecretUpdate.parse(payload.get("api_key"))
-        current["model"] = str(payload.get("model") or current.get("model") or "").strip()
-        current["base_url"] = str(payload.get("base_url") or current.get("base_url") or "").strip()
+        if "model" in payload:
+            current["model"] = str(payload.get("model") or "").strip()
+        else:
+            current["model"] = str(current.get("model") or "").strip()
+        if "base_url" in payload:
+            current["base_url"] = str(payload.get("base_url") or "").strip()
+        else:
+            current["base_url"] = str(current.get("base_url") or "").strip()
         if "provider" in payload:
-            current["provider"] = str(payload.get("provider") or "").strip()
-        if "api_style" in payload or "api_mode" in payload:
-            current["api_style"] = str(
-                payload.get("api_style") or payload.get("api_mode") or ""
-            ).strip()
+            prov_val = str(payload.get("provider") or "").strip()
+            if prov_val:
+                current["provider"] = prov_val
+            else:
+                current.pop("provider", None)
+        if "api_style" in payload:
+            style_val = str(payload.get("api_style") or "").strip()
+            if style_val:
+                current["api_style"] = style_val
+            else:
+                current.pop("api_style", None)
+        if "api_mode" in payload:
+            mode_val = str(payload.get("api_mode") or "").strip()
+            if mode_val:
+                current["api_mode"] = mode_val
+            else:
+                current.pop("api_mode", None)
+        if "api_key_env" in payload:
+            env_val = str(payload.get("api_key_env") or "").strip()
+            if env_val:
+                current["api_key_env"] = env_val
+            else:
+                current.pop("api_key_env", None)
         if "purposes" in payload or "purpose" in payload:
             purposes = payload.get("purposes")
             if purposes is None and payload.get("purpose") is not None:
@@ -198,14 +226,20 @@ class ModelsCatalogService:
             current["purposes"] = normalize_purposes(purposes)
         for key in (
             "embedding_dimension",
+            "embedding_api_url",
             "embedding_endpoint_path",
             "embedding_provider",
+            "embedding_timeout",
             "endpoint_path",
             "edit_endpoint_path",
             "notes",
         ):
             if key in payload:
-                current[key] = payload.get(key)
+                val = payload.get(key)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    current.pop(key, None)
+                else:
+                    current[key] = val.strip() if isinstance(val, str) else val
         current["api_key"] = secret.apply(str(current.get("api_key") or ""))
         if not current["api_key"]:
             current.pop("api_key", None)
@@ -213,6 +247,68 @@ class ModelsCatalogService:
         if not self._write(data):
             return {"ok": False, "error": "write_failed"}
         return {"ok": True, "data": self.list_catalog()}
+
+    def resolve_probe_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve unsaved model/provider form fields against stored secrets for probing."""
+        import os
+
+        data = self._load()
+        target_id = str(
+            payload.get("original_id")
+            or payload.get("id")
+            or payload.get("model_id")
+            or ""
+        ).strip()
+        stored_model = (
+            dict(data["models"].get(target_id) or {})
+            if target_id and isinstance(data["models"].get(target_id), dict)
+            else {}
+        )
+        provider_id = str(
+            payload.get("provider")
+            if "provider" in payload
+            else stored_model.get("provider") or ""
+        ).strip()
+        stored_provider = (
+            dict(data["providers"].get(provider_id) or {})
+            if provider_id and isinstance(data["providers"].get(provider_id), dict)
+            else {}
+        )
+        # If probing a provider directly via provider_id / original_id
+        if not stored_model and not provider_id and target_id:
+            if isinstance(data["providers"].get(target_id), dict):
+                stored_provider = dict(data["providers"].get(target_id) or {})
+
+        base_url = str(payload.get("base_url") or "").strip()
+        if not base_url:
+            base_url = str(stored_provider.get("base_url") or "").strip()
+
+        secret = SecretUpdate.parse(payload.get("api_key"))
+        if secret.action == "replace":
+            api_key = secret.value
+        elif secret.action == "clear":
+            api_key = ""
+        else:
+            api_key = str(stored_model.get("api_key") or "").strip()
+            if not api_key:
+                api_key = str(stored_provider.get("api_key") or "").strip()
+
+        if not api_key:
+            env_spec = str(
+                payload.get("api_key_env") or stored_model.get("api_key_env") or ""
+            ).strip()
+            for env_name in [x.strip() for x in env_spec.split(",") if x.strip()]:
+                env_val = os.getenv(env_name, "").strip()
+                if env_val:
+                    api_key = env_val
+                    break
+
+        return {
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": str(payload.get("model") or "").strip(),
+            "api_style": str(payload.get("api_style") or "").strip(),
+        }
 
     def delete_model(self, model_id: str) -> Dict[str, Any]:
         model_id = str(model_id or "").strip()

@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib import error, request
@@ -88,6 +89,7 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         group_whitelist: Optional[List[str]] = None,
         group_blacklist: Optional[List[str]] = None,
         group_no_at_keywords: Optional[List[str]] = None,
+        passive_group_observer: Optional[Callable[[Dict[str, Any]], None]] = None,
         ws_action_sender: Optional[
             Callable[[str, Dict[str, Any], float], Awaitable[Dict[str, Any]]]
         ] = None,
@@ -132,6 +134,7 @@ class NapCatOneBotAdapter(BaseChatAdapter):
             for item in (group_no_at_keywords or [])
             if str(item).strip()
         ]
+        self.passive_group_observer = passive_group_observer
         self.ws_action_sender = ws_action_sender
         self.allowed_file_roots = self._build_allowed_file_roots()
 
@@ -753,28 +756,46 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         if not self._passes_filter(message_type, user_id, payload.get("group_id")):
             return None
 
+        sender = payload.get("sender") or {}
+        sender_name = str(sender.get("card") or sender.get("nickname") or user_id)
+        is_owner = bool(user_id and user_id in self.owner_user_ids)
+
         targets_self = False
         if message_type == "group":
             if not self.allow_group:
                 return None
             targets_self = self._message_targets_self(payload, self_id)
+            stripped_group_text = self._strip_self_mentions(raw_message, self_id).strip()
+            observer = getattr(self, "passive_group_observer", None)
+            if callable(observer) and stripped_group_text:
+                try:
+                    observer(
+                        {
+                            "group_id": str(payload.get("group_id") or ""),
+                            "session_id": f"group:{payload.get('group_id')}",
+                            "user_id": user_id,
+                            "sender_name": sender_name,
+                            "is_owner": is_owner,
+                            "text": stripped_group_text,
+                            "targets_self": bool(targets_self),
+                            "ts": time.time(),
+                        }
+                    )
+                except Exception:
+                    pass
             if self.group_require_at and not targets_self:
                 if not self._allow_group_without_at(raw_message):
                     return None
             session_id = f"group:{payload.get('group_id')}"
             # 展示文本去掉 @，但必须把“已@我”写进 metadata，
             # 否则下游插件 access_control 会误判为未 @。
-            raw_message = self._strip_self_mentions(raw_message, self_id).strip()
+            raw_message = stripped_group_text
             if not raw_message:
                 return None
         else:
             if not self.allow_private:
                 return None
             session_id = f"private:{user_id}"
-
-        sender = payload.get("sender") or {}
-        sender_name = str(sender.get("card") or sender.get("nickname") or user_id)
-        is_owner = bool(user_id and user_id in self.owner_user_ids)
 
         metadata: Dict[str, Any] = {
             "adapter": "napcat_qq",

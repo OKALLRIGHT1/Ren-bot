@@ -18,6 +18,8 @@ from datetime import timedelta
 from urllib.parse import unquote, urlparse
 
 import config
+from core.process_lifecycle import RESTART_EXIT_CODE
+from integrations import gui_costumes
 
 
 def napcat_watchdog_delay(
@@ -533,11 +535,10 @@ class Live2DApplication:
             target=_worker, name="external-services-autostart", daemon=True
         ).start()
 
-    def _save_runtime_settings(self, settings: Dict[str, Any]):
-        from modules.runtime_settings import save_runtime_settings
+    def _save_runtime_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        from modules.runtime_settings import update_runtime_settings
 
-        if not save_runtime_settings(settings, path=self.runtime_settings_path) and self.logger:
-            self.logger.warning(f"保存运行时设置失败: {self.runtime_settings_path}")
+        return update_runtime_settings(patch, path=self.runtime_settings_path)
 
     def _publish_gui_activity_endpoint(self) -> None:
         server = getattr(self, "gui_http_server", None)
@@ -564,8 +565,7 @@ class Live2DApplication:
         if access_token:
             patch["gui_access_token"] = access_token
         if not all(settings.get(key) == value for key, value in patch.items()):
-            settings.update(patch)
-            self._save_runtime_settings(settings)
+            settings = self._save_runtime_settings(patch)
             if self.logger:
                 self.logger.info(f"GUI activity endpoint published: {endpoint}")
         self._sync_live2d_activity_settings(settings)
@@ -770,8 +770,16 @@ class Live2DApplication:
         if not napcat_access_token:
             napcat_access_token = secrets.token_urlsafe(32)
         if str(settings.get("napcat_access_token") or "").strip() != napcat_access_token:
+            from modules.runtime_settings import edit_runtime_settings
+
+            def ensure_token(current):
+                if str(current.get("napcat_access_token") or "").strip():
+                    return None
+                return {**current, "napcat_access_token": napcat_access_token}
+
+            saved = edit_runtime_settings(ensure_token, path=self.runtime_settings_path)
+            napcat_access_token = str(saved["napcat_access_token"]).strip()
             settings["napcat_access_token"] = napcat_access_token
-            self._save_runtime_settings(settings)
         return {
             "napcat_enabled": bool(settings.get("napcat_enabled", NAPCAT_ENABLED)),
             "napcat_webhook_host": str(
@@ -1223,17 +1231,20 @@ class Live2DApplication:
                 return max(0, int(after.get("activity_config_revision") or 0))
             except Exception:
                 return 0
-        try:
-            current = int(after.get("activity_config_revision") or 0)
-        except Exception:
-            current = 0
-        revision = max(0, current) + 1
-        after["activity_config_revision"] = revision
-        try:
-            self._save_runtime_settings(after)
-        except Exception:
-            pass
-        return revision
+        from modules.runtime_settings import edit_runtime_settings
+
+        patch = {key: value for key, value in after.items() if before.get(key) != value}
+
+        def increment(current):
+            try:
+                revision = max(0, int(current.get("activity_config_revision") or 0))
+            except (TypeError, ValueError):
+                revision = 0
+            return {**current, **patch, "activity_config_revision": revision + 1}
+
+        saved = edit_runtime_settings(increment, path=self.runtime_settings_path)
+        after["activity_config_revision"] = saved["activity_config_revision"]
+        return saved["activity_config_revision"]
 
     def apply_external_settings(
         self, settings: Optional[Dict[str, Any]] = None
@@ -1345,6 +1356,9 @@ class Live2DApplication:
                 group_whitelist=external_settings["napcat_group_whitelist"],
                 group_blacklist=external_settings["napcat_group_blacklist"],
                 group_no_at_keywords=group_no_at_keywords,
+                passive_group_observer=getattr(
+                    self.chat_service, "observe_passive_group_message", None
+                ),
             )
             self.chat_gateway.register_adapter(napcat_adapter)
             result["napcat_live_applied"] = True
@@ -1659,8 +1673,16 @@ class Live2DApplication:
                     desired_http_port = std_http_port
                 except Exception:
                     pass
+        desired_http_host = str(
+            initial_external_settings.get("gui_http_host", GUI_HTTP_HOST) or "127.0.0.1"
+        ).strip()
+        if bool(initial_external_settings.get("webui_remote_enabled", False)) and desired_http_host in {
+            "127.0.0.1",
+            "localhost",
+        }:
+            desired_http_host = "0.0.0.0"
         self.gui_http_server = GuiHttpServer(
-            host=initial_external_settings.get("gui_http_host", GUI_HTTP_HOST),
+            host=desired_http_host,
             port=desired_http_port,
             path_prefix=initial_external_settings.get("gui_http_prefix", GUI_HTTP_PREFIX),
             logger=self.logger,
@@ -2191,15 +2213,13 @@ class Live2DApplication:
 
     def set_dnd_mode(self, enabled: bool) -> None:
         enabled = bool(enabled)
+        self._save_runtime_settings({"dnd_mode": enabled})
         try:
             import config as runtime_config
 
             runtime_config.DND_MODE = enabled
         except Exception:
             pass
-        settings = self._load_runtime_settings()
-        settings["dnd_mode"] = enabled
-        self._save_runtime_settings(settings)
 
     def _apply_mode_preset(self, preset: str) -> str:
         from modules.companion_mode import apply_preset
@@ -2256,10 +2276,7 @@ class Live2DApplication:
                 self.on_gui_preview_expression(exp_id)
             return
         if name == "change_costume":
-            path = str(payload.get("path") or "").strip()
-            config = payload.get("config") if isinstance(payload.get("config"), dict) else {}
-            if path:
-                self.on_gui_change_costume(path, config)
+            gui_costumes.change_by_path(payload, self.on_gui_change_costume)
             return
         if name == "send_text":
             text = str(payload.get("text") or "").strip()
@@ -2384,101 +2401,17 @@ class Live2DApplication:
             await self._send_gui_snapshot(ws)
             return
         if name == "costume_list":
-            try:
-                payload = {"type": "costumes", **self._build_gui_costumes()}
-                await self.gui_ws_server.send(ws, payload)
-            except Exception as exc:
-                await self.gui_ws_server.send(
-                    ws,
-                    {
-                        "type": "status",
-                        "text": f"Fetch costume list failed: {exc}",
-                        "level": "error",
-                    },
-                )
+            await gui_costumes.send_list(ws, self.gui_ws_server.send, self._build_gui_costumes)
             return
         if name == "costume_apply":
-            costume_name = str(
-                payload.get("value")
-                or payload.get("costume")
-                or payload.get("name")
-                or ""
-            ).strip()
-            if not costume_name:
-                await self.gui_ws_server.send(
-                    ws,
-                    {
-                        "type": "status",
-                        "text": "Costume name is empty",
-                        "level": "warn",
-                    },
-                )
-                return
-            try:
-                from modules.character_manager import character_manager
-
-                active_id = character_manager.data.get("active_id")
-                char = (character_manager.data.get("characters") or {}).get(
-                    active_id or ""
-                )
-                costumes = (char or {}).get("costumes") or {}
-                costume_entry = costumes.get(costume_name)
-                if costume_entry is None:
-                    await self.gui_ws_server.send(
-                        ws,
-                        {
-                            "type": "status",
-                            "text": "Costume not found",
-                            "level": "warn",
-                        },
-                    )
-                    return
-                if isinstance(costume_entry, dict):
-                    path = str(costume_entry.get("path") or "")
-                else:
-                    path = str(costume_entry)
-                if not path:
-                    await self.gui_ws_server.send(
-                        ws,
-                        {
-                            "type": "status",
-                            "text": "Costume path empty",
-                            "level": "warn",
-                        },
-                    )
-                    return
-                runtime_cfg = character_manager.get_costume_runtime_config(
-                    active_id, costume_name
-                )
-                character_manager.set_current_costume_name(active_id, costume_name)
-                self.on_gui_change_costume(path, runtime_cfg)
-                await self.gui_ws_server.send(
-                    ws,
-                    {
-                        "type": "status",
-                        "text": f"Switched to {costume_name}",
-                        "level": "info",
-                    },
-                )
-                await self.gui_ws_server.send(
-                    ws,
-                    {
-                        "type": "character",
-                        "name": str((char or {}).get("name") or ""),
-                        "costume": costume_name,
-                    },
-                )
-            except Exception as exc:
-                await self.gui_ws_server.send(
-                    ws,
-                    {
-                        "type": "status",
-                        "text": f"Switch costume failed: {exc}",
-                        "level": "error",
-                    },
-                )
+            await gui_costumes.apply_by_name(
+                payload, ws, self.gui_ws_server.send, self.on_gui_change_costume
+            )
             return
-        if name in {"open_panel", "open_settings", "quick_costume"}:
+        if name == "quick_costume":
+            await gui_costumes.open_picker(self.qt_ui, ws, self.gui_ws_server.send)
+            return
+        if name in {"open_panel", "open_settings"}:
             if not self.qt_ui:
                 await self.gui_ws_server.send(
                     ws, {"type": "status", "text": "Qt GUI ??????????", "level": "warn"}
@@ -2497,14 +2430,6 @@ class Live2DApplication:
                         },
                     )
                     return
-                if name == "quick_costume":
-                    if hasattr(self.qt_ui, "_on_quick_costume_clicked"):
-                        self.qt_ui._on_quick_costume_clicked()
-                    await self.gui_ws_server.send(
-                        ws, {"type": "status", "text": "???????", "level": "info"}
-                    )
-                    return
-
                 value = (
                     str(payload.get("value") or payload.get("panel") or "")
                     .strip()
@@ -2913,144 +2838,20 @@ class Live2DApplication:
         # asyncio.create_task(ensure_idle())
 
     def restart_app(self):
-        # Trigger restart flow.
-        print("🔁 [App] 接收到重启请求...")
-
-        # Restart should NOT stop external services. Keep NapCat/Ollama/etc.
-        # running across backend restarts; only full exit closes managed ones.
         self._skip_external_stop_on_cleanup = True
-        self._requested_exit_code = 0
-        self._spawn_boot_restart()
-        ui = getattr(self, "qt_ui", None)
-        app = getattr(ui, "_app", None) if ui is not None else None
-        if app is not None:
-            app.quit()
+        self._requested_exit_code = RESTART_EXIT_CODE
+        if getattr(self, "_runtime_mode", "") == "headless":
+            self._headless_stop_event.set()
             return
-        self.cleanup(stop_external_services=False)
-        raise SystemExit(0)
-
-    def _watchdog_is_running(self) -> bool:
-        """Return True when the outer main.py watchdog owns its instance lock."""
-        try:
-            from core.single_instance import SingleInstanceLock
-
-            lock = SingleInstanceLock(Path(__file__).resolve().parents[1], "watchdog")
-            acquired = lock.acquire()
-            if acquired:
-                lock.release()
-                return False
-            return True
-        except Exception as exc:
-            self.logger.warning(f"Watchdog lock check failed; scheduling restart helper: {exc}")
-            return False
-
-    def _spawn_boot_restart(self) -> None:
-        """Relaunch boot.py directly, without a visible console."""
-        import subprocess
-        import sys
-
-        root = Path(__file__).resolve().parents[1]
-        entry = root / "boot.py"
-        python_exe = os.environ.get("SUZU_PYTHON") or sys.executable
-        pythonw = str(Path(python_exe).with_name("pythonw.exe"))
-        if os.path.isfile(pythonw):
-            python_exe = pythonw
-        elif not os.path.isfile(python_exe):
-            python_exe = sys.executable
-        waiter_exe = python_exe if os.path.isfile(pythonw) else python_exe
-        env = os.environ.copy()
-        env["GUI_BACKEND"] = "qt"
-        env["SUZU_AUTOSTART_LIVE2D"] = "1"
-        env["PYTHONUNBUFFERED"] = "1"
-        flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        )
-        # The current process still owns the core lock. Launch through a waiter
-        # so the new boot.py starts only after this process has exited.
-        waiter = (
-            "import subprocess, sys, time\n"
-            "from pathlib import Path\n"
-            "from core.single_instance import SingleInstanceLock\n"
-            f"root = Path({str(root)!r})\n"
-            f"entry = Path({str(entry)!r})\n"
-            f"python_exe = {python_exe!r}\n"
-            "deadline = time.time() + 30.0\n"
-            "while time.time() < deadline:\n"
-            "    lock = SingleInstanceLock(root, 'core')\n"
-            "    if lock.acquire():\n"
-            "        lock.release()\n"
-            "        break\n"
-            "    time.sleep(0.4)\n"
-            "flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n"
-            "env = dict(**__import__('os').environ)\n"
-            "env['GUI_BACKEND'] = 'qt'\n"
-            "env['SUZU_AUTOSTART_LIVE2D'] = '1'\n"
-            "subprocess.Popen([python_exe, str(entry)], cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags)\n"
-        )
-        startupinfo = None
-        if os.name == "nt":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 0
-        try:
-            subprocess.Popen(
-                [waiter_exe, "-c", waiter],
-                cwd=str(root),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                startupinfo=startupinfo,
-                creationflags=flags,
-            )
-            self.logger.info("Scheduled direct boot.py restart")
-        except Exception as exc:
-            self.logger.error(f"Failed to restart boot.py: {exc}")
-
-    def _spawn_delayed_watchdog_restart(self) -> None:
-        """Start main.py after the current core process releases its single-instance lock."""
-        import subprocess
-        import sys
-
-        root = Path(__file__).resolve().parents[1]
-        entry = root / "main.py"
-        code = (
-            "import subprocess, sys, time\n"
-            "from pathlib import Path\n"
-            "from core.single_instance import SingleInstanceLock\n"
-            f"root = Path({str(root)!r})\n"
-            f"entry = Path({str(entry)!r})\n"
-            "deadline = time.time() + 30.0\n"
-            "while time.time() < deadline:\n"
-            "    lock = SingleInstanceLock(root, 'core')\n"
-            "    if lock.acquire():\n"
-            "        lock.release()\n"
-            "        break\n"
-            "    time.sleep(0.5)\n"
-            "flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) | getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n"
-            "subprocess.Popen([sys.executable, str(entry)], cwd=str(root), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags)\n"
-        )
-        flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        )
-        try:
-            subprocess.Popen(
-                [sys.executable, "-c", code],
-                cwd=str(root),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                creationflags=flags,
-            )
-            self.logger.info("Scheduled delayed watchdog restart helper")
-        except Exception as exc:
-            self.logger.error(f"Failed to schedule delayed watchdog restart helper: {exc}")
+        ui = getattr(self, "qt_ui", None)
+        if ui is not None:
+            ui.request_quit()
+            return
+        window = getattr(self, "_tk_window", None)
+        if window is not None:
+            window.root.after(0, window.root.quit)
+            return
+        raise SystemExit(RESTART_EXIT_CODE)
 
     def _on_chat_log(self, payload: Dict[str, Any]):
         # Relay chat log to console and event log.
@@ -3240,6 +3041,26 @@ class Live2DApplication:
             except Exception as e:
                 print(f"停止插件后台任务出错: {e}")
 
+        # Stop V2 background companion engines (Heartbeat) and close HTTP connection pools
+        if getattr(self, "chat_service", None) is not None and self.loop and self.loop.is_running():
+            try:
+                stop_fn = getattr(self.chat_service, "stop_background_engines", None)
+                if callable(stop_fn):
+                    future = asyncio.run_coroutine_threadsafe(stop_fn(), self.loop)
+                    future.result(timeout=3)
+            except Exception as e:
+                print(f"停止主动陪伴心跳服务出错: {e}")
+        try:
+            from core.llm.pool import aclose_all_pools, close_all_pools
+
+            if self.loop and self.loop.is_running():
+                future = asyncio.run_coroutine_threadsafe(aclose_all_pools(), self.loop)
+                future.result(timeout=2)
+            else:
+                close_all_pools()
+        except Exception as e:
+            print(f"关闭 LLM HTTP 连接池出错: {e}")
+
         # Drain long-term memory writeback worker before process exit.
         try:
             brain = getattr(self, "brain", None)
@@ -3259,6 +3080,23 @@ class Live2DApplication:
                 self.gui_http_server.stop()
             except Exception as e:
                 print(f"GUI HTTP shutdown error: {e}")
+        for attr, method in (
+            ("screen_sensor", "stop"),
+            ("music_sensor", "stop"),
+            ("display_mqtt_client", "loop_stop"),
+        ):
+            obj = getattr(self, attr, None)
+            stop_fn = getattr(obj, method, None) if obj is not None else None
+            if callable(stop_fn):
+                try:
+                    stop_fn()
+                except Exception:
+                    pass
+        if self.loop and self.loop.is_running():
+            try:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+            except Exception:
+                pass
         # 灏濊瘯鏈€鍚庝竴娆′繚瀛橈紙濡傛灉浠婂ぉ杩樻病鍐欐棩璁帮級
         try:
             if self.chat_gateway_server:
@@ -3527,6 +3365,12 @@ class Live2DApplication:
                     {"chat_service": self.chat_service}
                 )
             )
+            if self.chat_service and hasattr(self.chat_service, "start_background_engines"):
+                try:
+                    self.chat_service.start_background_engines(self.loop)
+                    self.logger.info("Companion Heartbeat & Sleep-Time engines started")
+                except Exception as e:
+                    self.logger.error(f"❌ 主动陪伴引擎启动失败: {e}")
 
             # 4. 启动定时调度器
             self.loop.create_task(self._scheduler_loop())
@@ -4175,6 +4019,7 @@ class Live2DApplication:
     def set_tts_enabled(self, enabled: bool):
         # Configure TTS switch.
         enabled = bool(enabled)
+        self._save_runtime_settings({"tts_enabled": enabled})
         self.tts_enabled = enabled
         if getattr(self, "tts", None):
             self.tts.enabled = enabled
@@ -4190,9 +4035,6 @@ class Live2DApplication:
         if self.presenter:
             self.presenter.set_tts_enabled(enabled)
 
-        settings = self._load_runtime_settings()
-        settings["tts_enabled"] = enabled
-        self._save_runtime_settings(settings)
 
     def set_think_motion_enabled(self, enabled: bool):
         # Configure thinking motion switch.
@@ -4487,7 +4329,7 @@ class Live2DApplication:
         if self._runtime_mode != "headless":
             return False, "headless_required"
         # restart => exit 100 and skip external stop; shutdown => stop managed services
-        self._requested_exit_code = 100 if action == "restart" else 0
+        self._requested_exit_code = RESTART_EXIT_CODE if action == "restart" else 0
         self._skip_external_stop_on_cleanup = action == "restart"
         self._headless_stop_event.set()
         return True, ""
@@ -4501,6 +4343,7 @@ class Live2DApplication:
             on_tts_toggle_callback=self.set_tts_enabled,
             on_think_toggle_callback=self.set_think_motion_enabled,
         )
+        self._tk_window = window
         window.run()
 
     def _run_qt_gui(self):

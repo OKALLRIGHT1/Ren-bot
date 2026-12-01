@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import ipaddress
 import json
+import mimetypes
 import os
 import re
 import secrets
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from aiohttp import web
 from integrations.gui_media import GuiMediaRegistry, MediaTicketError
+from modules.runtime_settings import RuntimeSettingsError, edit_runtime_settings
 from modules.paths import data_path, memory_dir
 from modules.security_redaction import is_secret_setting
 
@@ -41,7 +47,11 @@ class GuiHttpServer:
         self.logger = logger
         self.app_ref = app_ref
         self.access_token = str(access_token or "").strip()
+        self._settings_version_key = secrets.token_bytes(32)
         self.media_registry = media_registry or GuiMediaRegistry()
+        self._started_ts = time.time()
+        self._login_failures: Dict[str, list[float]] = {}
+        self._webui_dist_dir = Path(__file__).resolve().parent.parent / "webui" / "dist"
 
         self._thread: Optional[threading.Thread] = None
         self._server_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -105,10 +115,11 @@ class GuiHttpServer:
         origin = str(request.headers.get("Origin") or "").strip()
         if self._origin_allowed(origin):
             response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
         elif not origin:
             response.headers["Access-Control-Allow-Origin"] = f"http://{self.host}:{self.port}"
         response.headers["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type,Authorization,X-GUI-Token"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type,Authorization,X-GUI-Token,X-Runtime-Settings-Version"
 
     def _origin_allowed(self, origin: str) -> bool:
         if not origin:
@@ -136,7 +147,133 @@ class GuiHttpServer:
             origin_port = parsed.port
         except ValueError:
             return False
-        return int(origin_port or default_port) == int(self.port)
+        resolved_port = int(origin_port or default_port)
+        return resolved_port in {int(self.port), 5173}
+
+    WEBUI_COOKIE_NAME = "suzu_webui_session"
+    WEBUI_SESSION_TTL_SEC = 7 * 86400
+
+    @staticmethod
+    def _is_loopback_ip(raw_ip: str) -> bool:
+        val = str(raw_ip or "").strip().strip("[]")
+        if not val:
+            return False
+        if val.lower() == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(val).is_loopback
+        except ValueError:
+            return False
+
+    @classmethod
+    def _is_truly_local_request(cls, request: web.Request) -> bool:
+        """Return True ONLY for direct local loopback browsers.
+
+        Crucially returns False when traffic arrives through a local reverse proxy
+        or tunnel (frp / SakuraFrp / Cloudflare Tunnel / nginx), where request.remote
+        is 127.0.0.1 but Host is a remote domain or X-Forwarded-For / CF-Connecting-IP
+        contains a remote client IP.
+        """
+        peer = str(getattr(request, "remote", "") or "").strip()
+        if not cls._is_loopback_ip(peer):
+            return False
+
+        # Any proxy forwarding header with non-loopback client marks request as remote
+        for hdr in ("CF-Connecting-IP", "True-Client-IP", "X-Real-IP", "X-Forwarded-For", "Forwarded"):
+            raw_hdr = str(request.headers.get(hdr) or "").strip()
+            if not raw_hdr:
+                continue
+            if hdr == "Forwarded":
+                return False
+            first_ip = raw_hdr.split(",")[0].strip()
+            if not cls._is_loopback_ip(first_ip):
+                return False
+
+        raw_host = str(request.headers.get("Host") or "").strip()
+        if raw_host:
+            host_only = raw_host
+            if host_only.startswith("["):
+                host_only = host_only.split("]", 1)[0].lstrip("[")
+            elif ":" in host_only:
+                host_only = host_only.rsplit(":", 1)[0]
+            if not cls._is_loopback_ip(host_only):
+                return False
+        return True
+
+    def _effective_webui_token(self) -> str:
+        from services.gui_api.monitor_service import get_effective_webui_remote_token
+
+        return get_effective_webui_remote_token(self.access_token)
+
+    def _token_fingerprint(self) -> str:
+        tok = self._effective_webui_token()
+        return hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16] if tok else "none"
+
+    def _sign_webui_session(self, *, is_local: bool) -> str:
+        exp = int(time.time()) + self.WEBUI_SESSION_TTL_SEC
+        scope = "local" if is_local else "remote"
+        fp = self._token_fingerprint()
+        payload = f"{scope}.{exp}.{fp}"
+        sig = hmac.new(
+            self._settings_version_key, payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()[:32]
+        return f"{payload}.{sig}"
+
+    def _has_valid_session_cookie(self, request: web.Request) -> bool:
+        cookie = str(request.cookies.get(self.WEBUI_COOKIE_NAME) or "").strip()
+        if not cookie:
+            return False
+        parts = cookie.split(".")
+        if len(parts) != 4:
+            return False
+        scope, exp_str, fp, sig = parts
+        try:
+            exp = int(exp_str)
+        except ValueError:
+            return False
+        if exp < int(time.time()):
+            return False
+        # Remote requests cannot reuse a local-only bootstrap cookie; token rotation invalidates all remote cookies
+        if not self._is_truly_local_request(request) and scope != "remote":
+            return False
+        if fp != self._token_fingerprint():
+            return False
+        payload = f"{scope}.{exp_str}.{fp}"
+        expected = hmac.new(
+            self._settings_version_key, payload.encode("utf-8"), hashlib.sha256
+        ).hexdigest()[:32]
+        return secrets.compare_digest(sig, expected)
+
+    def _set_session_cookie(
+        self, request: web.Request, response: web.StreamResponse, *, is_local: bool
+    ) -> None:
+        is_https = (
+            request.scheme == "https"
+            or str(request.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+        )
+        response.set_cookie(
+            self.WEBUI_COOKIE_NAME,
+            self._sign_webui_session(is_local=is_local),
+            max_age=self.WEBUI_SESSION_TTL_SEC,
+            path="/",
+            httponly=True,
+            samesite="Lax",
+            secure=is_https,
+        )
+
+    def _is_public_webui_route(self, request: web.Request) -> bool:
+        path = str(request.path or "")
+        if path in {"/", "/webui", "/webui/"} or path.startswith("/webui/"):
+            return True
+        if path in {
+            self._api_path("/health"),
+            self._api_path("/auth/status"),
+            self._api_path("/auth/local-bootstrap"),
+            self._api_path("/auth/login"),
+            self._api_path("/auth/logout"),
+        }:
+            return True
+        return False
 
     def _extract_token(self, request: web.Request) -> str:
         header_token = str(request.headers.get("X-GUI-Token") or "").strip()
@@ -148,14 +285,19 @@ class GuiHttpServer:
         return ""
 
     def _request_authorized(self, request: web.Request) -> bool:
-        if request.path == self._api_path("/health"):
+        if self._is_public_webui_route(request):
             return True
-        if not self.access_token:
-            return False
+        if self._has_valid_session_cookie(request):
+            return True
         provided = self._extract_token(request)
         if not provided:
             return False
-        return secrets.compare_digest(provided, self.access_token)
+        if self.access_token and secrets.compare_digest(provided, self.access_token):
+            return True
+        remote_tok = self._effective_webui_token()
+        if remote_tok and secrets.compare_digest(provided, remote_tok):
+            return True
+        return False
 
     @web.middleware
     async def _cors_middleware(self, request: web.Request, handler):
@@ -626,16 +768,14 @@ class GuiHttpServer:
         )
 
     def _external_services_gui_service(self):
-        from modules.runtime_settings import load_runtime_settings, update_runtime_settings
         from services.gui_api.external_services_service import ExternalServicesGuiService
 
-        return ExternalServicesGuiService(
-            load_runtime=load_runtime_settings,
-            update_runtime=update_runtime_settings,
-        )
+        return ExternalServicesGuiService()
 
     def _external_services_result_status(self, result: Dict[str, Any]) -> int:
         error = str(result.get("error") or "")
+        if error == "write_failed":
+            return 500
         if error in {
             "command_required",
             "command_not_found",
@@ -1505,6 +1645,10 @@ class GuiHttpServer:
             "transcript": transcript_data,
         }
 
+    def _runtime_settings_version(self, settings: Dict[str, Any]) -> str:
+        content = json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()
+        return hmac.digest(self._settings_version_key, content, "sha256").hex()
+
     def _load_data_snapshot(self, root: str) -> Dict[str, Any]:
         paths = self._build_paths(root)
         custom_models = self._load_json(
@@ -1520,6 +1664,7 @@ class GuiHttpServer:
             "paths": paths,
             "customModels": self._mask_secrets(custom_models),
             "runtimeSettings": self._mask_secrets(runtime_settings),
+            "runtimeSettingsVersion": self._runtime_settings_version(runtime_settings),
             "characters": self._mask_secrets(characters),
             "mcpConfig": self._mask_secrets(mcp_config),
         }
@@ -1631,6 +1776,21 @@ class GuiHttpServer:
             return self._json_response(result, status=code)
         self._reload_custom_models()
         return self._json_response(result)
+
+    async def _handle_models_probe(self, request: web.Request) -> web.Response:
+        root = self._find_backend_root(os.getcwd())
+        if not root:
+            return self._json_response(
+                {"ok": False, "error": "backend_not_found"}, status=404
+            )
+        payload = await self._read_payload(request)
+        cfg = self._models_service(root).resolve_probe_config(
+            payload if isinstance(payload, dict) else {}
+        )
+        from modules.llm_probe import probe_model_endpoint
+
+        result = await asyncio.to_thread(probe_model_endpoint, cfg)
+        return self._json_response({"ok": True, "data": result})
 
     def _runtime_config_module(self):
         """Return the live process config module (same object old Qt GUI imports).
@@ -1953,6 +2113,232 @@ class GuiHttpServer:
             }
         )
 
+    def _monitor_service(self):
+        svc = getattr(self, "_cached_monitor_service", None)
+        if svc is None:
+            from services.gui_api.monitor_service import MonitorService
+
+            svc = MonitorService(app_ref=self.app_ref, started_ts=self._started_ts)
+            self._cached_monitor_service = svc
+        return svc
+
+    def _client_key_for_rate_limit(self, request: web.Request) -> str:
+        xff = str(request.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        return str(
+            request.headers.get("CF-Connecting-IP")
+            or request.headers.get("X-Real-IP")
+            or request.remote
+            or "unknown"
+        ).strip()
+
+    def _check_login_rate_limited(self, client_key: str) -> bool:
+        now = time.time()
+        window = [ts for ts in self._login_failures.get(client_key, []) if now - ts < 300.0]
+        self._login_failures[client_key] = window
+        return len(window) >= 10
+
+    def _record_login_failure(self, client_key: str) -> None:
+        now = time.time()
+        window = [ts for ts in self._login_failures.get(client_key, []) if now - ts < 300.0]
+        window.append(now)
+        self._login_failures[client_key] = window
+
+    async def _handle_auth_status(self, request: web.Request) -> web.Response:
+        is_local = self._is_truly_local_request(request)
+        has_cookie = self._has_valid_session_cookie(request)
+        provided = self._extract_token(request)
+        token_ok = bool(
+            provided
+            and (
+                (self.access_token and secrets.compare_digest(provided, self.access_token))
+                or (
+                    self._effective_webui_token()
+                    and secrets.compare_digest(provided, self._effective_webui_token())
+                )
+            )
+        )
+        authed = bool(has_cookie or token_ok)
+        from modules.runtime_settings import load_runtime_settings
+        from services.gui_api.monitor_service import WEBUI_REMOTE_ENABLED_KEY
+
+        rt = load_runtime_settings()
+        return self._json_response(
+            {
+                "ok": True,
+                "authenticated": authed,
+                "is_local": is_local,
+                "requires_login": not authed,
+                "remote_enabled": bool(rt.get(WEBUI_REMOTE_ENABLED_KEY, False)),
+                "listen_host": self.host,
+                "listen_port": self.port,
+            }
+        )
+
+    async def _handle_auth_local_bootstrap(self, request: web.Request) -> web.Response:
+        if not self._is_truly_local_request(request):
+            return self._json_response(
+                {
+                    "ok": False,
+                    "error": "forbidden_remote_bootstrap",
+                    "message": "非本地访问必须使用访问令牌登录。",
+                },
+                status=403,
+            )
+        resp = self._json_response({"ok": True, "authenticated": True, "is_local": True})
+        self._set_session_cookie(request, resp, is_local=True)
+        return resp
+
+    async def _handle_auth_login(self, request: web.Request) -> web.Response:
+        client_key = self._client_key_for_rate_limit(request)
+        if self._check_login_rate_limited(client_key):
+            return self._json_response(
+                {
+                    "ok": False,
+                    "error": "too_many_attempts",
+                    "message": "失败次数过多，请 5 分钟后再试。",
+                },
+                status=429,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        token = str((body or {}).get("token") or "").strip()
+        expected = self._effective_webui_token()
+        if not token or not expected or not secrets.compare_digest(token, expected):
+            self._record_login_failure(client_key)
+            return self._json_response(
+                {
+                    "ok": False,
+                    "error": "invalid_token",
+                    "message": "访问令牌无效，请在桌面端「开发者 → Token 用量」查看或重置令牌。",
+                },
+                status=401,
+            )
+        self._login_failures.pop(client_key, None)
+        resp = self._json_response(
+            {
+                "ok": True,
+                "authenticated": True,
+                "is_local": self._is_truly_local_request(request),
+            }
+        )
+        self._set_session_cookie(request, resp, is_local=False)
+        return resp
+
+    async def _handle_auth_logout(self, request: web.Request) -> web.Response:
+        resp = self._json_response({"ok": True, "authenticated": False})
+        resp.del_cookie(self.WEBUI_COOKIE_NAME, path="/")
+        return resp
+
+    async def _handle_monitor_overview(self, request: web.Request) -> web.Response:
+        days_raw = str(request.query.get("days") or "1").strip()
+        days = None if days_raw in {"", "all", "0"} else max(1, min(365, int(days_raw)))
+        model_filter = str(request.query.get("model") or "__all__").strip()
+        task_type = str(request.query.get("task_type") or "").strip() or None
+        data = await asyncio.to_thread(
+            self._monitor_service().get_overview,
+            days=days,
+            model_filter=model_filter,
+            task_type=task_type,
+        )
+        return self._json_response(data)
+
+    async def _handle_monitor_recent(self, request: web.Request) -> web.Response:
+        days_raw = str(request.query.get("days") or "7").strip()
+        days = None if days_raw in {"", "all", "0"} else max(1, min(365, int(days_raw)))
+        limit = max(1, min(500, int(request.query.get("limit") or 120)))
+        model_filter = str(request.query.get("model") or "__all__").strip()
+        task_type = str(request.query.get("task_type") or "").strip() or None
+        data = await asyncio.to_thread(
+            self._monitor_service().get_recent,
+            limit=limit,
+            days=days,
+            model_filter=model_filter,
+            task_type=task_type,
+        )
+        return self._json_response(data)
+
+    async def _handle_monitor_pricing_get(self, request: web.Request) -> web.Response:
+        data = await asyncio.to_thread(self._monitor_service().get_pricing)
+        return self._json_response(data)
+
+    async def _handle_monitor_pricing_save(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        items = (body or {}).get("items") or []
+        data = await asyncio.to_thread(self._monitor_service().save_pricing, items)
+        return self._json_response(data)
+
+    async def _handle_monitor_clear(self, request: web.Request) -> web.Response:
+        data = await asyncio.to_thread(self._monitor_service().clear_usage)
+        return self._json_response(data)
+
+    async def _handle_monitor_control(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        action = str((body or {}).get("action") or "").strip()
+        payload = (body or {}).get("payload") or {}
+        data = await asyncio.to_thread(
+            self._monitor_service().apply_remote_control, action, payload
+        )
+        return self._json_response(data, status=200 if data.get("ok") else 400)
+
+    async def _handle_monitor_remote_get(self, request: web.Request) -> web.Response:
+        data = await asyncio.to_thread(
+            self._monitor_service().get_remote_access_config,
+            host=self.host,
+            port=self.port,
+            fallback_token=self.access_token,
+        )
+        return self._json_response(data)
+
+    async def _handle_monitor_remote_save(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        data = await asyncio.to_thread(
+            self._monitor_service().save_remote_access_config,
+            body or {},
+            fallback_token=self.access_token,
+        )
+        return self._json_response(data, status=200 if data.get("ok") else 400)
+
+    async def _handle_root_redirect(self, request: web.Request) -> web.StreamResponse:
+        raise web.HTTPFound("/webui/")
+
+    async def _handle_webui_static(self, request: web.Request) -> web.StreamResponse:
+        dist_root = self._webui_dist_dir.resolve()
+        tail = str(request.match_info.get("tail") or "").lstrip("/")
+        if not dist_root.exists() or not (dist_root / "index.html").exists():
+            return web.Response(
+                text=(
+                    "<html><body style='background:#0b1120;color:#e2e8f0;font-family:sans-serif;padding:40px'>"
+                    "<h2>Suzu WebUI 尚未构建</h2>"
+                    "<p>请在 <code>webui/</code> 目录运行 <code>npm install && npm run build</code> 后刷新。</p>"
+                    "</body></html>"
+                ),
+                content_type="text/html",
+                status=503,
+            )
+        target = (dist_root / tail).resolve() if tail else (dist_root / "index.html")
+        try:
+            target.relative_to(dist_root)
+        except ValueError:
+            return web.Response(status=403, text="Forbidden")
+        if not target.exists() or target.is_dir():
+            target = dist_root / "index.html"
+        ctype, _enc = mimetypes.guess_type(str(target))
+        headers = {"Cache-Control": "no-cache" if target.name == "index.html" else "public, max-age=3600"}
+        return web.FileResponse(path=target, headers=headers)
+
     async def _handle_not_found(self, request: web.Request) -> web.Response:
         return self._json_response(
             {
@@ -2034,14 +2420,30 @@ class GuiHttpServer:
                 {"ok": False, "error": "invalid_section"}, status=400
             )
 
-        current_payload = self._load_json(Path(target), {})
-        payload = self._restore_masked_secrets(payload, current_payload)
+        if section == "runtimeSettings":
+            # Plain POSTs are top-level patches. A snapshot editor can replace the
+            # full object by returning its companion version, checked under the lock.
+            expected = request.headers.get("X-Runtime-Settings-Version")
 
-        ok = self._save_json(Path(target), payload)
-        if not ok:
-            return self._json_response(
-                {"ok": False, "error": "write_failed"}, status=500
-            )
+            def edit(current):
+                if expected is not None and expected != self._runtime_settings_version(current):
+                    raise web.HTTPConflict()
+                restored = self._restore_masked_secrets(payload, current)
+                return restored if expected is not None else {**current, **restored}
+
+            try:
+                await asyncio.to_thread(edit_runtime_settings, edit, path=Path(target))
+            except web.HTTPConflict:
+                return self._json_response({"ok": False, "error": "stale_runtime_settings"}, status=409)
+            except (RuntimeSettingsError, OSError, ValueError, TypeError):
+                return self._json_response({"ok": False, "error": "write_failed"}, status=500)
+        else:
+            current_payload = self._load_json(Path(target), {})
+            payload = self._restore_masked_secrets(payload, current_payload)
+            if not self._save_json(Path(target), payload):
+                return self._json_response(
+                    {"ok": False, "error": "write_failed"}, status=500
+                )
 
         if self.app_ref is not None:
             try:
@@ -2057,7 +2459,8 @@ class GuiHttpServer:
                     character_manager = character_module.character_manager
                     character_manager.load()
             except Exception:
-                pass
+                if section == "runtimeSettings":
+                    return self._json_response({"ok": False, "error": "saved_but_apply_failed"}, status=500)
 
         snapshot = self._load_data_snapshot(root)
         return self._json_response({"ok": True, "data": snapshot})
@@ -2236,6 +2639,232 @@ class GuiHttpServer:
                 },
             },
             status=200 if ok else 400,
+        )
+
+    def _market_bundled_sets(self) -> tuple[set[str], set[str]]:
+        manager = self._get_plugin_manager()
+        if manager is None:
+            return set(), set()
+        root = os.path.abspath(getattr(manager, "plugin_dir", "") or "")
+        identifiers: set[str] = set()
+        triggers: set[str] = set()
+        if root and os.path.isdir(root):
+            for name in os.listdir(root):
+                if name.startswith("_") or name.startswith("."):
+                    continue
+                if os.path.isdir(os.path.join(root, name)):
+                    identifiers.add(name)
+        for trigger, path in (getattr(manager, "plugin_roots", None) or {}).items():
+            try:
+                folder = os.path.abspath(path)
+                if root and os.path.commonpath([folder, root]) == root:
+                    triggers.add(str(trigger))
+                    identifiers.add(os.path.basename(folder))
+            except ValueError:
+                continue
+        return identifiers, triggers
+
+    def _decorate_market_listings(
+        self, listings: List[Dict[str, Any]], installed_root: str
+    ) -> List[Dict[str, Any]]:
+        from modules.gui.user_ia import capability_group, capability_group_label
+        from modules.plugin_market import market_status, read_installed_version
+
+        bundled_ids, bundled_triggers = self._market_bundled_sets()
+        decorated: List[Dict[str, Any]] = []
+        for item in listings:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("id") or "")
+            trigger = str(item.get("trigger") or "")
+            group = capability_group(trigger)
+            status = market_status(
+                item,
+                bundled_ids=bundled_ids,
+                bundled_triggers=bundled_triggers,
+                installed_root=installed_root,
+            )
+            installed_ver = ""
+            if status in {"installed", "update"}:
+                installed_ver = read_installed_version(Path(installed_root) / pid)
+            decorated.append(
+                {
+                    **item,
+                    "group": group,
+                    "group_label": capability_group_label(group),
+                    "status": status,
+                    "installed_version": installed_ver,
+                }
+            )
+        return decorated
+
+    async def _handle_plugin_market_catalog(self, request: web.Request) -> web.Response:
+        from modules.plugin_market import (
+            PluginMarketError,
+            default_catalog_cache_path,
+            default_installed_root,
+            fetch_catalog,
+            http_get,
+            load_cached_catalog,
+            save_cached_catalog,
+        )
+
+        refresh = str(request.query.get("refresh") or "").strip().lower() in {"1", "true", "yes"}
+        cache_path = default_catalog_cache_path()
+        installed_root = default_installed_root()
+        warning = ""
+        from_cache = False
+
+        def _load_sync():
+            nonlocal warning, from_cache
+            if not refresh:
+                cached = load_cached_catalog(cache_path)
+                if cached:
+                    from_cache = True
+                    return cached
+            try:
+                payload, listings = fetch_catalog(http_get)
+                try:
+                    save_cached_catalog(cache_path, payload)
+                except OSError:
+                    pass
+                return listings
+            except PluginMarketError as exc:
+                warning = str(exc)
+                cached = load_cached_catalog(cache_path)
+                if cached:
+                    from_cache = True
+                    return cached
+                raise
+
+        try:
+            listings = await asyncio.to_thread(_load_sync)
+        except PluginMarketError as exc:
+            return self._json_response(
+                {"ok": False, "error": str(exc), "data": {"items": []}}, status=502
+            )
+        except Exception as exc:
+            return self._json_response(
+                {"ok": False, "error": f"读取插件市场失败：{exc}", "data": {"items": []}},
+                status=500,
+            )
+
+        items = self._decorate_market_listings(listings, installed_root)
+        return self._json_response(
+            {
+                "ok": True,
+                "data": {
+                    "items": items,
+                    "count": len(items),
+                    "from_cache": from_cache,
+                    "warning": warning,
+                },
+            }
+        )
+
+    async def _handle_plugin_market_install(self, request: web.Request) -> web.Response:
+        from modules.plugin_market import (
+            PluginMarketError,
+            default_catalog_cache_path,
+            default_installed_root,
+            fetch_catalog,
+            http_get,
+            install_from_github,
+            load_cached_catalog,
+            save_cached_catalog,
+        )
+
+        payload = await self._read_payload(request)
+        plugin_id = str(payload.get("id") or "").strip()
+        if not plugin_id:
+            return self._json_response({"ok": False, "error": "缺少插件 ID"}, status=400)
+
+        cache_path = default_catalog_cache_path()
+        installed_root = default_installed_root()
+        bundled_ids, bundled_triggers = self._market_bundled_sets()
+
+        def _install_sync():
+            listings = load_cached_catalog(cache_path)
+            target = next((it for it in listings if it.get("id") == plugin_id), None)
+            if target is None:
+                raw_payload, listings = fetch_catalog(http_get)
+                try:
+                    save_cached_catalog(cache_path, raw_payload)
+                except OSError:
+                    pass
+                target = next((it for it in listings if it.get("id") == plugin_id), None)
+            if target is None:
+                raise PluginMarketError(f"插件市场中未找到插件：{plugin_id}")
+            install_from_github(
+                target,
+                installed_root=installed_root,
+                bundled_ids=bundled_ids,
+                bundled_triggers=bundled_triggers,
+            )
+            return target, listings
+
+        try:
+            target, listings = await asyncio.to_thread(_install_sync)
+        except PluginMarketError as exc:
+            return self._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            return self._json_response({"ok": False, "error": f"安装失败：{exc}"}, status=500)
+
+        manager = self._get_plugin_manager()
+        if manager is not None and hasattr(manager, "load_plugins"):
+            try:
+                await asyncio.to_thread(manager.load_plugins)
+            except Exception:
+                pass
+
+        items = self._decorate_market_listings(listings, installed_root)
+        return self._json_response(
+            {
+                "ok": True,
+                "message": f"已完成安装「{target.get('name') or plugin_id}」并热加载生效",
+                "data": {"items": items},
+            }
+        )
+
+    async def _handle_plugin_market_uninstall(self, request: web.Request) -> web.Response:
+        from modules.plugin_market import (
+            PluginMarketError,
+            default_catalog_cache_path,
+            default_installed_root,
+            load_cached_catalog,
+            uninstall_plugin,
+        )
+
+        payload = await self._read_payload(request)
+        plugin_id = str(payload.get("id") or "").strip()
+        if not plugin_id:
+            return self._json_response({"ok": False, "error": "缺少插件 ID"}, status=400)
+
+        cache_path = default_catalog_cache_path()
+        installed_root = default_installed_root()
+
+        try:
+            await asyncio.to_thread(uninstall_plugin, plugin_id, installed_root)
+        except PluginMarketError as exc:
+            return self._json_response({"ok": False, "error": str(exc)}, status=400)
+        except Exception as exc:
+            return self._json_response({"ok": False, "error": f"移除失败：{exc}"}, status=500)
+
+        manager = self._get_plugin_manager()
+        if manager is not None and hasattr(manager, "load_plugins"):
+            try:
+                await asyncio.to_thread(manager.load_plugins)
+            except Exception:
+                pass
+
+        listings = load_cached_catalog(cache_path)
+        items = self._decorate_market_listings(listings, installed_root)
+        return self._json_response(
+            {
+                "ok": True,
+                "message": f"已移除插件「{plugin_id}」",
+                "data": {"items": items},
+            }
         )
 
     async def _handle_dependency_scan(self, _request: web.Request) -> web.Response:
@@ -3149,6 +3778,7 @@ class GuiHttpServer:
         app.router.add_post(self._api_path("/models/providers/upsert"), self._handle_providers_upsert)
         app.router.add_post(self._api_path("/models/providers/delete"), self._handle_providers_delete)
         app.router.add_post(self._api_path("/models/router"), self._handle_models_router_save)
+        app.router.add_post(self._api_path("/models/probe"), self._handle_models_probe)
         app.router.add_get(self._api_path("/dashboard"), self._handle_dashboard_get)
         app.router.add_get(self._api_path("/characters"), self._handle_characters_list)
         app.router.add_get(self._api_path("/characters/get"), self._handle_characters_get)
@@ -3449,6 +4079,37 @@ class GuiHttpServer:
             self._api_path("/settings/mcp"),
             lambda request: self._handle_settings_save(request, "mcpConfig"),
         )
+        app.router.add_get(
+            self._api_path("/plugin-market/catalog"), self._handle_plugin_market_catalog
+        )
+        app.router.add_post(
+            self._api_path("/plugin-market/install"), self._handle_plugin_market_install
+        )
+        app.router.add_post(
+            self._api_path("/plugin-market/uninstall"), self._handle_plugin_market_uninstall
+        )
+        # WebUI Auth, Observability Dashboard, Remote Control & Static SPA Hosting
+        app.router.add_get(self._api_path("/auth/status"), self._handle_auth_status)
+        app.router.add_post(
+            self._api_path("/auth/local-bootstrap"), self._handle_auth_local_bootstrap
+        )
+        app.router.add_post(self._api_path("/auth/login"), self._handle_auth_login)
+        app.router.add_post(self._api_path("/auth/logout"), self._handle_auth_logout)
+        app.router.add_get(self._api_path("/monitor/overview"), self._handle_monitor_overview)
+        app.router.add_get(self._api_path("/monitor/recent"), self._handle_monitor_recent)
+        app.router.add_get(self._api_path("/monitor/pricing"), self._handle_monitor_pricing_get)
+        app.router.add_post(self._api_path("/monitor/pricing"), self._handle_monitor_pricing_save)
+        app.router.add_post(self._api_path("/monitor/clear"), self._handle_monitor_clear)
+        app.router.add_post(self._api_path("/monitor/control"), self._handle_monitor_control)
+        app.router.add_get(
+            self._api_path("/monitor/remote-config"), self._handle_monitor_remote_get
+        )
+        app.router.add_post(
+            self._api_path("/monitor/remote-config"), self._handle_monitor_remote_save
+        )
+        app.router.add_get("/", self._handle_root_redirect)
+        app.router.add_get("/webui", self._handle_webui_static)
+        app.router.add_get("/webui/{tail:.*}", self._handle_webui_static)
         # Catch-all JSON 404 for unknown /gui paths (after concrete routes).
         not_found = self._api_path("/{tail:.*}")
         app.router.add_get(not_found, self._handle_not_found)

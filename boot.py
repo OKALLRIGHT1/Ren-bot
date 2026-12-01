@@ -6,6 +6,7 @@ Live2D-Suzu 主程序入口
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import time
 
@@ -19,11 +20,16 @@ except Exception:
     pass
 
 import config
+from core.process_lifecycle import (
+    CORE_ALREADY_RUNNING_EXIT_CODE,
+    RESTART_EXIT_CODE,
+    WATCHDOG_PID_ENV,
+    background_python,
+)
 from core.single_instance import SingleInstanceLock
 
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-CORE_ALREADY_RUNNING_EXIT_CODE = 101
 
 # 设置Qt插件路径（动态探测当前 Python 环境中的 PySide6）
 pyside6_path = ""
@@ -70,6 +76,7 @@ def acquire_core_lock(seconds: float = 25.0) -> SingleInstanceLock | None:
 
 def main():
     """应用主函数"""
+    supervised = os.environ.pop(WATCHDOG_PID_ENV, "") == str(os.getppid())
     lock = acquire_core_lock()
     if lock is None:
         print("⚠️ [核心程序] 已有 Live2D-Suzu 核心实例在运行，本次启动已退出。")
@@ -101,7 +108,52 @@ def main():
     import __main__
 
     __main__.app_instance = app
-    exit_code = app.run()
+    try:
+        exit_code = app.run()
+        # Headless control returns its exit code to the owning frontend/service.
+        if (
+            exit_code == RESTART_EXIT_CODE
+            and not supervised
+            and app._runtime_mode != "headless"
+        ):
+            # Cleanup has finished and ports are freed. Release the single-instance
+            # mutex right before spawning so the successor starts immediately.
+            lock.release()
+            executable = os.environ.get("SUZU_PYTHON") or sys.executable
+            if not os.path.isfile(executable):
+                executable = sys.executable
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+            log_file = None
+            try:
+                log_dir = os.path.join(ROOT_DIR, "logs")
+                os.makedirs(log_dir, exist_ok=True)
+                log_file = open(
+                    os.path.join(log_dir, "launcher.log"), "ab"
+                )
+            except OSError:
+                log_file = None
+            try:
+                subprocess.Popen(
+                    [background_python(executable), os.path.join(ROOT_DIR, "boot.py"), *sys.argv[1:]],
+                    cwd=ROOT_DIR,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file if log_file is not None else subprocess.DEVNULL,
+                    stderr=log_file if log_file is not None else subprocess.DEVNULL,
+                    creationflags=flags,
+                    close_fds=True,
+                    start_new_session=os.name != "nt",
+                )
+            finally:
+                if log_file is not None:
+                    try:
+                        log_file.close()
+                    except Exception:
+                        pass
+            return
+    finally:
+        lock.release()
     if exit_code:
         raise SystemExit(exit_code)
 

@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="1200" viewBox="0 0 120 1200" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#c9b89a" stop-opacity="0"/>
+      <stop offset="18%" stop-color="#8a7355" stop-opacity="0.18"/>
+      <stop offset="42%" stop-color="#3a2a18" stop-opacity="0.42"/>
+      <stop offset="50%" stop-color="#1a120a" stop-opacity="0.55"/>
+      <stop offset="58%" stop-color="#3a2a18" stop-opacity="0.42"/>
+      <stop offset="82%" stop-color="#8a7355" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#c9b89a" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#000" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#1a1008" stop-opacity="0.25"/>
+      <stop offset="50%" stop-color="#0a0604" stop-opacity="0.55"/>
+      <stop offset="65%" stop-color="#1a1008" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#000" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="softL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#000" stop-opacity="0"/>
+      <stop offset="70%" stop-color="#2a1c10" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#2a1c10" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="softR" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0%" stop-color="#000" stop-opacity="0"/>
+      <stop offset="70%" stop-color="#2a1c10" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#2a1c10" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="hi" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="46%" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#fff8e8" stop-opacity="0.14"/>
+      <stop offset="54%" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="blur" x="-20%" y="-2%" width="140%" height="104%">
+      <feGaussianBlur stdDeviation="2.2"/>
+    </filter>
+    <filter id="blurSoft" x="-30%" y="-2%" width="160%" height="104%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+    <filter id="grain">
+      <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" stitchTiles="stitch"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 0.15  0 0 0 0 0.1  0 0 0 0 0.05  0 0 0 0.08 0"/>
+    </filter>
+  </defs>
+  <!-- soft page fall-off -->
+  <rect x="0" y="0" width="48" height="1200" fill="url(#softL)" filter="url(#blurSoft)" opacity="0.9"/>
+  <rect x="72" y="0" width="48" height="1200" fill="url(#softR)" filter="url(#blurSoft)" opacity="0.9"/>
+  <!-- main valley -->
+  <rect x="20" y="0" width="80" height="1200" fill="url(#base)" filter="url(#blur)"/>
+  <!-- dark core crease -->
+  <rect x="44" y="0" width="32" height="1200" fill="url(#core)" filter="url(#blur)"/>
+  <!-- hairline highlight in the fold -->
+  <rect x="50" y="0" width="20" height="1200" fill="url(#hi)"/>
+  <!-- subtle fiber -->
+  <rect x="30" y="0" width="60" height="1200" filter="url(#grain)" opacity="0.35"/>
+  <!-- irregular stitch-like vertical darkening (binding) -->
+  <g opacity="0.22" stroke="#1a1008" stroke-width="0.8">
+    <line x1="58" y1="40" x2="58" y2="90"/>
+    <line x1="60" y1="120" x2="60" y2="175"/>
+    <line x1="59" y1="210" x2="59" y2="260"/>
+    <line x1="61" y1="300" x2="61" y2="355"/>
+    <line x1="58" y1="400" x2="58" y2="450"/>
+    <line x1="60" y1="500" x2="60" y2="555"/>
+    <line x1="59" y1="600" x2="59" y2="650"/>
+    <line x1="61" y1="700" x2="61" y2="755"/>
+    <line x1="58" y1="800" x2="58" y2="850"/>
+    <line x1="60" y1="900" x2="60" y2="955"/>
+    <line x1="59" y1="1000" x2="59" y2="1055"/>
+    <line x1="61" y1="1100" x2="61" y2="1155"/>
+  </g>
+</svg>

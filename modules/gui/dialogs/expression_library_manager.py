@@ -21,7 +21,7 @@ except Exception:
         return {}
 
     def update_runtime_settings(patch):
-        return patch or {}
+        raise RuntimeError("运行时设置存储不可用")
 
 
 def _read_import_text(path: Path) -> str:
@@ -601,10 +601,14 @@ class ExpressionLibraryManagerDialog(QtWidgets.QDialog):
             "expression_learning_qq_groups": self.inp_learn_groups.text(),
         }
         store = self._get_memory_store()
-        if hasattr(store, "save_runtime"):
-            store.save_runtime(patch)
-        else:
-            update_runtime_settings(patch)
+        try:
+            if hasattr(store, "save_runtime"):
+                store.save_runtime(patch)
+            else:
+                update_runtime_settings(patch)
+        except (OSError, RuntimeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "表达学习库", f"配置保存失败：{exc}")
+            return
         QtWidgets.QMessageBox.information(self, "表达学习库", "运行时开关已保存。")
 
     def _scene_text(self, scene: str) -> str:

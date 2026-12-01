@@ -134,50 +134,121 @@ def split_sections(system_text: str) -> Dict[str, Dict[str, int]]:
 # Usage extraction — unified across transports
 # ---------------------------------------------------------------------------
 
+def _extract_cached_tokens(usage: Any) -> Optional[int]:
+    """Extract cached prompt tokens across OpenAI Chat, Responses, DeepSeek, and Grok."""
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        if usage.get("cached_tokens") is not None:
+            return int(usage["cached_tokens"])
+        if usage.get("prompt_cache_hit_tokens") is not None:
+            return int(usage["prompt_cache_hit_tokens"])
+        for detail_key in ("prompt_tokens_details", "input_tokens_details"):
+            details = usage.get(detail_key)
+            if isinstance(details, dict) and details.get("cached_tokens") is not None:
+                return int(details["cached_tokens"])
+        return None
+
+    for direct_attr in ("cached_tokens", "prompt_cache_hit_tokens"):
+        val = getattr(usage, direct_attr, None)
+        if val is not None:
+            return int(val)
+    for detail_attr in ("prompt_tokens_details", "input_tokens_details"):
+        details = getattr(usage, detail_attr, None)
+        if details is None:
+            continue
+        val = (
+            details.get("cached_tokens")
+            if isinstance(details, dict)
+            else getattr(details, "cached_tokens", None)
+        )
+        if val is not None:
+            return int(val)
+    return None
+
+
+def _extract_reasoning_tokens(usage: Any) -> Optional[int]:
+    """Extract reasoning/thinking tokens across OpenAI Chat, Responses, DeepSeek, and Grok."""
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        if usage.get("reasoning_tokens") is not None:
+            return int(usage["reasoning_tokens"])
+        for detail_key in ("completion_tokens_details", "output_tokens_details"):
+            details = usage.get(detail_key)
+            if isinstance(details, dict) and details.get("reasoning_tokens") is not None:
+                return int(details["reasoning_tokens"])
+        return None
+
+    direct = getattr(usage, "reasoning_tokens", None)
+    if direct is not None:
+        return int(direct)
+    for detail_attr in ("completion_tokens_details", "output_tokens_details"):
+        details = getattr(usage, detail_attr, None)
+        if details is None:
+            continue
+        val = (
+            details.get("reasoning_tokens")
+            if isinstance(details, dict)
+            else getattr(details, "reasoning_tokens", None)
+        )
+        if val is not None:
+            return int(val)
+    return None
+
+
 def extract_usage(
     response: Any,
     transport: str = "",
     raw_json: Optional[dict] = None,
 ) -> dict:
-    """Extract token usage from OpenAI / Gemini / streaming responses.
-
-    Returns ``{prompt_tokens, completion_tokens, total_tokens}`` where each
-    value is ``None`` when the provider didn't include it.
-    """
+    """Extract token usage (including cached & reasoning tokens) across OpenAI / Responses / Gemini."""
     try:
         if transport == "gemini_native" and raw_json:
             um = raw_json.get("usageMetadata", {})
             return {
                 "prompt_tokens": um.get("promptTokenCount"),
+                "cached_tokens": um.get("cachedContentTokenCount"),
+                "reasoning_tokens": um.get("thoughtsTokenCount"),
                 "completion_tokens": um.get("candidatesTokenCount"),
                 "total_tokens": um.get("totalTokenCount"),
             }
-        # OpenAI Chat Completion (sync or final streaming chunk)
+        # OpenAI Chat / Responses / DeepSeek / Grok
         usage = getattr(response, "usage", None)
         if usage is None and isinstance(response, dict):
             usage = response.get("usage")
         if usage:
+            if isinstance(usage, dict):
+                prompt_tok = usage.get("prompt_tokens")
+                if prompt_tok is None:
+                    prompt_tok = usage.get("input_tokens")
+                comp_tok = usage.get("completion_tokens")
+                if comp_tok is None:
+                    comp_tok = usage.get("output_tokens")
+                total_tok = usage.get("total_tokens")
+            else:
+                prompt_tok = getattr(usage, "prompt_tokens", None)
+                if prompt_tok is None:
+                    prompt_tok = getattr(usage, "input_tokens", None)
+                comp_tok = getattr(usage, "completion_tokens", None)
+                if comp_tok is None:
+                    comp_tok = getattr(usage, "output_tokens", None)
+                total_tok = getattr(usage, "total_tokens", None)
+            if total_tok is None and prompt_tok is not None and comp_tok is not None:
+                total_tok = int(prompt_tok) + int(comp_tok)
             return {
-                "prompt_tokens": (
-                    getattr(usage, "prompt_tokens", None)
-                    if not isinstance(usage, dict)
-                    else usage.get("prompt_tokens")
-                ),
-                "completion_tokens": (
-                    getattr(usage, "completion_tokens", None)
-                    if not isinstance(usage, dict)
-                    else usage.get("completion_tokens")
-                ),
-                "total_tokens": (
-                    getattr(usage, "total_tokens", None)
-                    if not isinstance(usage, dict)
-                    else usage.get("total_tokens")
-                ),
+                "prompt_tokens": prompt_tok,
+                "cached_tokens": _extract_cached_tokens(usage),
+                "reasoning_tokens": _extract_reasoning_tokens(usage),
+                "completion_tokens": comp_tok,
+                "total_tokens": total_tok,
             }
     except Exception:
         pass
     return {
         "prompt_tokens": None,
+        "cached_tokens": None,
+        "reasoning_tokens": None,
         "completion_tokens": None,
         "total_tokens": None,
     }

@@ -51,6 +51,13 @@ class ActorContext:
         return self.kind in {ActorKind.QQ_OWNER, ActorKind.QQ_OTHER}
 
     @property
+    def has_owner_task_access(self) -> bool:
+        return (self.kind, self.channel) in {
+            (ActorKind.LOCAL, ActorChannel.LOCAL_UI),
+            (ActorKind.QQ_OWNER, ActorChannel.PRIVATE),
+        }
+
+    @property
     def allows_high_risk(self) -> bool:
         """HIGH side effects: local, or owner private chat only."""
         if self.kind == ActorKind.LOCAL:

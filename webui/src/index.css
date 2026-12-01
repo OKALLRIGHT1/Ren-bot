@@ -1,0 +1,180 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --bg-canvas: #090d16;
+  --bg-sidebar: rgba(11, 16, 29, 0.96);
+  --bg-header: rgba(9, 13, 22, 0.86);
+  --bg-card-top: rgba(19, 28, 46, 0.92);
+  --bg-card-bottom: rgba(13, 20, 34, 0.96);
+  --bg-soft: rgba(15, 23, 42, 0.78);
+  --bg-input: rgba(9, 14, 26, 0.92);
+  --bg-hover: rgba(30, 41, 59, 0.55);
+  --border-color: rgba(51, 65, 85, 0.58);
+  --border-subtle: rgba(30, 41, 59, 0.72);
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-2: #34d399;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-border: rgba(56, 189, 248, 0.34);
+  --accent-fg: #082f49;
+  --glow-1: rgba(56, 189, 248, 0.10);
+  --glow-2: rgba(16, 185, 129, 0.08);
+  --shadow-card: 0 8px 28px rgba(0, 0, 0, 0.30);
+  --cell-empty: rgba(30, 41, 59, 0.78);
+  --cell-empty-border: rgba(51, 65, 85, 0.45);
+  --cell-future: rgba(15, 23, 42, 0.55);
+  --cell-future-border: rgba(30, 41, 59, 0.42);
+}
+
+html,
+body {
+  background-color: var(--bg-canvas);
+  background-image: radial-gradient(circle at 12% 0%, var(--glow-1), transparent 44%),
+    radial-gradient(circle at 88% 8%, var(--glow-2), transparent 40%);
+  background-attachment: fixed;
+  color: var(--text-primary);
+  min-height: 100vh;
+  font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.app-shell {
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.app-sidebar {
+  background: var(--bg-sidebar);
+  border-color: var(--border-subtle);
+}
+
+.app-header {
+  background: var(--bg-header);
+  border-color: var(--border-subtle);
+}
+
+.glass-card {
+  background: linear-gradient(180deg, var(--bg-card-top) 0%, var(--bg-card-bottom) 100%);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-card);
+}
+
+.soft-panel {
+  background: var(--bg-soft);
+  border: 1px solid var(--border-subtle);
+}
+
+.themed-input {
+  background: var(--bg-input);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.themed-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.themed-divider {
+  border-color: var(--border-subtle);
+}
+
+.themed-row:hover {
+  background: var(--bg-hover);
+}
+
+.text-main {
+  color: var(--text-primary);
+}
+
+.text-sub {
+  color: var(--text-secondary);
+}
+
+.text-muted {
+  color: var(--text-muted);
+}
+
+.accent-btn {
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  color: var(--accent-fg);
+}
+
+.accent-pill {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+
+.nav-active {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+
+.nav-idle {
+  color: var(--text-muted);
+  border: 1px solid transparent;
+}
+
+.nav-idle:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* Light-mode readability adjustments for status badges */
+[data-mode="light"] .badge-ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+[data-mode="dark"] .badge-ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.32);
+}
+
+[data-mode="light"] .badge-warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+[data-mode="dark"] .badge-warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.32);
+}
+
+[data-mode="light"] .badge-err {
+  background: rgba(244, 63, 94, 0.12);
+  color: #be123c;
+  border-color: rgba(244, 63, 94, 0.34);
+}
+
+[data-mode="dark"] .badge-err {
+  background: rgba(244, 63, 94, 0.14);
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.34);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-color);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

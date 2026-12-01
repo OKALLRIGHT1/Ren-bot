@@ -9,9 +9,16 @@ from pathlib import Path
 from PySide6 import QtWidgets, QtCore, QtGui
 from modules.gui.styles import get_tool_dialog_styles, get_ui_palette, hex_to_rgba
 from modules.gui.utils import FlowWidget, resolve_icon
+from modules.gui.dialogs.plugin_icons import (
+    build_plugin_icon_tile,
+    make_vector_icon,
+    render_vector_pixmap,
+    update_plugin_icon_tile,
+)
 from modules.gui.dialogs.plugin_market_panel import (
     PluginMarketPanel,
     _ElidedLabel,
+    _TwoLineLabel,
     _badge_style,
     _group_icon_spec,
     _is_dark_palette,
@@ -67,14 +74,14 @@ def webui_url_from_settings(settings) -> str:
 
 
 class _ToggleSwitch(QtWidgets.QWidget):
-    """Small pill switch. Click flips it and emits toggled(bool)."""
+    """Crisp native-style pill toggle switch (38x22). Click flips and emits toggled(bool)."""
 
     toggled = QtCore.Signal(bool)
 
     def __init__(self, checked: bool = False, parent=None):
         super().__init__(parent)
         self._checked = bool(checked)
-        self.setFixedSize(46, 26)
+        self.setFixedSize(38, 22)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
 
@@ -95,40 +102,41 @@ class _ToggleSwitch(QtWidgets.QWidget):
             self._checked = not self._checked
             self.update()
             self.toggled.emit(self._checked)
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, _event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
         palette = get_ui_palette()
+        dark = _is_dark_palette(palette)
         accent = QtGui.QColor(palette.get("accent", "#0A84FF"))
-        accent_hover = QtGui.QColor(palette.get("accent_hover", "#0071E3"))
-        border = QtGui.QColor(palette.get("border", "#D1D5DB"))
-        soft = QtGui.QColor(palette.get("bg_soft", "#F4F5F7"))
         enabled = self.isEnabled()
-        track = QtCore.QRectF(1, 3, 44, 20)
+
+        track = QtCore.QRectF(1.0, 1.0, 36.0, 20.0)
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
         if self._checked:
-            gradient = QtGui.QLinearGradient(track.topLeft(), track.bottomRight())
-            top = QtGui.QColor(accent).lighter(118)
-            bottom = QtGui.QColor(accent_hover)
+            fill = QtGui.QColor(accent)
             if not enabled:
-                top.setAlpha(120)
-                bottom.setAlpha(120)
-            gradient.setColorAt(0.0, top)
-            gradient.setColorAt(1.0, bottom)
-            painter.setBrush(gradient)
+                fill.setAlpha(115)
+            painter.setBrush(fill)
         else:
-            track_color = QtGui.QColor(border)
-            track_color.setAlpha(210 if enabled else 120)
-            painter.setBrush(track_color if enabled else soft)
-        painter.drawRoundedRect(track, 10, 10)
-        knob_x = 24 if self._checked else 4
-        painter.setBrush(QtGui.QColor(15, 23, 42, 36 if enabled else 16))
-        painter.drawEllipse(QtCore.QRectF(knob_x + 0.6, 6.2, 16, 16))
-        knob = QtGui.QColor("#FFFFFF" if enabled else palette.get("bg_card", "#FFFFFF"))
+            off_color = QtGui.QColor("#3A3E4A" if dark else "#D4D7DD")
+            if not enabled:
+                off_color.setAlpha(110)
+            painter.setBrush(off_color)
+        painter.drawRoundedRect(track, 10.0, 10.0)
+
+        knob_x = 19.0 if self._checked else 3.0
+        # Subtle contact shadow
+        painter.setBrush(QtGui.QColor(0, 0, 0, 42 if enabled else 18))
+        painter.drawEllipse(QtCore.QRectF(knob_x, 3.6, 16.0, 16.0))
+        knob = QtGui.QColor("#F8FAFC" if dark else "#FFFFFF")
+        if not enabled:
+            knob.setAlpha(200)
         painter.setBrush(knob)
-        painter.drawEllipse(QtCore.QRectF(knob_x, 5, 16, 16))
+        painter.drawEllipse(QtCore.QRectF(knob_x, 3.0, 16.0, 16.0))
         painter.end()
 
 
@@ -154,57 +162,64 @@ class PluginManagerDialog(QtWidgets.QDialog):
                 QtWidgets.QSizePolicy.Policy.Expanding,
             )
         self.setWindowTitle("能力")
-        self.resize(760, 560)
+        self.resize(960, 640)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(
-            0 if self.embedded else 16,
-            0 if self.embedded else 16,
-            0 if self.embedded else 16,
-            0 if self.embedded else 16,
+            0 if self.embedded else 14,
+            0 if self.embedded else 14,
+            0 if self.embedded else 14,
+            0 if self.embedded else 14,
         )
 
         self.container = QtWidgets.QFrame()
         self.container.setObjectName("dialogShell")
         container_layout = QtWidgets.QVBoxLayout(self.container)
         container_layout.setContentsMargins(
+            0 if self.embedded else 20,
             0 if self.embedded else 18,
-            0 if self.embedded else 16,
-            0 if self.embedded else 18,
+            0 if self.embedded else 20,
             0 if self.embedded else 16,
         )
-        container_layout.setSpacing(10)
+        container_layout.setSpacing(12)
 
         if not self.embedded:
             header_row = QtWidgets.QHBoxLayout()
-            header_row.setContentsMargins(0, 0, 0, 0)
-            header_row.setSpacing(8)
-            icon_label = QtWidgets.QLabel("🧩")
-            icon_label.setStyleSheet("font-size: 18px; background: transparent;")
-            header_row.addWidget(icon_label)
-            title = QtWidgets.QLabel("能力")
-            title.setObjectName("dialogTitle")
-            header_row.addWidget(title)
-            header_row.addStretch(1)
-            container_layout.addLayout(header_row)
+            header_row.setContentsMargins(0, 0, 0, 2)
+            header_row.setSpacing(10)
+            self.dialog_icon_label = QtWidgets.QLabel(self.container)
+            self.dialog_icon_label.setFixedSize(32, 32)
+            self.dialog_icon_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            header_row.addWidget(self.dialog_icon_label)
 
+            title_col = QtWidgets.QVBoxLayout()
+            title_col.setContentsMargins(0, 0, 0, 0)
+            title_col.setSpacing(1)
+            title = QtWidgets.QLabel("能力库", self.container)
+            title.setObjectName("dialogTitle")
+            title_col.addWidget(title)
             desc_label = QtWidgets.QLabel(
-                "她被允许做的事。点开关即可启用或关闭；双击卡片、或点「配置」改参数。"
+                "管理她被允许使用的各项能力；点击卡片或「配置」调整参数与权限。",
+                self.container,
             )
             desc_label.setObjectName("dialogDesc")
             desc_label.setWordWrap(True)
-            container_layout.addWidget(desc_label)
+            title_col.addWidget(desc_label)
+            header_row.addLayout(title_col, 1)
+            container_layout.addLayout(header_row)
 
-        view_row = QtWidgets.QHBoxLayout()
-        view_row.setContentsMargins(0, 0, 0, 0)
-        view_row.setSpacing(8)
-        self.view_segment = QtWidgets.QFrame()
+        # Row 1: Unified single-line top bar (Segmented switcher + Search + Actions)
+        top_bar = QtWidgets.QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        top_bar.setSpacing(10)
+
+        self.view_segment = QtWidgets.QFrame(self.container)
         self.view_segment.setObjectName("viewSegment")
         segment_layout = QtWidgets.QHBoxLayout(self.view_segment)
         segment_layout.setContentsMargins(3, 3, 3, 3)
         segment_layout.setSpacing(2)
-        self.local_view_button = QtWidgets.QPushButton("本机能力")
-        self.market_view_button = QtWidgets.QPushButton("插件市场")
+        self.local_view_button = QtWidgets.QPushButton("本机能力", self.view_segment)
+        self.market_view_button = QtWidgets.QPushButton("插件市场", self.view_segment)
         for button in (self.local_view_button, self.market_view_button):
             button.setObjectName("viewSegmentBtn")
             button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
@@ -213,85 +228,122 @@ class PluginManagerDialog(QtWidgets.QDialog):
             segment_layout.addWidget(button)
         self.local_view_button.clicked.connect(lambda: self._set_market_mode(False))
         self.market_view_button.clicked.connect(lambda: self._set_market_mode(True))
-        view_row.addWidget(self.view_segment)
-        view_row.addStretch(1)
-        container_layout.addLayout(view_row)
+        top_bar.addWidget(self.view_segment, 0)
 
-        self.toast_bar = QtWidgets.QFrame()
+        # Right side of Row 1 switches cleanly between Local controls and Market controls
+        self._top_controls_stack = QtWidgets.QStackedWidget(self.container)
+        self._top_controls_stack.setFixedHeight(36)
+
+        local_top_page = QtWidgets.QWidget(self._top_controls_stack)
+        local_top_row = QtWidgets.QHBoxLayout(local_top_page)
+        local_top_row.setContentsMargins(0, 0, 0, 0)
+        local_top_row.setSpacing(8)
+
+        self.search_input = QtWidgets.QLineEdit(local_top_page)
+        self.search_input.setObjectName("pluginSearchInput")
+        self.search_input.setPlaceholderText("搜索能力名称、简介或触发词…")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self._filter_plugins)
+        self.search_input.setFixedHeight(34)
+        self._search_icon_action = self.search_input.addAction(
+            make_vector_icon("search", "#8E929B", 14),
+            QtWidgets.QLineEdit.ActionPosition.LeadingPosition,
+        )
+
+        self.stats_label = QtWidgets.QLabel("", local_top_page)
+        self.stats_label.setObjectName("pluginStatsBadge")
+        self.stats_label.setVisible(False)
+
+        self.import_btn = QtWidgets.QPushButton("导入", local_top_page)
+        self.refresh_btn = QtWidgets.QPushButton("刷新", local_top_page)
+        for btn in (self.import_btn, self.refresh_btn):
+            btn.setObjectName("pluginToolBtn")
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(34)
+            btn.setIconSize(QtCore.QSize(14, 14))
+        self.import_btn.clicked.connect(self._import_local_plugin)
+        self.refresh_btn.clicked.connect(self._refresh_plugins)
+
+        local_top_row.addWidget(self.search_input, 1)
+        local_top_row.addWidget(self.import_btn, 0)
+        local_top_row.addWidget(self.refresh_btn, 0)
+        self._top_controls_stack.addWidget(local_top_page)
+
+        market_top_page = QtWidgets.QWidget(self._top_controls_stack)
+        market_top_row = QtWidgets.QHBoxLayout(market_top_page)
+        market_top_row.setContentsMargins(0, 0, 0, 0)
+        market_top_row.setSpacing(8)
+
+        self._market_search_proxy = QtWidgets.QLineEdit(market_top_page)
+        self._market_search_proxy.setObjectName("pluginSearchInput")
+        self._market_search_proxy.setPlaceholderText("搜索插件市场名称、说明或触发词…")
+        self._market_search_proxy.setClearButtonEnabled(True)
+        self._market_search_proxy.setFixedHeight(34)
+        self._market_search_icon_action = self._market_search_proxy.addAction(
+            make_vector_icon("search", "#8E929B", 14),
+            QtWidgets.QLineEdit.ActionPosition.LeadingPosition,
+        )
+
+        self._market_refresh_proxy = QtWidgets.QPushButton("刷新清单", market_top_page)
+        self._market_refresh_proxy.setObjectName("pluginToolBtn")
+        self._market_refresh_proxy.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._market_refresh_proxy.setFixedHeight(34)
+        self._market_refresh_proxy.setIconSize(QtCore.QSize(14, 14))
+
+        market_top_row.addWidget(self._market_search_proxy, 1)
+        market_top_row.addWidget(self._market_refresh_proxy, 0)
+        self._top_controls_stack.addWidget(market_top_page)
+
+        top_bar.addWidget(self._top_controls_stack, 1)
+        container_layout.addLayout(top_bar)
+
+        self.toast_bar = QtWidgets.QFrame(self.container)
         self.toast_bar.setObjectName("pluginToast")
         toast_layout = QtWidgets.QHBoxLayout(self.toast_bar)
-        toast_layout.setContentsMargins(12, 6, 8, 6)
+        toast_layout.setContentsMargins(12, 7, 12, 7)
         toast_layout.setSpacing(8)
-        self.toast_label = QtWidgets.QLabel("")
+        self.toast_label = QtWidgets.QLabel("", self.toast_bar)
         self.toast_label.setObjectName("pluginToastText")
         toast_layout.addWidget(self.toast_label, 1)
         self.toast_bar.setVisible(False)
         container_layout.addWidget(self.toast_bar)
 
-        self.local_tools = QtWidgets.QFrame()
-        self.local_tools.setObjectName("pluginToolbarCard")
-        tools_layout = QtWidgets.QVBoxLayout(self.local_tools)
-        tools_layout.setContentsMargins(12, 10, 12, 10)
-        tools_layout.setSpacing(8)
+        # Row 2 (Local): Clean inline filter strip (category tabs left + status segment right)
+        self.local_tools = QtWidgets.QWidget(self.container)
+        pills_row = QtWidgets.QHBoxLayout(self.local_tools)
+        pills_row.setContentsMargins(2, 0, 2, 0)
+        pills_row.setSpacing(10)
 
-        filter_row = QtWidgets.QHBoxLayout()
-        filter_row.setContentsMargins(0, 0, 0, 0)
-        filter_row.setSpacing(8)
-
-        self.search_input = QtWidgets.QLineEdit()
-        self.search_input.setObjectName("pluginSearchInput")
-        self.search_input.setPlaceholderText("搜索能力名称、说明或触发词…")
-        self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(self._filter_plugins)
-        self.search_input.setFixedHeight(34)
-
-        self.stats_label = QtWidgets.QLabel("")
-        self.stats_label.setObjectName("pluginStatsBadge")
-        self.stats_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-
-        self.import_btn = QtWidgets.QPushButton("导入")
-        self.refresh_btn = QtWidgets.QPushButton("刷新")
-        for btn in (self.import_btn, self.refresh_btn):
-            btn.setObjectName("pluginToolBtn")
-            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(34)
-        self.import_btn.clicked.connect(self._import_local_plugin)
-        self.refresh_btn.clicked.connect(self._refresh_plugins)
-
-        filter_row.addWidget(self.search_input, 1)
-        filter_row.addWidget(self.stats_label)
-        filter_row.addWidget(self.import_btn)
-        filter_row.addWidget(self.refresh_btn)
-        tools_layout.addLayout(filter_row)
-
-        pills_row = QtWidgets.QHBoxLayout()
-        pills_row.setContentsMargins(0, 0, 0, 0)
-        pills_row.setSpacing(6)
-        self.group_pills_host = QtWidgets.QWidget()
+        self.group_pills_host = QtWidgets.QWidget(self.local_tools)
         self.group_pills_layout = QtWidgets.QHBoxLayout(self.group_pills_host)
         self.group_pills_layout.setContentsMargins(0, 0, 0, 0)
-        self.group_pills_layout.setSpacing(5)
+        self.group_pills_layout.setSpacing(4)
         pills_row.addWidget(self.group_pills_host)
 
-        sep = QtWidgets.QFrame()
-        sep.setObjectName("filterPillSep")
-        sep.setFixedSize(1, 16)
-        pills_row.addWidget(sep)
+        pills_row.addStretch(1)
 
+        self.status_shell = QtWidgets.QFrame(self.local_tools)
+        self.status_shell.setObjectName("statusSegmentShell")
+        status_layout = QtWidgets.QHBoxLayout(self.status_shell)
+        status_layout.setContentsMargins(2, 2, 2, 2)
+        status_layout.setSpacing(2)
         for status_key, label in (("", "全部"), ("on", "已启用"), ("off", "已关闭")):
-            btn = QtWidgets.QPushButton(label)
-            btn.setObjectName("filterPillBtn")
+            btn = QtWidgets.QPushButton(label, self.status_shell)
+            btn.setObjectName("statusSegBtn")
             btn.setCheckable(True)
             btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(26)
+            btn.setFixedHeight(24)
+            btn.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Minimum,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
             btn.clicked.connect(functools.partial(self._set_status_filter, status_key))
             self._status_buttons[status_key] = btn
-            pills_row.addWidget(btn)
-        pills_row.addStretch(1)
-        tools_layout.addLayout(pills_row)
+            status_layout.addWidget(btn)
+        pills_row.addWidget(self.status_shell)
         container_layout.addWidget(self.local_tools)
 
-        # 保留下拉框，供分组筛选逻辑和外部读取；界面改用上面的胶囊。
+        # 保留下拉框，供分组筛选逻辑和外部读取；界面改用上面的分类标签。
         self.group_filter = QtWidgets.QComboBox(self)
         self.group_filter.setVisible(False)
         self.group_filter.currentIndexChanged.connect(self._on_group_combo_changed)
@@ -314,13 +366,13 @@ class PluginManagerDialog(QtWidgets.QDialog):
         self.cards_container = QtWidgets.QWidget()
         self.cards_container.setAutoFillBackground(False)
         self.cards_outer_layout = QtWidgets.QVBoxLayout(self.cards_container)
-        self.cards_outer_layout.setContentsMargins(0, 2, 2, 4)
-        self.cards_outer_layout.setSpacing(8)
+        self.cards_outer_layout.setContentsMargins(0, 2, 2, 6)
+        self.cards_outer_layout.setSpacing(10)
 
         self.cards_grid = QtWidgets.QGridLayout()
         self.cards_grid.setContentsMargins(0, 0, 0, 0)
         self.cards_grid.setHorizontalSpacing(12)
-        self.cards_grid.setVerticalSpacing(10)
+        self.cards_grid.setVerticalSpacing(12)
         self.cards_grid.setColumnStretch(0, 1)
         self.cards_grid.setColumnStretch(1, 1)
         self.cards_outer_layout.addLayout(self.cards_grid)
@@ -328,8 +380,8 @@ class PluginManagerDialog(QtWidgets.QDialog):
         self.empty_frame = QtWidgets.QFrame()
         self.empty_frame.setObjectName("pluginEmptyCard")
         empty_layout = QtWidgets.QVBoxLayout(self.empty_frame)
-        empty_layout.setContentsMargins(20, 28, 20, 28)
-        empty_layout.setSpacing(6)
+        empty_layout.setContentsMargins(24, 36, 24, 36)
+        empty_layout.setSpacing(8)
         self.empty_label = QtWidgets.QLabel("没有找到匹配的能力")
         self.empty_label.setObjectName("pluginEmptyTitle")
         self.empty_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -351,9 +403,17 @@ class PluginManagerDialog(QtWidgets.QDialog):
         self.cards_scroll.setWidget(self.cards_container)
         container_layout.addWidget(self.cards_scroll, 1)
 
-        self.market_panel = PluginMarketPanel(plugin_manager, self)
+        self.market_panel = PluginMarketPanel(
+            plugin_manager, self, embedded_in_manager=True
+        )
         self.market_panel.setVisible(False)
         self.market_panel.plugins_changed.connect(self._refresh_plugins)
+        self.market_panel.status_changed.connect(self._on_market_status_changed)
+        self._market_search_proxy.textChanged.connect(self._sync_proxy_to_market_search)
+        self.market_panel.search_input.textChanged.connect(
+            self._sync_market_search_to_proxy
+        )
+        self._market_refresh_proxy.clicked.connect(self.market_panel.refresh_catalog)
         container_layout.addWidget(self.market_panel, 1)
 
         self.table = QtWidgets.QTableWidget(self)
@@ -363,8 +423,9 @@ class PluginManagerDialog(QtWidgets.QDialog):
             footer_layout = QtWidgets.QHBoxLayout()
             footer_layout.addStretch()
             close_btn = QtWidgets.QPushButton("关闭")
-            close_btn.setObjectName("main_btn")
-            close_btn.setMinimumWidth(96)
+            close_btn.setObjectName("pluginToolBtn")
+            close_btn.setMinimumWidth(88)
+            close_btn.setFixedHeight(32)
             close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             close_btn.clicked.connect(self.close)
             footer_layout.addWidget(close_btn)
@@ -375,146 +436,188 @@ class PluginManagerDialog(QtWidgets.QDialog):
         self.refresh_theme()
         self._set_market_mode(False)
 
+    def _sync_proxy_to_market_search(self, text: str) -> None:
+        if self.market_panel.search_input.text() != text:
+            self.market_panel.search_input.setText(text)
+
+    def _sync_market_search_to_proxy(self, text: str) -> None:
+        if self._market_search_proxy.text() != text:
+            self._market_search_proxy.blockSignals(True)
+            self._market_search_proxy.setText(text)
+            self._market_search_proxy.blockSignals(False)
+
+    def _on_market_status_changed(self, _text: str, busy: bool) -> None:
+        self._market_refresh_proxy.setEnabled(not busy)
+
     def refresh_theme(self) -> None:
         palette = get_ui_palette()
         dark = _is_dark_palette(palette)
+        app_bg = palette.get("bg_app", "#F5F6F8")
         card = palette.get("bg_card", "#FFFFFF")
-        soft = palette.get("bg_soft", "#F4F5F7")
-        border = palette.get("border", "#D8DBE0")
+        soft = palette.get("bg_soft", "#F3F4F6")
+        border = palette.get("border", "#E2E5EA")
+        border_strong = palette.get("border_strong", "#CBD0D8")
         accent = palette.get("accent", "#0A84FF")
         accent_hover = palette.get("accent_hover", "#0071E3")
-        accent_soft = palette.get("accent_soft", "#E8F1FF")
-        text = palette.get("text_primary", "#1D1D1F")
-        secondary = palette.get("text_secondary", "#6E6E73")
-        muted = palette.get("text_muted", "#8E8E93")
-        success = palette.get("success", "#30D158")
-        danger = palette.get("danger", "#FF453A")
-        segment_bg = soft
+        accent_soft = palette.get("accent_soft", "#EBF4FF")
+        text = palette.get("text_primary", "#18181B")
+        secondary = palette.get("text_secondary", "#52525B")
+        muted = palette.get("text_muted", "#8E929B")
+        success = palette.get("success", "#22C55E")
+        danger = palette.get("danger", "#EF4444")
+        hover_bg = "#22252D" if dark else "#F7F9FC"
+        divider = hex_to_rgba(border, 0.55)
         checked_fg = accent if dark else accent_hover
+
+        if hasattr(self, "dialog_icon_label"):
+            self.dialog_icon_label.setPixmap(
+                render_vector_pixmap("puzzle", checked_fg, 18, stroke=1.9)
+            )
+            self.dialog_icon_label.setStyleSheet(
+                f"background: {accent_soft}; border-radius: 9px; border: none;"
+            )
+        self._search_icon_action.setIcon(make_vector_icon("search", muted, 14))
+        self._market_search_icon_action.setIcon(make_vector_icon("search", muted, 14))
+        self.import_btn.setIcon(make_vector_icon("import", secondary, 14))
+        self.refresh_btn.setIcon(make_vector_icon("refresh", secondary, 14))
+        self._market_refresh_proxy.setIcon(make_vector_icon("refresh", secondary, 14))
+
         qss = get_tool_dialog_styles()
         if self.embedded:
             qss += "\nQDialog { background: transparent; border: none; }"
             qss += "\nQFrame#dialogShell { background: transparent; border: none; }"
+        else:
+            qss += f"\nQFrame#dialogShell {{ background: {app_bg}; border: 1px solid {border}; border-radius: 16px; }}"
         qss += f"""
-            QFrame#pluginToolbarCard {{
-                background: {card};
-                border: 1px solid {border};
-                border-radius: 14px;
-            }}
             QFrame#viewSegment {{
-                background: {segment_bg};
+                background: {soft};
                 border: 1px solid {border};
-                border-radius: 12px;
+                border-radius: 10px;
             }}
             QPushButton#viewSegmentBtn {{
                 background: transparent;
                 color: {secondary};
                 border: none;
-                border-radius: 9px;
-                padding: 2px 16px;
-                font-size: 12px;
+                border-radius: 7px;
+                padding: 2px 14px;
+                font-size: 12.5px;
                 font-weight: 600;
-                min-width: 88px;
+                min-width: 78px;
             }}
             QPushButton#viewSegmentBtn:hover {{
                 color: {text};
             }}
             QPushButton#viewSegmentBtn:checked {{
                 background: {card};
-                color: {checked_fg};
+                color: {text};
                 font-weight: 700;
             }}
             QLineEdit#pluginSearchInput {{
-                background: {soft};
+                background: {card};
                 color: {text};
                 border: 1px solid {border};
                 border-radius: 10px;
-                padding: 5px 12px;
-                font-size: 12px;
+                padding: 4px 10px;
+                font-size: 12.5px;
             }}
             QLineEdit#pluginSearchInput:focus {{
-                background: {card};
                 border: 1.5px solid {accent};
             }}
-            QLabel#pluginStatsBadge, QLabel#pluginToastText {{
-                color: {secondary};
-                font-size: 11px;
+            QLabel#pluginToastText {{
+                color: {checked_fg};
+                font-size: 12px;
                 font-weight: 600;
                 background: transparent;
-            }}
-            QLabel#pluginStatsBadge {{
-                background: {soft};
-                border: 1px solid {border};
-                border-radius: 9px;
-                padding: 4px 10px;
             }}
             QFrame#pluginToast {{
-                background: {hex_to_rgba(accent_soft, 0.85)};
-                border: 1px solid {hex_to_rgba(accent, 0.35)};
-                border-radius: 10px;
+                background: {accent_soft};
+                border: 1px solid {hex_to_rgba(accent, 0.28)};
+                border-radius: 9px;
             }}
-            QFrame#filterPillSep {{
-                background: {border};
-                border: none;
-            }}
-            QPushButton#filterPillBtn {{
+            QPushButton#filterTabBtn {{
                 background: transparent;
                 color: {secondary};
-                border: 1px solid transparent;
-                border-radius: 13px;
-                padding: 2px 10px;
-                font-size: 11px;
+                border: none;
+                border-radius: 8px;
+                padding: 4px 10px;
+                font-size: 12px;
                 font-weight: 600;
             }}
-            QPushButton#filterPillBtn:hover {{
+            QPushButton#filterTabBtn:hover {{
                 background: {soft};
                 color: {text};
             }}
-            QPushButton#filterPillBtn:checked {{
+            QPushButton#filterTabBtn:checked {{
                 background: {accent_soft};
                 color: {checked_fg};
-                border: 1px solid {hex_to_rgba(accent, 0.4)};
                 font-weight: 700;
             }}
-            QPushButton#pluginToolBtn, QPushButton#pluginConfigBtn {{
+            QFrame#statusSegmentShell {{
+                background: {soft};
+                border: 1px solid {border};
+                border-radius: 8px;
+            }}
+            QPushButton#statusSegBtn {{
+                background: transparent;
+                color: {muted};
+                border: none;
+                border-radius: 6px;
+                padding: 2px 9px;
+                font-size: 11.5px;
+                font-weight: 600;
+            }}
+            QPushButton#statusSegBtn:hover {{
+                color: {text};
+            }}
+            QPushButton#statusSegBtn:checked {{
                 background: {card};
                 color: {text};
+                font-weight: 700;
+            }}
+            QPushButton#pluginToolBtn {{
+                background: {card};
+                color: {secondary};
                 border: 1px solid {border};
                 border-radius: 10px;
                 padding: 4px 12px;
-                font-size: 12px;
+                font-size: 12.5px;
                 font-weight: 600;
             }}
-            QPushButton#pluginConfigBtn {{
-                border-radius: 8px;
-                padding: 2px 10px;
-                font-size: 11px;
+            QPushButton#pluginToolBtn:hover {{
+                background: {hover_bg};
+                color: {text};
+                border-color: {border_strong};
             }}
-            QPushButton#pluginToolBtn:hover, QPushButton#pluginConfigBtn:hover {{
+            QPushButton#pluginConfigBtn {{
+                background: transparent;
+                color: {secondary};
+                border: none;
+                border-radius: 7px;
+                padding: 3px 8px;
+                font-size: 11.5px;
+                font-weight: 600;
+            }}
+            QPushButton#pluginConfigBtn:hover {{
                 background: {accent_soft};
                 color: {checked_fg};
-                border-color: {hex_to_rgba(accent, 0.45)};
             }}
-            QFrame#pluginCard {{
+            QFrame#pluginCard, QFrame#pluginCardDisabled {{
                 background: {card};
                 border: 1px solid {border};
-                border-radius: 14px;
+                border-radius: 13px;
             }}
-            QFrame#pluginCard:hover {{
-                border-color: {hex_to_rgba(accent, 0.55)};
-                background: {hex_to_rgba(accent_soft, 0.28 if dark else 0.45)};
+            QFrame#pluginCard:hover, QFrame#pluginCardDisabled:hover {{
+                border-color: {hex_to_rgba(accent, 0.42)};
+                background: {hover_bg};
             }}
-            QFrame#pluginCardDisabled {{
-                background: {hex_to_rgba(soft, 0.72)};
-                border: 1px solid {hex_to_rgba(border, 0.85)};
-                border-radius: 14px;
-            }}
-            QFrame#pluginCardDisabled:hover {{
-                border-color: {border};
-                background: {card};
+            QFrame#cardFootDivider {{
+                background: {divider};
+                border: none;
+                min-height: 1px;
+                max-height: 1px;
             }}
             QFrame#pluginEmptyCard {{
-                background: {hex_to_rgba(soft, 0.5)};
+                background: {card};
                 border: 1px dashed {border};
                 border-radius: 14px;
             }}
@@ -524,21 +627,20 @@ class PluginManagerDialog(QtWidgets.QDialog):
                 font-weight: 600;
                 background: transparent;
             }}
-            QLabel#pluginSelfBadge {{
-                background: {hex_to_rgba("#7C3AED", 0.16)};
-                color: {"#C4B5FD" if dark else "#6D28D9"};
-                border: 1px solid {hex_to_rgba("#7C3AED", 0.35)};
-                padding: 1px 6px;
-                border-radius: 7px;
-                font-size: 10px;
+            QLabel#pluginSelfTag {{
+                color: {"#A5B4FC" if dark else "#4F46E5"};
+                background: transparent;
+                font-size: 11px;
                 font-weight: 600;
             }}
         """
         self.setStyleSheet(qss)
         self._palette_cache = {
+            "palette": palette,
             "text": text,
             "secondary": secondary,
             "muted": muted,
+            "border_strong": border_strong,
             "success": success,
             "danger": danger,
             "dark": dark,
@@ -571,16 +673,9 @@ class PluginManagerDialog(QtWidgets.QDialog):
         market = bool(enabled)
         self.local_view_button.setChecked(not market)
         self.market_view_button.setChecked(market)
-        for widget in (
-            self.local_tools,
-            self.search_input,
-            self.group_filter,
-            self.stats_label,
-            self.import_btn,
-            self.refresh_btn,
-            self.cards_scroll,
-        ):
-            widget.setVisible(not market)
+        self._top_controls_stack.setCurrentIndex(1 if market else 0)
+        self.local_tools.setVisible(not market)
+        self.cards_scroll.setVisible(not market)
         self.group_filter.setVisible(False)
         self.market_panel.setVisible(market)
         if market:
@@ -626,11 +721,11 @@ class PluginManagerDialog(QtWidgets.QDialog):
             specs.append((key, label))
         for key, label in specs:
             button = QtWidgets.QPushButton(label, self.group_pills_host)
-            button.setObjectName("filterPillBtn")
+            button.setObjectName("filterTabBtn")
             button.setCheckable(True)
             button.setChecked(key == current)
             button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-            button.setFixedHeight(26)
+            button.setFixedHeight(28)
             button.clicked.connect(functools.partial(self._set_group_filter, key))
             self._group_buttons[key] = button
             self.group_pills_layout.addWidget(button)
@@ -677,35 +772,30 @@ class PluginManagerDialog(QtWidgets.QDialog):
     def _group_badge_style(group: str) -> str:
         return _badge_style(group)
 
-    def _plugin_icon(self, trigger: str, group: str) -> QtWidgets.QLabel:
-        palette = get_ui_palette()
-        label = QtWidgets.QLabel()
-        label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        label.setFixedSize(38, 38)
-        icon_path = None
+    def _resolve_icon_path(self, trigger: str) -> str | None:
         manager = self.plugin_manager
         getter = getattr(manager, "get_plugin_icon_path", None)
         if callable(getter):
             try:
-                icon_path = getter(trigger)
+                return getter(trigger)
             except Exception:
-                icon_path = None
-        pixmap = QtGui.QPixmap()
-        if icon_path:
-            pixmap = resolve_icon(icon_path).pixmap(28, 28)
-        if not pixmap.isNull():
-            label.setPixmap(pixmap)
-            label.setStyleSheet(
-                "background: transparent; border-radius: 10px;"
-            )
-            return label
-        glyph, icon_bg, icon_fg = _group_icon_spec(group, palette)
-        label.setText(glyph)
-        label.setStyleSheet(
-            f"background-color: {icon_bg}; color: {icon_fg};"
-            "border-radius: 11px; font-size: 15px; font-weight: 700;"
+                return None
+        return None
+
+    def _plugin_icon(
+        self, trigger: str, group: str, *, name: str = "", enabled: bool = True
+    ) -> QtWidgets.QLabel:
+        palette = get_ui_palette()
+        return build_plugin_icon_tile(
+            trigger=trigger,
+            group=group,
+            palette=palette,
+            name=name,
+            icon_path=self._resolve_icon_path(trigger),
+            size=38,
+            radius=10,
+            muted=not enabled,
         )
-        return label
 
     def _create_plugin_card(self, info: dict, group: str) -> tuple[QtWidgets.QFrame, dict]:
         trigger = str(info.get("trigger") or "")
@@ -717,14 +807,15 @@ class PluginManagerDialog(QtWidgets.QDialog):
         access_summary = str(info.get("access_summary") or "").strip()
         group_label = capability_group_label(group)
         colors = getattr(self, "_palette_cache", None) or {}
-        text = colors.get("text", "#1D1D1F")
-        secondary = colors.get("secondary", "#6E6E73")
-        muted = colors.get("muted", "#8E8E93")
+        text = colors.get("text", "#18181B")
+        secondary = colors.get("secondary", "#52525B")
+        muted = colors.get("muted", "#8E929B")
+        success = colors.get("success", "#22C55E")
+        border_strong = colors.get("border_strong", "#CBD0D8")
 
         card = QtWidgets.QFrame(self.cards_container)
         card.setObjectName("pluginCard" if enabled else "pluginCardDisabled")
-        card.setMinimumHeight(96)
-        card.setMaximumHeight(108)
+        card.setFixedHeight(134)
         card.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Fixed,
@@ -732,68 +823,102 @@ class PluginManagerDialog(QtWidgets.QDialog):
         card.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         card.installEventFilter(self)
 
-        row = QtWidgets.QHBoxLayout(card)
-        row.setContentsMargins(12, 10, 12, 10)
-        row.setSpacing(10)
-        icon = self._plugin_icon(trigger, group)
-        row.addWidget(icon, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        root = QtWidgets.QVBoxLayout(card)
+        root.setContentsMargins(15, 13, 15, 10)
+        root.setSpacing(8)
 
-        body = QtWidgets.QVBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(3)
-
+        # Tier 1: Icon tile + Name/Submeta + Independent Switch
         top = QtWidgets.QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
-        top.setSpacing(6)
-        name_label = QtWidgets.QLabel(name)
+        top.setSpacing(11)
+
+        icon = self._plugin_icon(trigger, group, name=name, enabled=enabled)
+        top.addWidget(icon, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+
+        name_label = _ElidedLabel(name, card)
         name_label.setStyleSheet(
-            f"font-weight: 700; font-size: 13px; color: {text if enabled else muted}; background: transparent;"
+            f"font-weight: 700; font-size: 13.5px; color: {text if enabled else secondary}; background: transparent;"
         )
-        top.addWidget(name_label)
+        title_col.addWidget(name_label)
 
-        group_badge = QtWidgets.QLabel(group_label)
-        group_badge.setStyleSheet(self._group_badge_style(group))
-        group_badge.setFixedHeight(18)
-        top.addWidget(group_badge)
+        sub_row = QtWidgets.QHBoxLayout()
+        sub_row.setContentsMargins(0, 0, 0, 0)
+        sub_row.setSpacing(5)
 
-        self_badge = None
-        if bool(info.get("self_callable")):
-            self_badge = QtWidgets.QLabel("可自调用")
-            self_badge.setObjectName("pluginSelfBadge")
-            self_badge.setFixedHeight(18)
-            self_badge.setToolTip("闲聊里她可以自己调用，不必等关键词")
-            top.addWidget(self_badge)
-        top.addStretch(1)
+        status_dot = QtWidgets.QLabel(card)
+        status_dot.setFixedSize(6, 6)
+        status_dot.setStyleSheet(
+            f"background: {success if enabled else border_strong}; border-radius: 3px;"
+        )
+        sub_row.addWidget(status_dot, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
 
-        edit_btn = QtWidgets.QPushButton("配置")
-        edit_btn.setObjectName("pluginConfigBtn")
-        edit_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        edit_btn.setFixedHeight(26)
-        edit_btn.setToolTip("修改参数、触发词和权限。双击卡片也可以。")
-        edit_btn.clicked.connect(functools.partial(self._edit_plugin, trigger))
-        top.addWidget(edit_btn)
+        sub_label = _ElidedLabel(f"{group_label}  ·  {trigger}", card)
+        sub_label.setStyleSheet(
+            f"font-size: 11px; color: {muted}; background: transparent;"
+        )
+        sub_row.addWidget(sub_label, 1)
+        title_col.addLayout(sub_row)
+        top.addLayout(title_col, 1)
 
-        toggle = _ToggleSwitch(enabled)
+        toggle = _ToggleSwitch(enabled, card)
         toggle.setToolTip("已启用，点击关闭" if enabled else "已关闭，点击启用")
         toggle.toggled.connect(functools.partial(self._on_switch_toggled, trigger))
-        top.addWidget(toggle)
-        body.addLayout(top)
+        top.addWidget(toggle, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(top)
 
-        desc = _ElidedLabel(visible)
+        # Tier 2: Crisp 2-line readable description
+        desc = _TwoLineLabel(visible, card)
         desc.setStyleSheet(
             f"font-size: 12px; color: {secondary if enabled else muted}; background: transparent;"
         )
-        body.addWidget(desc)
+        root.addWidget(desc)
 
-        meta_parts = [trigger]
-        if access_summary:
-            meta_parts.append(access_summary)
-        meta = _ElidedLabel("  ·  ".join(meta_parts))
-        meta.setStyleSheet(
+        # Subtle hairline divider
+        divider = QtWidgets.QFrame(card)
+        divider.setObjectName("cardFootDivider")
+        root.addWidget(divider)
+
+        # Tier 3: Footer with access scope + subtle self-callable tag + Config action
+        foot = QtWidgets.QHBoxLayout()
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setSpacing(8)
+
+        access_label = _ElidedLabel(access_summary or "本地可用", card)
+        access_label.setStyleSheet(
             f"font-size: 11px; color: {muted}; background: transparent;"
         )
-        body.addWidget(meta)
-        row.addLayout(body, 1)
+        foot.addWidget(access_label, 1)
+
+        self_badge = None
+        if bool(info.get("self_callable")):
+            self_badge = QtWidgets.QWidget(card)
+            self_lay = QtWidgets.QHBoxLayout(self_badge)
+            self_lay.setContentsMargins(0, 0, 0, 0)
+            self_lay.setSpacing(3)
+            spark_color = "#A5B4FC" if colors.get("dark") else "#4F46E5"
+            spark_icon = QtWidgets.QLabel(self_badge)
+            spark_icon.setFixedSize(12, 12)
+            spark_icon.setPixmap(render_vector_pixmap("sparkles", spark_color, 12, stroke=1.9))
+            spark_icon.setStyleSheet("background: transparent;")
+            spark_text = QtWidgets.QLabel("自主调用", self_badge)
+            spark_text.setObjectName("pluginSelfTag")
+            self_lay.addWidget(spark_icon, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+            self_lay.addWidget(spark_text, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+            self_badge.setToolTip("闲聊里她可以自主判断是否调用，不必等关键词")
+            foot.addWidget(self_badge, 0)
+
+        edit_btn = QtWidgets.QPushButton("配置 →", card)
+        edit_btn.setObjectName("pluginConfigBtn")
+        edit_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        edit_btn.setFixedHeight(24)
+        edit_btn.setToolTip("修改参数、触发词和权限")
+        edit_btn.clicked.connect(functools.partial(self._edit_plugin, trigger))
+        foot.addWidget(edit_btn, 0)
+        root.addLayout(foot)
 
         tooltip_bits = [name, f"分组：{group_label}", f"触发词：{trigger}"]
         if card_summary and card_summary != summary:
@@ -803,14 +928,11 @@ class PluginManagerDialog(QtWidgets.QDialog):
             tooltip_bits.append(summary)
         if access_summary:
             tooltip_bits.append(access_summary)
-        tooltip_bits.append("双击打开配置")
+        tooltip_bits.append("点击打开配置")
         tooltip = "\n".join(tooltip_bits)
         card.setToolTip(tooltip)
-        name_label.setToolTip(tooltip)
-        desc.setToolTip(tooltip)
-        meta.setToolTip(tooltip)
         card.setProperty("pluginTrigger", trigger)
-        for widget in (icon, name_label, group_badge, desc, meta, self_badge):
+        for widget in (icon, name_label, status_dot, sub_label, desc, access_label, self_badge, divider):
             if widget is not None:
                 widget.setAttribute(
                     QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
@@ -818,16 +940,24 @@ class PluginManagerDialog(QtWidgets.QDialog):
         parts = {
             "name": name_label,
             "desc": desc,
+            "dot": status_dot,
             "toggle": toggle,
             "icon": icon,
+            "group": group,
+            "display_name": name,
         }
         return card, parts
 
     def eventFilter(self, watched, event):
-        if (
-            isinstance(watched, QtWidgets.QFrame)
-            and event.type() == QtCore.QEvent.Type.MouseButtonDblClick
+        if isinstance(watched, QtWidgets.QFrame) and event.type() in (
+            QtCore.QEvent.Type.MouseButtonRelease,
+            QtCore.QEvent.Type.MouseButtonDblClick,
         ):
+            if (
+                event.type() == QtCore.QEvent.Type.MouseButtonRelease
+                and event.button() != QtCore.Qt.MouseButton.LeftButton
+            ):
+                return super().eventFilter(watched, event)
             trigger = str(watched.property("pluginTrigger") or "")
             if trigger:
                 self._edit_plugin(trigger)
@@ -894,10 +1024,16 @@ class PluginManagerDialog(QtWidgets.QDialog):
         for key, button in self._group_buttons.items():
             base = "全部" if key == "" else capability_group_label(key)
             button.setText(f"{base} {counts.get(key, 0)}")
+            button.adjustSize()
+            button.updateGeometry()
         off_count = counts.get("", 0) - on_count
         labels = {"": "全部", "on": f"已启用 {on_count}", "off": f"已关闭 {off_count}"}
         for key, button in self._status_buttons.items():
             button.setText(labels.get(key, key))
+            button.adjustSize()
+            button.updateGeometry()
+        if hasattr(self, "status_shell"):
+            self.status_shell.updateGeometry()
 
     def _filter_plugins(self, _text=None):
         text = ""
@@ -992,9 +1128,12 @@ class PluginManagerDialog(QtWidgets.QDialog):
 
     def _apply_enabled_state(self, trigger: str, enabled: bool):
         colors = getattr(self, "_palette_cache", None) or {}
-        text = colors.get("text", "#1D1D1F")
-        secondary = colors.get("secondary", "#6E6E73")
-        muted = colors.get("muted", "#8E8E93")
+        palette = colors.get("palette") or get_ui_palette()
+        text = colors.get("text", "#18181B")
+        secondary = colors.get("secondary", "#52525B")
+        muted = colors.get("muted", "#8E929B")
+        success = colors.get("success", "#22C55E")
+        border_strong = colors.get("border_strong", "#CBD0D8")
         for entry in self._cards_data:
             if entry["trigger"] != trigger:
                 continue
@@ -1006,11 +1145,29 @@ class PluginManagerDialog(QtWidgets.QDialog):
             parts = entry.get("parts") or {}
             name_label = parts.get("name")
             desc = parts.get("desc")
+            dot = parts.get("dot")
             toggle = parts.get("toggle")
+            icon = parts.get("icon")
+            if icon is not None:
+                update_plugin_icon_tile(
+                    icon,
+                    trigger=trigger,
+                    group=parts.get("group") or entry.get("group") or "",
+                    palette=palette,
+                    name=parts.get("display_name") or "",
+                    icon_path=self._resolve_icon_path(trigger),
+                    size=38,
+                    radius=10,
+                    muted=not enabled,
+                )
+            if dot is not None:
+                dot.setStyleSheet(
+                    f"background: {success if enabled else border_strong}; border-radius: 3px;"
+                )
             if name_label is not None:
                 name_label.setStyleSheet(
-                    "font-weight: 700; font-size: 13px; background: transparent; "
-                    f"color: {text if enabled else muted};"
+                    "font-weight: 700; font-size: 13.5px; background: transparent; "
+                    f"color: {text if enabled else secondary};"
                 )
             if desc is not None:
                 desc.setStyleSheet(
@@ -1086,13 +1243,13 @@ class PluginManagerDialog(QtWidgets.QDialog):
 
 
 class TagChipEditor(QtWidgets.QWidget):
-    """胶囊标签编辑器：一体化胶囊输入槽与柔和强调色标签。"""
+    """扁平去嵌套胶囊标签编辑器：上方胶囊流，下方紧凑输入行。"""
 
     def __init__(
         self,
         parent: QtWidgets.QWidget | None = None,
         *,
-        placeholder: str = "输入内容后按回车或点右侧添加（支持逗号分隔）",
+        placeholder: str = "输入内容后按回车或点添加（支持逗号分隔）",
         empty_text: str = "还没有额外条目，在下方输入后按回车添加",
         on_change=None,
     ):
@@ -1108,8 +1265,8 @@ class TagChipEditor(QtWidgets.QWidget):
         self.chips_box = QtWidgets.QFrame(self)
         self.chips_box.setObjectName("tagChipBox")
         chips_box_layout = QtWidgets.QVBoxLayout(self.chips_box)
-        chips_box_layout.setContentsMargins(10, 10, 10, 8)
-        chips_box_layout.setSpacing(8)
+        chips_box_layout.setContentsMargins(0, 0, 0, 0)
+        chips_box_layout.setSpacing(10)
 
         self.empty_label = QtWidgets.QLabel(self._empty_text, self.chips_box)
         self.empty_label.setObjectName("tagEmptyLabel")
@@ -1118,24 +1275,20 @@ class TagChipEditor(QtWidgets.QWidget):
         self.flow_widget = FlowWidget(self.chips_box, margin=0, h_spacing=6, v_spacing=6)
         chips_box_layout.addWidget(self.flow_widget)
 
-        self.divider = QtWidgets.QFrame(self.chips_box)
-        self.divider.setObjectName("tagInputDivider")
-        self.divider.setFixedHeight(1)
-        chips_box_layout.addWidget(self.divider)
-
         add_row = QtWidgets.QHBoxLayout()
-        add_row.setContentsMargins(0, 2, 0, 0)
+        add_row.setContentsMargins(0, 0, 0, 0)
         add_row.setSpacing(8)
 
         self.input_edit = QtWidgets.QLineEdit(self.chips_box)
         self.input_edit.setObjectName("tagInlineInput")
         self.input_edit.setPlaceholderText(placeholder)
-        self.input_edit.setFixedHeight(28)
+        self.input_edit.setFixedHeight(31)
         self.input_edit.installEventFilter(self)
 
         self.add_btn = QtWidgets.QPushButton("添加", self.chips_box)
         self.add_btn.setObjectName("tagAddPillBtn")
         self.add_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.add_btn.setFixedHeight(31)
         self.add_btn.setAutoDefault(False)
         self.add_btn.setDefault(False)
         self.add_btn.clicked.connect(self._commit_input)
@@ -1221,9 +1374,9 @@ class TagChipEditor(QtWidgets.QWidget):
 
     def refresh_theme(self) -> None:
         palette = get_ui_palette()
-        muted = palette.get("text_muted", "#8E8E93")
+        muted = palette.get("text_muted", "#8E929B")
         self.empty_label.setStyleSheet(
-            f"color: {muted}; font-size: 11px; background: transparent; padding: 2px 2px;"
+            f"color: {muted}; font-size: 11.5px; background: transparent; padding: 2px 0px;"
         )
 
     def set_items(self, items: list[str]):
@@ -1253,17 +1406,17 @@ class TagChipEditor(QtWidgets.QWidget):
 
 
 class _EditorNavButton(QtWidgets.QPushButton):
-    """左侧栏分区导航按钮：圆角填充、左侧强调色竖条、副标题与计数胶囊。"""
+    """精炼 36px 侧栏导航项：矢量图标 + 标题 + 轻量化数字胶囊。"""
 
     def __init__(
         self,
-        glyph: str,
+        icon_name: str,
         title: str,
-        subtitle: str,
+        subtitle: str = "",
         parent: QtWidgets.QWidget | None = None,
     ):
         super().__init__(parent)
-        self._glyph = glyph
+        self._icon_name = icon_name
         self._title = title
         self._subtitle = subtitle
         self._badge = ""
@@ -1272,7 +1425,7 @@ class _EditorNavButton(QtWidgets.QPushButton):
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.setAutoDefault(False)
         self.setDefault(False)
-        self.setFixedHeight(56)
+        self.setFixedHeight(36)
         self.setMinimumWidth(164)
         self.setText(title)
 
@@ -1282,6 +1435,8 @@ class _EditorNavButton(QtWidgets.QPushButton):
 
     def set_subtitle(self, text: str) -> None:
         self._subtitle = str(text or "").strip()
+        if self._subtitle:
+            self.setToolTip(self._subtitle)
         self.update()
 
     def enterEvent(self, event) -> None:
@@ -1299,95 +1454,60 @@ class _EditorNavButton(QtWidgets.QPushButton):
         dark = _is_dark_palette(palette)
         accent = QtGui.QColor(palette.get("accent", "#0A84FF"))
         accent_hover = QtGui.QColor(palette.get("accent_hover", "#0071E3"))
-        accent_soft = QtGui.QColor(palette.get("accent_soft", "#E8F1FF"))
-        text_primary = QtGui.QColor(palette.get("text_primary", "#1D1D1F"))
-        text_secondary = QtGui.QColor(palette.get("text_secondary", "#6E6E73"))
-        text_muted = QtGui.QColor(palette.get("text_muted", "#8E8E93"))
-        soft_bg = QtGui.QColor(palette.get("bg_soft", "#F4F5F7"))
+        accent_soft = QtGui.QColor(palette.get("accent_soft", "#EBF4FF"))
+        card_bg = QtGui.QColor(palette.get("bg_card", "#FFFFFF"))
+        soft_bg = QtGui.QColor(palette.get("bg_soft", "#F3F4F6"))
+        text_primary = QtGui.QColor(palette.get("text_primary", "#18181B"))
+        text_secondary = QtGui.QColor(palette.get("text_secondary", "#52525B"))
+        text_muted = QtGui.QColor(palette.get("text_muted", "#8E929B"))
 
         painter = QtGui.QPainter(self)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        rect = QtCore.QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        rect = QtCore.QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         active_fg = accent if dark else accent_hover
-        if self.isChecked():
-            gradient = QtGui.QLinearGradient(rect.topLeft(), rect.bottomRight())
-            wash = QtGui.QColor(accent_soft)
-            wash.setAlpha(245 if not dark else 200)
-            glow = QtGui.QColor(accent)
-            glow.setAlpha(58 if not dark else 86)
-            gradient.setColorAt(0.0, wash)
-            gradient.setColorAt(1.0, glow)
-            painter.setPen(
-                QtGui.QPen(
-                    QtGui.QColor(accent.red(), accent.green(), accent.blue(), 78), 1.0
-                )
-            )
-            painter.setBrush(gradient)
-            painter.drawRoundedRect(rect, 13.0, 13.0)
 
-            bar = QtCore.QRectF(
-                rect.left() + 5.0, rect.top() + 13.0, 3.0, rect.height() - 26.0
-            )
+        if self.isChecked():
+            fill = QtGui.QColor(accent_soft)
+            if dark:
+                fill.setAlpha(210)
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(accent)
-            painter.drawRoundedRect(bar, 1.5, 1.5)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 9.0, 9.0)
         elif self._hovered:
             hover_fill = QtGui.QColor(soft_bg)
-            hover_fill.setAlpha(220 if not dark else 150)
+            hover_fill.setAlpha(220 if not dark else 160)
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
             painter.setBrush(hover_fill)
-            painter.drawRoundedRect(rect, 13.0, 13.0)
+            painter.drawRoundedRect(rect, 9.0, 9.0)
 
-        icon_rect = QtCore.QRectF(
-            rect.left() + 14.0, rect.center().y() - 14.0, 28.0, 28.0
-        )
-        painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        if self.isChecked():
-            tile = QtGui.QColor("#FFFFFF" if not dark else "#1C2430")
-            painter.setBrush(tile)
-            painter.setPen(
-                QtGui.QPen(
-                    QtGui.QColor(accent.red(), accent.green(), accent.blue(), 55), 1.0
-                )
-            )
-        else:
-            icon_bg = QtGui.QColor(soft_bg)
-            icon_bg.setAlpha(210 if not dark else 140)
-            painter.setBrush(icon_bg)
-        painter.drawRoundedRect(icon_rect, 9.0, 9.0)
-        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        # Crisp 15px vector icon on the left
+        icon_color = active_fg.name() if self.isChecked() else text_secondary.name()
+        icon_pm = render_vector_pixmap(self._icon_name, icon_color, size=15, stroke=1.85)
+        icon_y = int((rect.height() - 15) / 2.0 + rect.top())
+        painter.drawPixmap(int(rect.left() + 10), icon_y, icon_pm)
 
-        glyph_font = QtGui.QFont(self.font())
-        glyph_font.setPixelSize(13)
-        glyph_font.setWeight(QtGui.QFont.Weight.Bold)
-        painter.setFont(glyph_font)
-        painter.setPen(active_fg if self.isChecked() else text_secondary)
-        painter.drawText(icon_rect, QtCore.Qt.AlignmentFlag.AlignCenter, self._glyph)
-
-        badge_width = 0.0
+        # Optional compact pill badge on the right
+        badge_space = 0.0
         if self._badge:
             badge_font = QtGui.QFont(self.font())
-            badge_font.setPixelSize(10)
+            badge_font.setPixelSize(11)
             badge_font.setWeight(QtGui.QFont.Weight.DemiBold)
             fm_badge = QtGui.QFontMetrics(badge_font)
             bw = max(20, fm_badge.horizontalAdvance(self._badge) + 12)
-            badge_width = float(bw) + 8.0
+            badge_space = float(bw) + 8.0
             badge_rect = QtCore.QRectF(
-                rect.right() - bw - 10.0,
-                rect.top() + 10.0,
+                rect.right() - bw - 8.0,
+                rect.center().y() - 9.0,
                 float(bw),
                 18.0,
             )
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
             if self.isChecked():
-                painter.setBrush(accent)
+                painter.setBrush(card_bg)
                 painter.drawRoundedRect(badge_rect, 9.0, 9.0)
-                painter.setPen(QtGui.QColor("#FFFFFF"))
+                painter.setPen(active_fg)
             else:
-                pill_bg = QtGui.QColor(soft_bg)
-                pill_bg.setAlpha(230 if not dark else 160)
-                painter.setBrush(pill_bg)
+                painter.setBrush(soft_bg)
                 painter.drawRoundedRect(badge_rect, 9.0, 9.0)
                 painter.setPen(text_muted)
             painter.setFont(badge_font)
@@ -1395,42 +1515,27 @@ class _EditorNavButton(QtWidgets.QPushButton):
                 badge_rect, QtCore.Qt.AlignmentFlag.AlignCenter, self._badge
             )
 
-        text_left = icon_rect.right() + 9.0
-        text_right = rect.right() - 10.0 - badge_width
+        # Title
+        text_left = rect.left() + 34.0
+        text_right = rect.right() - 10.0 - badge_space
         title_font = QtGui.QFont(self.font())
         title_font.setPixelSize(12)
         title_font.setWeight(
             QtGui.QFont.Weight.Bold if self.isChecked() else QtGui.QFont.Weight.DemiBold
         )
         painter.setFont(title_font)
-        painter.setPen(active_fg if self.isChecked() else text_primary)
+        painter.setPen(
+            active_fg
+            if self.isChecked()
+            else (text_primary if self._hovered else text_secondary)
+        )
         title_rect = QtCore.QRectF(
-            text_left, rect.top() + 8.0, max(30.0, text_right - text_left), 18.0
+            text_left, rect.top(), max(30.0, text_right - text_left), rect.height()
         )
         painter.drawText(
             title_rect,
             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
             self._title,
-        )
-
-        sub_font = QtGui.QFont(self.font())
-        sub_font.setPixelSize(10)
-        sub_font.setWeight(QtGui.QFont.Weight.Normal)
-        painter.setFont(sub_font)
-        painter.setPen(text_secondary if self.isChecked() else text_muted)
-        sub_rect = QtCore.QRectF(
-            text_left,
-            rect.top() + 26.0,
-            max(30.0, rect.right() - 10.0 - text_left),
-            16.0,
-        )
-        elided_sub = QtGui.QFontMetrics(sub_font).elidedText(
-            self._subtitle, QtCore.Qt.TextElideMode.ElideRight, int(sub_rect.width())
-        )
-        painter.drawText(
-            sub_rect,
-            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
-            elided_sub,
         )
         painter.end()
 
@@ -1439,22 +1544,23 @@ def _wrap_spin_stepper(
     spinbox: QtWidgets.QSpinBox | QtWidgets.QDoubleSpinBox,
     parent: QtWidgets.QWidget | None = None,
 ) -> QtWidgets.QFrame:
-    """把原生 QSpinBox 包成胶囊式 [ − | 数值 | + ] 步进器，消除简陋的小上下箭头。"""
+    """把原生 QSpinBox 包成紧凑胶囊式 [ − | 数值 | + ] 步进器。"""
     spinbox.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
     spinbox.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
     spinbox.setObjectName("stepperSpin")
-    spinbox.setFixedHeight(30)
+    spinbox.setFixedHeight(24)
 
     shell = QtWidgets.QFrame(parent)
     shell.setObjectName("stepperShell")
-    shell.setFixedHeight(36)
+    shell.setFixedHeight(30)
+    shell.setFixedWidth(124)
     row = QtWidgets.QHBoxLayout(shell)
-    row.setContentsMargins(4, 3, 4, 3)
-    row.setSpacing(4)
+    row.setContentsMargins(3, 2, 3, 2)
+    row.setSpacing(2)
 
     minus_btn = QtWidgets.QPushButton("−", shell)
     minus_btn.setObjectName("stepperBtn")
-    minus_btn.setFixedSize(28, 28)
+    minus_btn.setFixedSize(24, 24)
     minus_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
     minus_btn.setAutoDefault(False)
     minus_btn.setDefault(False)
@@ -1462,7 +1568,7 @@ def _wrap_spin_stepper(
 
     plus_btn = QtWidgets.QPushButton("+", shell)
     plus_btn.setObjectName("stepperBtn")
-    plus_btn.setFixedSize(28, 28)
+    plus_btn.setFixedSize(24, 24)
     plus_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
     plus_btn.setAutoDefault(False)
     plus_btn.setDefault(False)
@@ -1608,25 +1714,19 @@ class PluginEditorDialog(QtWidgets.QDialog):
         self.move(target_x, target_y)
 
     _SECTION_COPY = {
-        "params": ("功能参数", "开关、数值、密钥和这个能力自己的配置"),
-        "access": ("触发与调用", "额外触发词、超时，以及谁可以调用它"),
-        "meta": ("能力信息", "展示名称、说明，以及锁定的协议标识"),
+        "params": ("功能参数", "配置此能力的开关、数值策略与接口凭据"),
+        "access": ("触发与权限", "设置快捷触发词、单次超时限制以及本地 / QQ 调用范围"),
+        "meta": ("基础信息", "管理展示名称、功能说明与底层协议标识"),
     }
 
     def _build_editor_chrome(self):
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(22, 18, 22, 16)
-        layout.setSpacing(14)
+        # Unified Split-View: left sidebar (bg_app) + 1px divider + right canvas (bg_card)
+        outer = QtWidgets.QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        layout.addWidget(self._build_notice_bar())
-
-        body = QtWidgets.QHBoxLayout()
-        body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(12)
-        body.addWidget(self._build_sidebar(), 0)
-        body.addWidget(self._build_stage(), 1)
-        layout.addLayout(body, 1)
-        layout.addWidget(self._build_footer())
+        outer.addWidget(self._build_sidebar(), 0)
+        outer.addWidget(self._build_stage(), 1)
 
         self.tab_widget = QtWidgets.QTabWidget(self)
         self.tab_widget.setVisible(False)
@@ -1634,7 +1734,7 @@ class PluginEditorDialog(QtWidgets.QDialog):
         self.basic_tab = QtWidgets.QWidget()
         self.tab_widget.addTab(self.settings_tab, "功能参数")
         self.tab_widget.addTab(self.basic_tab, "触发与能力信息")
-        layout.addWidget(self.tab_widget)
+        outer.addWidget(self.tab_widget)
 
         self._wire_form_watchers()
         self._on_toggle_unlock_meta(False)
@@ -1643,41 +1743,32 @@ class PluginEditorDialog(QtWidgets.QDialog):
 
     def _build_sidebar(self) -> QtWidgets.QFrame:
         sidebar = QtWidgets.QFrame(self)
-        sidebar.setObjectName("editorSidebarCard")
-        sidebar.setFixedWidth(248)
+        sidebar.setObjectName("editorSidebar")
+        sidebar.setFixedWidth(236)
         self.section_bar = sidebar
         column = QtWidgets.QVBoxLayout(sidebar)
-        column.setContentsMargins(14, 16, 14, 14)
-        column.setSpacing(12)
+        column.setContentsMargins(14, 18, 14, 14)
+        column.setSpacing(13)
 
+        # Top identity block: crisp 42x42 vector icon tile + name + group · trigger
         identity = QtWidgets.QHBoxLayout()
         identity.setContentsMargins(2, 0, 2, 0)
-        identity.setSpacing(10)
+        identity.setSpacing(11)
         self.header_icon = self._build_header_icon()
-        identity.addWidget(self.header_icon, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        identity.addWidget(self.header_icon, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+
         name_col = QtWidgets.QVBoxLayout()
         name_col.setContentsMargins(0, 0, 0, 0)
-        name_col.setSpacing(4)
+        name_col.setSpacing(2)
         self.header_name_label = QtWidgets.QLabel(str(self.trigger or "能力"), sidebar)
         self.header_name_label.setWordWrap(True)
         name_col.addWidget(self.header_name_label)
-        badge_row = QtWidgets.QHBoxLayout()
-        badge_row.setContentsMargins(0, 0, 0, 0)
-        badge_row.setSpacing(6)
-        self.header_group_badge = QtWidgets.QLabel(
-            capability_group_label(self._header_group), sidebar
+
+        self.header_sub_label = _ElidedLabel(
+            f"{capability_group_label(self._header_group)}  ·  {self.trigger}", sidebar
         )
-        self.header_group_badge.setStyleSheet(
-            PluginManagerDialog._group_badge_style(self._header_group)
-        )
-        self.header_group_badge.setFixedHeight(18)
-        self.header_trigger_badge = QtWidgets.QLabel(f"⚡ {self.trigger}", sidebar)
-        self.header_trigger_badge.setObjectName("editorTriggerBadge")
-        self.header_trigger_badge.setFixedHeight(18)
-        badge_row.addWidget(self.header_group_badge, 0)
-        badge_row.addWidget(self.header_trigger_badge, 0)
-        badge_row.addStretch(1)
-        name_col.addLayout(badge_row)
+        self.header_sub_label.setObjectName("editorHeaderSub")
+        name_col.addWidget(self.header_sub_label)
         identity.addLayout(name_col, 1)
         column.addLayout(identity)
 
@@ -1686,52 +1777,62 @@ class PluginEditorDialog(QtWidgets.QDialog):
         self.header_desc_label.setWordWrap(True)
         column.addWidget(self.header_desc_label)
 
+        # Clean single-line enable switch row
         enable_row = QtWidgets.QFrame(sidebar)
         enable_row.setObjectName("editorEnableRow")
         enable_layout = QtWidgets.QHBoxLayout(enable_row)
-        enable_layout.setContentsMargins(12, 8, 12, 8)
+        enable_layout.setContentsMargins(11, 9, 11, 9)
         enable_layout.setSpacing(8)
-        enable_copy = QtWidgets.QVBoxLayout()
-        enable_copy.setSpacing(0)
-        enable_title = QtWidgets.QLabel("插件开关", enable_row)
-        enable_title.setObjectName("settingFieldTitle")
-        self.enable_state_label = QtWidgets.QLabel("启用中", enable_row)
-        self.enable_state_label.setObjectName("settingFieldDesc")
-        enable_copy.addWidget(enable_title)
-        enable_copy.addWidget(self.enable_state_label)
-        self.plugin_enable_switch = _ToggleSwitch(True)
+        self.enable_dot = QtWidgets.QLabel(enable_row)
+        self.enable_dot.setFixedSize(7, 7)
+        self.enable_state_label = QtWidgets.QLabel("已启用", enable_row)
+        self.enable_state_label.setObjectName("editorEnableText")
+        self.plugin_enable_switch = _ToggleSwitch(True, enable_row)
         self.plugin_enable_switch.toggled.connect(self._on_plugin_enable_toggled)
-        enable_layout.addLayout(enable_copy, 1)
+        enable_layout.addWidget(self.enable_dot, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        enable_layout.addWidget(self.enable_state_label, 1)
         enable_layout.addWidget(self.plugin_enable_switch, 0)
         column.addWidget(enable_row)
 
+        # Sleek 36px vector-icon nav list
+        nav_col = QtWidgets.QVBoxLayout()
+        nav_col.setContentsMargins(0, 2, 0, 0)
+        nav_col.setSpacing(3)
         self._section_buttons = {}
         nav_specs = (
-            ("params", "参", "功能参数", "开关、数值、密钥"),
-            ("access", "触", "触发与调用", "触发词和权限"),
-            ("meta", "信", "能力信息", "名称与协议"),
+            ("params", "sliders", "功能参数", "开关、数值、密钥"),
+            ("access", "bolt", "触发与权限", "触发词与调用范围"),
+            ("meta", "info", "基础信息", "名称与协议标识"),
         )
-        for key, glyph, title, subtitle in nav_specs:
-            button = _EditorNavButton(glyph, title, subtitle, sidebar)
+        for key, icon_name, title, subtitle in nav_specs:
+            button = _EditorNavButton(icon_name, title, subtitle, sidebar)
             button.setObjectName("editorNavBtn")
             button.setAutoExclusive(True)
             button.clicked.connect(
                 lambda _checked=False, section=key: self._select_section(section)
             )
-            column.addWidget(button)
+            nav_col.addWidget(button)
             self._section_buttons[key] = button
+        column.addLayout(nav_col)
 
         column.addStretch(1)
+
+        # Subtle bottom utility links + mono summary
+        foot_divider = QtWidgets.QFrame(sidebar)
+        foot_divider.setObjectName("sidebarFootDivider")
+        column.addWidget(foot_divider)
 
         self.sidebar_actions = QtWidgets.QFrame(sidebar)
         self.sidebar_actions.setObjectName("editorActionWell")
         actions = QtWidgets.QVBoxLayout(self.sidebar_actions)
         actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(6)
-        self.readme_btn = QtWidgets.QPushButton("使用说明", self.sidebar_actions)
-        self.readme_btn.setObjectName("ghostPillBtn")
+        actions.setSpacing(2)
+
+        self.readme_btn = QtWidgets.QPushButton("查看使用说明", self.sidebar_actions)
+        self.readme_btn.setObjectName("sidebarLinkBtn")
         self.readme_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.readme_btn.setAutoDefault(False)
+        self.readme_btn.setIconSize(QtCore.QSize(14, 14))
         self.readme_btn.clicked.connect(self._open_readme)
         readme_path = ""
         getter = getattr(self.plugin_manager, "get_plugin_readme_path", None)
@@ -1743,25 +1844,34 @@ class PluginEditorDialog(QtWidgets.QDialog):
         self.readme_btn.setVisible(bool(readme_path))
         actions.addWidget(self.readme_btn)
 
+        self._special_action_btn = None
         trigger = str(self.trigger or "").strip()
         if trigger == "knowledge_base":
-            ingest_btn = QtWidgets.QPushButton("保存并学习", self.sidebar_actions)
-            ingest_btn.setObjectName("ghostPillBtn")
+            ingest_btn = QtWidgets.QPushButton("保存并学习知识目录", self.sidebar_actions)
+            ingest_btn.setObjectName("sidebarLinkBtn")
             ingest_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             ingest_btn.setAutoDefault(False)
+            ingest_btn.setIconSize(QtCore.QSize(14, 14))
             ingest_btn.clicked.connect(self._save_and_run_knowledge_ingest)
             actions.addWidget(ingest_btn)
+            self._special_action_btn = ("book", ingest_btn)
         elif trigger == "search_web":
-            check_btn = QtWidgets.QPushButton("检测搜索接口", self.sidebar_actions)
-            check_btn.setObjectName("ghostPillBtn")
+            check_btn = QtWidgets.QPushButton("检测搜索接口连通性", self.sidebar_actions)
+            check_btn.setObjectName("sidebarLinkBtn")
             check_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             check_btn.setAutoDefault(False)
+            check_btn.setIconSize(QtCore.QSize(14, 14))
             check_btn.clicked.connect(self._run_search_endpoint_check)
             actions.addWidget(check_btn)
-        self.sidebar_actions.setVisible(actions.count() > 0 and any(
-            actions.itemAt(index).widget() and not actions.itemAt(index).widget().isHidden()
-            for index in range(actions.count())
-        ))
+            self._special_action_btn = ("activity", check_btn)
+        self.sidebar_actions.setVisible(
+            actions.count() > 0
+            and any(
+                actions.itemAt(index).widget()
+                and not actions.itemAt(index).widget().isHidden()
+                for index in range(actions.count())
+            )
+        )
         column.addWidget(self.sidebar_actions)
 
         self.sidebar_mode_label = QtWidgets.QLabel("", sidebar)
@@ -1772,81 +1882,97 @@ class PluginEditorDialog(QtWidgets.QDialog):
 
     def _build_stage(self) -> QtWidgets.QFrame:
         stage = QtWidgets.QFrame(self)
-        stage.setObjectName("editorStageCard")
+        stage.setObjectName("editorMainCanvas")
         self.stage_card = stage
         column = QtWidgets.QVBoxLayout(stage)
-        column.setContentsMargins(16, 14, 16, 12)
-        column.setSpacing(10)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
 
-        header = QtWidgets.QHBoxLayout()
-        header.setContentsMargins(2, 0, 2, 0)
-        header.setSpacing(12)
+        # Inline notice bar (hidden until validation warning/info)
+        self._notice_wrap = QtWidgets.QWidget(stage)
+        notice_wrap_lay = QtWidgets.QVBoxLayout(self._notice_wrap)
+        notice_wrap_lay.setContentsMargins(22, 12, 22, 0)
+        notice_wrap_lay.setSpacing(0)
+        notice_wrap_lay.addWidget(self._build_notice_bar())
+        self._notice_wrap.setVisible(False)
+        column.addWidget(self._notice_wrap)
+
+        # Docked top page header
+        header_frame = QtWidgets.QFrame(stage)
+        header_frame.setObjectName("editorHeader")
+        header = QtWidgets.QHBoxLayout(header_frame)
+        header.setContentsMargins(22, 16, 22, 14)
+        header.setSpacing(14)
+
         titles = QtWidgets.QVBoxLayout()
         titles.setContentsMargins(0, 0, 0, 0)
         titles.setSpacing(2)
-        self.stage_kicker = QtWidgets.QLabel("配置", stage)
-        self.stage_kicker.setObjectName("stageKicker")
-        self.stage_title = QtWidgets.QLabel("功能参数", stage)
+        self.stage_title = QtWidgets.QLabel("功能参数", header_frame)
         self.stage_title.setObjectName("stageTitle")
-        self.stage_subtitle = QtWidgets.QLabel("", stage)
+        self.stage_subtitle = QtWidgets.QLabel("", header_frame)
         self.stage_subtitle.setObjectName("stageSubtitle")
         self.stage_subtitle.setWordWrap(True)
-        titles.addWidget(self.stage_kicker)
         titles.addWidget(self.stage_title)
         titles.addWidget(self.stage_subtitle)
         header.addLayout(titles, 1)
 
-        self.param_search = QtWidgets.QLineEdit(stage)
+        self.param_search = QtWidgets.QLineEdit(header_frame)
         self.param_search.setObjectName("pluginSearchInput")
-        self.param_search.setPlaceholderText("搜索参数")
+        self.param_search.setPlaceholderText("筛选参数…")
         self.param_search.setClearButtonEnabled(True)
-        self.param_search.setFixedHeight(34)
-        self.param_search.setMinimumWidth(180)
-        self.param_search.setMaximumWidth(240)
+        self.param_search.setFixedHeight(31)
+        self.param_search.setFixedWidth(196)
         self.param_search.textChanged.connect(self._reflow_settings)
         self.param_search.setVisible(False)
         self._search_action = self.param_search.addAction(
             self._make_search_icon(),
-            QtWidgets.QLineEdit.ActionPosition.TrailingPosition,
+            QtWidgets.QLineEdit.ActionPosition.LeadingPosition,
         )
-        header.addWidget(self.param_search, 0, QtCore.Qt.AlignmentFlag.AlignTop)
-        column.addLayout(header)
+        header.addWidget(self.param_search, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        column.addWidget(header_frame)
 
         self.section_stack = QtWidgets.QStackedWidget(stage)
         self.section_stack.addWidget(self._build_params_page())
         self.section_stack.addWidget(self._build_access_page())
         self.section_stack.addWidget(self._build_meta_page())
         column.addWidget(self.section_stack, 1)
+
+        # Docked bottom action bar (no floating shadow card)
+        column.addWidget(self._build_footer())
         return stage
 
     def _build_footer(self) -> QtWidgets.QFrame:
         footer_card = QtWidgets.QFrame(self)
-        footer_card.setObjectName("editorFooterCard")
+        footer_card.setObjectName("editorFooter")
+        footer_card.setFixedHeight(54)
         self.footer_card = footer_card
         footer = QtWidgets.QHBoxLayout(footer_card)
-        footer.setContentsMargins(12, 10, 12, 10)
-        footer.setSpacing(8)
+        footer.setContentsMargins(22, 0, 22, 0)
+        footer.setSpacing(10)
+
         self.reset_btn = QtWidgets.QPushButton("恢复默认", footer_card)
-        self.reset_btn.setObjectName("ghostPillBtn")
+        self.reset_btn.setObjectName("footerGhostBtn")
         self.reset_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.reset_btn.setFixedHeight(32)
         self.reset_btn.setAutoDefault(False)
         self.reset_btn.clicked.connect(self._reset_config)
         footer.addWidget(self.reset_btn)
+
         footer.addStretch(1)
 
-        self.dirty_label = QtWidgets.QLabel("✓  已与磁盘同步", footer_card)
+        self.dirty_dot = QtWidgets.QLabel(footer_card)
+        self.dirty_dot.setFixedSize(7, 7)
+        footer.addWidget(self.dirty_dot, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+        self.dirty_label = QtWidgets.QLabel("已与本地配置同步", footer_card)
         self.dirty_label.setObjectName("editorDirtyOff")
-        self.dirty_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.dirty_label.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Maximum,
-            QtWidgets.QSizePolicy.Policy.Fixed,
-        )
-        footer.addWidget(self.dirty_label, 0, QtCore.Qt.AlignmentFlag.AlignCenter)
-        footer.addStretch(1)
+        footer.addWidget(self.dirty_label, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        footer.addSpacing(6)
 
         self.cancel_btn = QtWidgets.QPushButton("取消", footer_card)
         self.cancel_btn.setObjectName("cancel_btn")
         self.cancel_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setFixedHeight(32)
         self.cancel_btn.setAutoDefault(False)
         self.cancel_btn.clicked.connect(self.reject)
         footer.addWidget(self.cancel_btn)
@@ -1854,6 +1980,7 @@ class PluginEditorDialog(QtWidgets.QDialog):
         self.save_btn = QtWidgets.QPushButton("保存更改", footer_card)
         self.save_btn.setObjectName("primaryAction")
         self.save_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setFixedHeight(32)
         self.save_btn.setAutoDefault(False)
         self.save_btn.clicked.connect(self._save_config)
         footer.addWidget(self.save_btn)
@@ -1896,7 +2023,13 @@ class PluginEditorDialog(QtWidgets.QDialog):
         )
         switch.setEnabled(can_toggle)
         if hasattr(self, "enable_state_label"):
-            self.enable_state_label.setText("启用中" if enabled else "已停用")
+            self.enable_state_label.setText("已启用" if enabled else "已停用")
+        if hasattr(self, "enable_dot"):
+            p = get_ui_palette()
+            color = p.get("success", "#22C55E") if enabled else p.get("border_strong", "#CBD0D8")
+            self.enable_dot.setStyleSheet(f"background: {color}; border-radius: 3px;")
+        if hasattr(self, "header_icon"):
+            self._paint_header_icon(muted=not enabled)
 
     def _on_plugin_enable_toggled(self, checked: bool):
         manager = self.plugin_manager
@@ -1925,72 +2058,118 @@ class PluginEditorDialog(QtWidgets.QDialog):
         timeout = self.timeout_input.value() if hasattr(self, "timeout_input") else 0
         alias_count = len(self.aliases_input._items) if hasattr(self, "aliases_input") else 0
         self.sidebar_mode_label.setText(
-            f"{mode or 'react'}  ·  {timeout} 秒  ·  {alias_count} 个别名"
+            f"{mode or 'react'}  ·  {timeout}s  ·  {alias_count} aliases"
         )
 
-    def _build_header_icon(self) -> QtWidgets.QLabel:
-        label = QtWidgets.QLabel()
-        label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        label.setFixedSize(52, 52)
-        icon_path = None
+    def _resolve_header_icon_path(self) -> str | None:
         getter = getattr(self.plugin_manager, "get_plugin_icon_path", None)
         if callable(getter):
             try:
-                icon_path = getter(self.trigger)
+                return getter(self.trigger)
             except Exception:
-                icon_path = None
-        pixmap = QtGui.QPixmap()
-        if icon_path:
-            pixmap = resolve_icon(icon_path).pixmap(34, 34)
-        if not pixmap.isNull():
-            label.setPixmap(pixmap)
-            label.setStyleSheet("background: transparent; border-radius: 16px;")
-            self._header_icon_is_glyph = False
-            return label
-        self._header_icon_is_glyph = True
-        self._paint_header_glyph(label)
-        return label
+                return None
+        return None
 
-    def _paint_header_glyph(self, label: QtWidgets.QLabel):
-        glyph, icon_bg, icon_fg = _group_icon_spec(self._header_group, get_ui_palette())
-        label.setText(glyph)
-        tint = QtGui.QColor(icon_bg)
-        if not tint.isValid():
-            tint = QtGui.QColor("#EEF2FF")
-        top = tint.lighter(112).name()
-        label.setStyleSheet(
-            "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-            f"stop:0 {top}, stop:1 {icon_bg});"
-            f"color: {icon_fg}; border-radius: 16px; font-size: 20px; font-weight: 700;"
-            f"border: 1px solid {hex_to_rgba('#FFFFFF', 0.72)};"
+    def _build_header_icon(self) -> QtWidgets.QLabel:
+        return build_plugin_icon_tile(
+            trigger=str(self.trigger or ""),
+            group=self._header_group,
+            palette=get_ui_palette(),
+            name=str(self.trigger or ""),
+            icon_path=self._resolve_header_icon_path(),
+            size=42,
+            radius=11,
+            muted=False,
+        )
+
+    def _paint_header_icon(self, *, muted: bool = False) -> None:
+        if not hasattr(self, "header_icon"):
+            return
+        display_name = (
+            self.header_name_label.text()
+            if hasattr(self, "header_name_label")
+            else str(self.trigger or "")
+        )
+        update_plugin_icon_tile(
+            self.header_icon,
+            trigger=str(self.trigger or ""),
+            group=self._header_group,
+            palette=get_ui_palette(),
+            name=display_name,
+            icon_path=self._resolve_header_icon_path(),
+            size=42,
+            radius=11,
+            muted=muted,
         )
 
     def _make_scroll(self) -> QtWidgets.QScrollArea:
         scroll = QtWidgets.QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         scroll.setStyleSheet(
             "QScrollArea { background: transparent; border: none; }"
             "QScrollArea > QWidget > QWidget { background: transparent; }"
         )
         return scroll
 
+    @staticmethod
+    def _make_row_hairline(parent: QtWidgets.QWidget) -> QtWidgets.QFrame:
+        line = QtWidgets.QFrame(parent)
+        line.setObjectName("rowHairline")
+        line.setFixedHeight(1)
+        return line
+
+    def _build_inset_section(
+        self, parent: QtWidgets.QWidget, title: str, hint: str = ""
+    ) -> tuple[QtWidgets.QWidget, QtWidgets.QFrame, QtWidgets.QVBoxLayout]:
+        """Apple Inset Grouped block: external title + clean rounded card."""
+        wrap = QtWidgets.QWidget(parent)
+        wrap_lay = QtWidgets.QVBoxLayout(wrap)
+        wrap_lay.setContentsMargins(0, 0, 0, 0)
+        wrap_lay.setSpacing(7)
+
+        head = QtWidgets.QHBoxLayout()
+        head.setContentsMargins(4, 0, 4, 0)
+        head.setSpacing(8)
+        lbl = QtWidgets.QLabel(title, wrap)
+        lbl.setObjectName("groupHeader")
+        head.addWidget(lbl)
+        head.addStretch(1)
+        if hint:
+            hint_lbl = QtWidgets.QLabel(hint, wrap)
+            hint_lbl.setObjectName("groupHeaderHint")
+            head.addWidget(hint_lbl)
+        wrap_lay.addLayout(head)
+
+        card = QtWidgets.QFrame(wrap)
+        card.setObjectName("editorGroupCard")
+        card_lay = QtWidgets.QVBoxLayout(card)
+        card_lay.setContentsMargins(0, 0, 0, 0)
+        card_lay.setSpacing(0)
+        wrap_lay.addWidget(card)
+        return wrap, card, card_lay
+
     def _build_params_page(self) -> QtWidgets.QScrollArea:
         self.settings_scroll = self._make_scroll()
         page = QtWidgets.QWidget()
         page_layout = QtWidgets.QVBoxLayout(page)
-        page_layout.setContentsMargins(2, 4, 8, 8)
-        page_layout.setSpacing(10)
+        page_layout.setContentsMargins(22, 18, 22, 22)
+        page_layout.setSpacing(16)
 
         self.params_empty = QtWidgets.QFrame(page)
         self.params_empty.setObjectName("editorEmptyCard")
         empty_layout = QtWidgets.QVBoxLayout(self.params_empty)
-        empty_layout.setContentsMargins(20, 28, 20, 28)
+        empty_layout.setContentsMargins(20, 32, 20, 32)
         empty_layout.setSpacing(6)
         empty_title = QtWidgets.QLabel("这个能力没有单独的功能参数", self.params_empty)
         empty_title.setObjectName("sectionHeaderTitle")
         empty_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        empty_body = QtWidgets.QLabel("触发词、超时和谁可以调用它，在「触发与权限」。", self.params_empty)
+        empty_body = QtWidgets.QLabel(
+            "触发词、超时限制和调用权限请在左侧「触发与权限」中调整。", self.params_empty
+        )
         empty_body.setObjectName("settingFieldDesc")
         empty_body.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         empty_body.setWordWrap(True)
@@ -2002,17 +2181,17 @@ class PluginEditorDialog(QtWidgets.QDialog):
         self.custom_settings_card = QtWidgets.QWidget(page)
         custom_layout = QtWidgets.QVBoxLayout(self.custom_settings_card)
         custom_layout.setContentsMargins(0, 0, 0, 0)
-        custom_layout.setSpacing(8)
+        custom_layout.setSpacing(0)
         self.settings_container = QtWidgets.QWidget(self.custom_settings_card)
         self.settings_layout = QtWidgets.QVBoxLayout(self.settings_container)
         self.settings_layout.setContentsMargins(0, 0, 0, 0)
-        self.settings_layout.setSpacing(10)
+        self.settings_layout.setSpacing(18)
         self._param_groups = {}
 
         self.param_filter_empty = QtWidgets.QFrame(self.settings_container)
         self.param_filter_empty.setObjectName("editorEmptyCard")
         filter_layout = QtWidgets.QVBoxLayout(self.param_filter_empty)
-        filter_layout.setContentsMargins(16, 18, 16, 18)
+        filter_layout.setContentsMargins(16, 22, 16, 22)
         filter_layout.setSpacing(8)
         filter_label = QtWidgets.QLabel("没有匹配的参数", self.param_filter_empty)
         filter_label.setObjectName("sectionHeaderTitle")
@@ -2042,104 +2221,83 @@ class PluginEditorDialog(QtWidgets.QDialog):
         scroll = self._make_scroll()
         page = QtWidgets.QWidget()
         page_layout = QtWidgets.QVBoxLayout(page)
-        page_layout.setContentsMargins(2, 4, 8, 8)
-        page_layout.setSpacing(12)
+        page_layout.setContentsMargins(22, 18, 22, 22)
+        page_layout.setSpacing(18)
 
-        aliases_card = QtWidgets.QFrame(page)
-        aliases_card.setObjectName("editorGroupCard")
-        aliases_layout = QtWidgets.QVBoxLayout(aliases_card)
-        aliases_layout.setContentsMargins(14, 12, 14, 14)
-        aliases_layout.setSpacing(10)
-        aliases_head = QtWidgets.QHBoxLayout()
-        aliases_head.setSpacing(8)
-        aliases_title = QtWidgets.QLabel("快捷触发词", aliases_card)
-        aliases_title.setObjectName("sectionHeaderTitle")
-        aliases_head.addWidget(aliases_title)
-        self.alias_count_badge = QtWidgets.QLabel("0 个", aliases_card)
-        self.alias_count_badge.setObjectName("countBadge")
-        aliases_head.addWidget(self.alias_count_badge)
-        aliases_head.addStretch(1)
-        aliases_layout.addLayout(aliases_head)
-        aliases_hint = QtWidgets.QLabel("命中其中任意一个，都会唤起这个能力", aliases_card)
-        aliases_hint.setObjectName("settingFieldDesc")
-        aliases_layout.addWidget(aliases_hint)
+        # Group 1: Quick Triggers (de-nested Inset Grouped card)
+        alias_wrap, alias_card, alias_lay = self._build_inset_section(
+            page, "快捷触发词", "命中任意一词即可唤起此能力"
+        )
+        alias_lay.setContentsMargins(14, 12, 14, 12)
+        self.alias_count_badge = QtWidgets.QLabel("0 个", alias_card)
+        self.alias_count_badge.setVisible(False)
         self.aliases_input = TagChipEditor(
-            aliases_card,
-            placeholder="输入触发词，回车添加。逗号可以一次加多个",
-            empty_text="还没有额外触发词，目前只认主触发词",
+            alias_card,
+            placeholder="输入新触发词，回车添加（支持逗号分隔多个）",
+            empty_text="还没有额外触发词，目前仅识别主触发词",
             on_change=self._on_alias_change,
         )
-        aliases_layout.addWidget(self.aliases_input)
-        page_layout.addWidget(aliases_card)
+        alias_lay.addWidget(self.aliases_input)
+        page_layout.addWidget(alias_wrap)
 
-        limits = QtWidgets.QFrame(page)
-        limits.setObjectName("editorGroupCard")
-        limits_layout = QtWidgets.QVBoxLayout(limits)
-        limits_layout.setContentsMargins(6, 8, 6, 8)
-        limits_layout.setSpacing(0)
-        limits_title = QtWidgets.QLabel("调用限制", limits)
-        limits_title.setObjectName("groupHeader")
-        limits_layout.addWidget(limits_title)
-
-        self.timeout_input = QtWidgets.QSpinBox(limits)
+        # Group 2: Limits & Local Access
+        limits_wrap, limits_card, limits_lay = self._build_inset_section(
+            page, "调用限制与本地权限"
+        )
+        self.timeout_input = QtWidgets.QSpinBox(limits_card)
         self.timeout_input.setRange(1, 300)
         self.timeout_input.setSuffix(" 秒")
-        timeout_stepper = _wrap_spin_stepper(self.timeout_input, limits)
-        timeout_stepper.setFixedWidth(168)
-        limits_layout.addWidget(
+        timeout_stepper = _wrap_spin_stepper(self.timeout_input, limits_card)
+        limits_lay.addWidget(
             self._inset_row(
-                limits,
-                "超时限制",
-                "单次调用超过这个时间会停下来",
+                limits_card,
+                "执行超时限制",
+                "单次调用超过该时长后强制中止，防止长时间卡住对话",
                 timeout_stepper,
             )
         )
-        self.allow_local_checkbox = _ToggleSwitch(True)
-        limits_layout.addWidget(
+        limits_lay.addWidget(self._make_row_hairline(limits_card))
+        self.allow_local_checkbox = _ToggleSwitch(True, limits_card)
+        limits_lay.addWidget(
             self._inset_row(
-                limits,
+                limits_card,
                 "允许桌面本地触发",
-                "麦克风、桌面聊天框和屏幕插话都可以用它",
+                "麦克风语音、桌面聊天气泡与屏幕插话均可调用此能力",
                 self.allow_local_checkbox,
             )
         )
-        page_layout.addWidget(limits)
+        page_layout.addWidget(limits_wrap)
 
-        qq_card = QtWidgets.QFrame(page)
-        qq_card.setObjectName("editorGroupCard")
-        qq_layout = QtWidgets.QVBoxLayout(qq_card)
-        qq_layout.setContentsMargins(6, 8, 6, 10)
-        qq_layout.setSpacing(0)
-        qq_title = QtWidgets.QLabel("QQ 通道", qq_card)
-        qq_title.setObjectName("groupHeader")
-        qq_layout.addWidget(qq_title)
-        self.allow_remote_qq_checkbox = _ToggleSwitch(True)
-        qq_layout.addWidget(
+        # Group 3: QQ Remote Channel Permissions
+        qq_wrap, qq_card, qq_lay = self._build_inset_section(page, "QQ 远程通道权限")
+        self.allow_remote_qq_checkbox = _ToggleSwitch(True, qq_card)
+        qq_lay.addWidget(
             self._inset_row(
                 qq_card,
                 "允许 QQ 消息触发",
-                "关掉之后，下面三项一起停用",
+                "关闭后下方细粒度权限将全部停用",
                 self.allow_remote_qq_checkbox,
             )
         )
         self.qq_perm_row = QtWidgets.QFrame(qq_card)
         self.qq_perm_row.setObjectName("permSubCard")
         pills = QtWidgets.QHBoxLayout(self.qq_perm_row)
-        pills.setContentsMargins(12, 10, 12, 10)
-        pills.setSpacing(16)
-        self.allow_qq_owner_checkbox = _ToggleSwitch(True)
-        self.allow_qq_others_checkbox = _ToggleSwitch(False)
-        self.allow_group_without_at_checkbox = _ToggleSwitch(False)
+        pills.setContentsMargins(14, 11, 14, 11)
+        pills.setSpacing(18)
+        self.allow_qq_owner_checkbox = _ToggleSwitch(True, self.qq_perm_row)
+        self.allow_qq_others_checkbox = _ToggleSwitch(False, self.qq_perm_row)
+        self.allow_group_without_at_checkbox = _ToggleSwitch(False, self.qq_perm_row)
         for label, switch in (
-            ("主人", self.allow_qq_owner_checkbox),
+            ("主人私聊/群聊", self.allow_qq_owner_checkbox),
             ("其他联系人", self.allow_qq_others_checkbox),
-            ("群聊免 @", self.allow_group_without_at_checkbox),
+            ("群聊免 @ 触发", self.allow_group_without_at_checkbox),
         ):
             pills.addWidget(self._mini_switch(self.qq_perm_row, label, switch))
         pills.addStretch(1)
-        qq_layout.addWidget(self.qq_perm_row)
+        qq_lay.addWidget(self.qq_perm_row)
         self.allow_remote_qq_checkbox.toggled.connect(self._sync_access_control_inputs)
-        page_layout.addWidget(qq_card)
+        page_layout.addWidget(qq_wrap)
+
         page_layout.addStretch(1)
         scroll.setWidget(page)
         return scroll
@@ -2148,77 +2306,106 @@ class PluginEditorDialog(QtWidgets.QDialog):
         scroll = self._make_scroll()
         page = QtWidgets.QWidget()
         page_layout = QtWidgets.QVBoxLayout(page)
-        page_layout.setContentsMargins(2, 4, 8, 8)
-        page_layout.setSpacing(12)
+        page_layout.setContentsMargins(22, 18, 22, 22)
+        page_layout.setSpacing(18)
 
-        card = QtWidgets.QFrame(page)
-        card.setObjectName("editorGroupCard")
-        body = QtWidgets.QVBoxLayout(card)
-        body.setContentsMargins(14, 12, 14, 14)
-        body.setSpacing(10)
-
-        intro = QtWidgets.QLabel("展示给人和模型看的信息", card)
-        intro.setObjectName("groupHeader")
-        body.addWidget(intro)
-
-        row = QtWidgets.QHBoxLayout()
-        row.setSpacing(12)
-        self.name_input = QtWidgets.QLineEdit(card)
-        self.name_input.setFixedHeight(34)
+        # Group 1: Display metadata
+        info_wrap, info_card, info_lay = self._build_inset_section(
+            page, "展示给用户与模型的信息"
+        )
+        self.name_input = QtWidgets.QLineEdit(info_card)
+        self.name_input.setFixedHeight(31)
+        self.name_input.setFixedWidth(240)
         self.name_input.textChanged.connect(self._sync_header_name)
-        row.addLayout(self._field_block(card, "显示名称", self.name_input), 1)
-        self.example_input = QtWidgets.QLineEdit(card)
-        self.example_input.setPlaceholderText("示例调用参数")
-        self.example_input.setFixedHeight(34)
-        row.addLayout(self._field_block(card, "示例参数", self.example_input), 1)
-        body.addLayout(row)
+        info_lay.addWidget(
+            self._inset_row(
+                info_card,
+                "显示名称",
+                "展示在能力卡片与系统日志中的友好名称",
+                self.name_input,
+            )
+        )
+        info_lay.addWidget(self._make_row_hairline(info_card))
 
-        desc_label = QtWidgets.QLabel("功能描述", card)
-        desc_label.setObjectName("settingFieldTitle")
-        desc_hint = QtWidgets.QLabel("写在能力卡片上，也供大模型判断什么时候该用它", card)
+        self.example_input = QtWidgets.QLineEdit(info_card)
+        self.example_input.setPlaceholderText("示例调用参数")
+        self.example_input.setFixedHeight(31)
+        self.example_input.setFixedWidth(240)
+        info_lay.addWidget(
+            self._inset_row(
+                info_card,
+                "示例调用参数",
+                "供大模型参考的工具调用参数格式",
+                self.example_input,
+            )
+        )
+        info_lay.addWidget(self._make_row_hairline(info_card))
+
+        desc_box = QtWidgets.QWidget(info_card)
+        desc_lay = QtWidgets.QVBoxLayout(desc_box)
+        desc_lay.setContentsMargins(14, 11, 14, 12)
+        desc_lay.setSpacing(5)
+        desc_title = QtWidgets.QLabel("功能描述", desc_box)
+        desc_title.setObjectName("settingFieldTitle")
+        desc_hint = QtWidgets.QLabel(
+            "显示在能力卡片中，也用于帮助大模型判断何时调用此能力", desc_box
+        )
         desc_hint.setObjectName("settingFieldDesc")
-        self.desc_input = QtWidgets.QTextEdit(card)
-        self.desc_input.setMaximumHeight(96)
-        self.desc_input.setPlaceholderText("这段话会写在能力卡片上")
+        self.desc_input = QtWidgets.QTextEdit(desc_box)
+        self.desc_input.setFixedHeight(84)
+        self.desc_input.setPlaceholderText("输入清晰简洁的能力说明…")
         self.desc_input.textChanged.connect(
             lambda: self._sync_header_desc(self.desc_input.toPlainText())
         )
-        body.addWidget(desc_label)
-        body.addWidget(desc_hint)
-        body.addWidget(self.desc_input)
-        page_layout.addWidget(card)
+        desc_lay.addWidget(desc_title)
+        desc_lay.addWidget(desc_hint)
+        desc_lay.addWidget(self.desc_input)
+        info_lay.addWidget(desc_box)
+        page_layout.addWidget(info_wrap)
 
-        proto = QtWidgets.QFrame(page)
-        proto.setObjectName("editorGroupCard")
-        proto_layout = QtWidgets.QVBoxLayout(proto)
-        proto_layout.setContentsMargins(14, 12, 14, 14)
-        proto_layout.setSpacing(8)
-        proto_head = QtWidgets.QHBoxLayout()
-        proto_title = QtWidgets.QLabel("底层标识", proto)
-        proto_title.setObjectName("sectionHeaderTitle")
-        proto_head.addWidget(proto_title)
-        proto_head.addStretch(1)
-        self.unlock_meta_checkbox = _ToggleSwitch(False)
-        proto_head.addWidget(self._mini_switch(proto, "解锁修改", self.unlock_meta_checkbox))
-        proto_layout.addLayout(proto_head)
-        proto_note = QtWidgets.QLabel(
-            "主触发词和执行模式平时锁定。改错会导致这个能力对不上。", proto
+        # Group 2: Locked protocol fields
+        proto_wrap, proto_card, proto_lay = self._build_inset_section(
+            page, "底层协议标识", "平时锁定，改错会导致工具路由不匹配"
         )
-        proto_note.setObjectName("settingFieldDesc")
-        proto_note.setWordWrap(True)
-        proto_layout.addWidget(proto_note)
-        proto_row = QtWidgets.QHBoxLayout()
-        proto_row.setSpacing(12)
-        self.trigger_input = QtWidgets.QLineEdit(proto)
-        self.trigger_input.setFixedHeight(34)
-        proto_row.addLayout(self._field_block(proto, "主触发词", self.trigger_input), 1)
-        self.type_combo = QtWidgets.QComboBox(proto)
+        self.unlock_meta_checkbox = _ToggleSwitch(False, proto_card)
+        proto_lay.addWidget(
+            self._inset_row(
+                proto_card,
+                "解锁底层字段修改",
+                "仅在自定义插件开发或调试协议冲突时开启",
+                self.unlock_meta_checkbox,
+            )
+        )
+        proto_lay.addWidget(self._make_row_hairline(proto_card))
+
+        self.trigger_input = QtWidgets.QLineEdit(proto_card)
+        self.trigger_input.setFixedHeight(31)
+        self.trigger_input.setFixedWidth(220)
+        proto_lay.addWidget(
+            self._inset_row(
+                proto_card,
+                "主触发词",
+                "系统内部唯一标识与默认命令名",
+                self.trigger_input,
+            )
+        )
+        proto_lay.addWidget(self._make_row_hairline(proto_card))
+
+        self.type_combo = QtWidgets.QComboBox(proto_card)
         self.type_combo.addItems(["react", "direct", "observe", "delegate"])
-        self.type_combo.setFixedHeight(34)
-        proto_row.addLayout(self._field_block(proto, "执行模式", self.type_combo), 1)
-        proto_layout.addLayout(proto_row)
+        self.type_combo.setFixedHeight(31)
+        self.type_combo.setFixedWidth(220)
+        proto_lay.addWidget(
+            self._inset_row(
+                proto_card,
+                "执行模式",
+                "决定插件在对话管线中的调度方式",
+                self.type_combo,
+            )
+        )
         self.unlock_meta_checkbox.toggled.connect(self._on_toggle_unlock_meta)
-        page_layout.addWidget(proto)
+        page_layout.addWidget(proto_wrap)
+
         page_layout.addStretch(1)
         scroll.setWidget(page)
         return scroll
@@ -2227,8 +2414,8 @@ class PluginEditorDialog(QtWidgets.QDialog):
         row = QtWidgets.QFrame(parent)
         row.setObjectName("settingMiniCard")
         layout = QtWidgets.QHBoxLayout(row)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(12)
+        layout.setContentsMargins(14, 11, 14, 11)
+        layout.setSpacing(14)
         layout.addLayout(self._switch_copy(row, title, detail), 1)
         layout.addWidget(
             control,
@@ -2247,18 +2434,7 @@ class PluginEditorDialog(QtWidgets.QDialog):
         return col
 
     def _labeled_switch_card(self, parent, title, detail, switch):
-        card = QtWidgets.QFrame(parent)
-        card.setObjectName("editorSectionCard")
-        layout = QtWidgets.QHBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(12)
-        layout.addLayout(self._switch_copy(card, title, detail), 1)
-        layout.addWidget(
-            switch,
-            0,
-            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
-        )
-        return card
+        return self._inset_row(parent, title, detail, switch)
 
     def _inline_switch_row(self, parent, title, detail, switch):
         row = QtWidgets.QWidget(parent)
@@ -2275,9 +2451,11 @@ class PluginEditorDialog(QtWidgets.QDialog):
 
     def _switch_copy(self, parent, title, detail):
         col = QtWidgets.QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(2)
         title_label = QtWidgets.QLabel(title, parent)
         title_label.setObjectName("settingFieldTitle")
+        title_label.setWordWrap(True)
         detail_label = QtWidgets.QLabel(detail, parent)
         detail_label.setObjectName("settingFieldDesc")
         detail_label.setWordWrap(True)
@@ -2289,11 +2467,11 @@ class PluginEditorDialog(QtWidgets.QDialog):
         wrap = QtWidgets.QWidget(parent)
         row = QtWidgets.QHBoxLayout(wrap)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-        label = QtWidgets.QLabel(text, wrap)
-        label.setObjectName("settingFieldDesc")
-        row.addWidget(label)
+        row.setSpacing(8)
         row.addWidget(switch)
+        label = QtWidgets.QLabel(text, wrap)
+        label.setObjectName("permSubLabel")
+        row.addWidget(label)
         return wrap
 
     def _wire_form_watchers(self):
@@ -2350,7 +2528,7 @@ class PluginEditorDialog(QtWidgets.QDialog):
         access_button = self._section_buttons.get("access")
         if isinstance(access_button, _EditorNavButton):
             access_button.set_badge(str(count) if count else "")
-            access_button.set_subtitle(f"{count} 个触发词" if count else "触发词和权限")
+            access_button.set_subtitle(f"{count} 个触发词" if count else "触发词与调用范围")
         self._refresh_sidebar_summary()
         self._on_form_edited()
 
@@ -2374,32 +2552,28 @@ class PluginEditorDialog(QtWidgets.QDialog):
 
     _PARAM_GROUP_ORDER = ("switch", "value", "secret", "text")
     _PARAM_GROUP_TITLES = {
-        "switch": "开关",
-        "value": "数值与选项",
-        "secret": "密钥",
+        "switch": "常规开关",
+        "value": "数值与策略",
+        "secret": "密钥与接口",
         "text": "文本与地址",
     }
 
-    def _ensure_param_group(self, name: str) -> QtWidgets.QFrame:
-        card = self._param_groups.get(name)
-        if card is not None:
-            return card
-        card = QtWidgets.QFrame(self.settings_container)
-        card.setObjectName("editorGroupCard")
-        lay = QtWidgets.QVBoxLayout(card)
-        lay.setContentsMargins(6, 4, 6, 6)
-        lay.setSpacing(0)
-        title = QtWidgets.QLabel(self._PARAM_GROUP_TITLES.get(name, name), card)
-        title.setObjectName("groupHeader")
-        lay.addWidget(title)
-        if name == "secret":
-            note = QtWidgets.QLabel("只保存在这台电脑的密钥库里，配置文件保持为空", card)
-            note.setObjectName("settingFieldNote")
-            note.setWordWrap(True)
-            lay.addWidget(note)
-        card.hide()
-        self._param_groups[name] = card
-        return card
+    def _ensure_param_group(self, name: str) -> dict:
+        bundle = self._param_groups.get(name)
+        if bundle is not None:
+            return bundle
+        hint = (
+            "仅保存在本机密钥库，不会写入明文配置" if name == "secret" else ""
+        )
+        wrap, card, card_lay = self._build_inset_section(
+            self.settings_container,
+            self._PARAM_GROUP_TITLES.get(name, name),
+            hint,
+        )
+        wrap.hide()
+        bundle = {"wrapper": wrap, "card": card, "layout": card_lay, "dividers": []}
+        self._param_groups[name] = bundle
+        return bundle
 
     def _reflow_settings(self, *_args):
         if not hasattr(self, "settings_layout"):
@@ -2421,22 +2595,33 @@ class PluginEditorDialog(QtWidgets.QDialog):
                 blocks.append(entry)
             else:
                 grouped.setdefault(entry.get("group") or "text", []).append(entry)
+
         visible_any = False
         for name in self._PARAM_GROUP_ORDER:
             rows = grouped.get(name) or []
-            card = self._ensure_param_group(name)
-            group_layout = card.layout()
-            keep = 2 if name == "secret" else 1
-            while group_layout.count() > keep:
-                group_layout.takeAt(keep)
+            bundle = self._ensure_param_group(name)
+            group_layout = bundle["layout"]
+            # Detach existing rows and clean up old hairlines
+            while group_layout.count():
+                group_layout.takeAt(0)
+            for div in bundle["dividers"]:
+                div.hide()
+                div.deleteLater()
+            bundle["dividers"].clear()
+
             if not rows:
-                card.hide()
+                bundle["wrapper"].hide()
                 continue
-            for entry in rows:
+            for idx, entry in enumerate(rows):
+                if idx > 0:
+                    div = self._make_row_hairline(bundle["card"])
+                    bundle["dividers"].append(div)
+                    group_layout.addWidget(div)
                 group_layout.addWidget(entry["card"])
-            card.show()
-            layout.addWidget(card)
+            bundle["wrapper"].show()
+            layout.addWidget(bundle["wrapper"])
             visible_any = True
+
         for entry in blocks:
             layout.addWidget(entry["card"])
             visible_any = True
@@ -2455,10 +2640,14 @@ class PluginEditorDialog(QtWidgets.QDialog):
         self.notice_bar.style().unpolish(self.notice_bar)
         self.notice_bar.style().polish(self.notice_bar)
         self.notice_bar.setVisible(True)
+        if hasattr(self, "_notice_wrap"):
+            self._notice_wrap.setVisible(True)
 
     def _hide_notice(self):
         if hasattr(self, "notice_bar"):
             self.notice_bar.setVisible(False)
+        if hasattr(self, "_notice_wrap"):
+            self._notice_wrap.setVisible(False)
 
     def _reject_form(self, message: str, section: str = "params", key: str | None = None):
         self._select_section(section)
@@ -2578,10 +2767,18 @@ class PluginEditorDialog(QtWidgets.QDialog):
         if not hasattr(self, "dirty_label"):
             return
         dirty = self._form_fingerprint() != self._baseline
-        self.dirty_label.setText("有未保存的更改" if dirty else "✓  已与磁盘同步")
+        palette = get_ui_palette()
+        self.dirty_label.setText("有未保存的更改" if dirty else "已与本地配置同步")
         self.dirty_label.setObjectName("editorDirtyOn" if dirty else "editorDirtyOff")
         self.dirty_label.style().unpolish(self.dirty_label)
         self.dirty_label.style().polish(self.dirty_label)
+        if hasattr(self, "dirty_dot"):
+            dot_color = (
+                palette.get("warning", "#F59E0B")
+                if dirty
+                else palette.get("success", "#22C55E")
+            )
+            self.dirty_dot.setStyleSheet(f"background: {dot_color}; border-radius: 3px;")
 
     def _finish_load_state(self):
         self._suspend_dirty = False
@@ -2597,12 +2794,8 @@ class PluginEditorDialog(QtWidgets.QDialog):
 
     def refresh_theme(self) -> None:
         self._apply_editor_theme()
-        if getattr(self, "_header_icon_is_glyph", False) and hasattr(self, "header_icon"):
-            self._paint_header_glyph(self.header_icon)
-        if hasattr(self, "header_group_badge"):
-            self.header_group_badge.setStyleSheet(
-                PluginManagerDialog._group_badge_style(self._header_group)
-            )
+        self._sync_enable_switch()
+        self._refresh_dirty_label()
         self._restyle_queue_lists()
         for chip in self.findChildren(TagChipEditor):
             chip.refresh_theme()
@@ -2646,122 +2839,117 @@ class PluginEditorDialog(QtWidgets.QDialog):
         self.allow_qq_others_checkbox.setEnabled(qq_enabled)
         self.allow_group_without_at_checkbox.setEnabled(qq_enabled)
 
-    def paintEvent(self, event):
-        painter = QtGui.QPainter(self)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-        palette = get_ui_palette()
-        dark = _is_dark_palette(palette)
-        app_bg = QtGui.QColor(palette.get("bg_app", "#E7EDF5"))
-        accent = QtGui.QColor(palette.get("accent", "#0A84FF"))
-        rect = QtCore.QRectF(self.rect())
-        gradient = QtGui.QLinearGradient(rect.topLeft(), rect.bottomRight())
-        if dark:
-            top = QtGui.QColor(app_bg).lighter(118)
-            bottom = QtGui.QColor(app_bg).darker(112)
-        else:
-            top = QtGui.QColor(app_bg).lighter(108)
-            bottom = QtGui.QColor(app_bg).darker(103)
-        gradient.setColorAt(0.0, top)
-        gradient.setColorAt(1.0, bottom)
-        painter.fillRect(rect, gradient)
-        glow = QtGui.QRadialGradient(QtCore.QPointF(rect.width() * 0.12, 24), 340)
-        glow_color = QtGui.QColor(accent)
-        glow_color.setAlpha(26 if not dark else 34)
-        glow.setColorAt(0.0, glow_color)
-        glow.setColorAt(1.0, QtGui.QColor(accent.red(), accent.green(), accent.blue(), 0))
-        painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        painter.setBrush(glow)
-        painter.drawEllipse(QtCore.QRectF(-120, -160, 520, 380))
-        painter.end()
-        del event
-
     def _make_search_icon(self) -> QtGui.QIcon:
         palette = get_ui_palette()
-        color = QtGui.QColor(palette.get("text_muted", "#8E8E93"))
-        pixmap = QtGui.QPixmap(16, 16)
-        pixmap.fill(QtCore.Qt.GlobalColor.transparent)
-        painter = QtGui.QPainter(pixmap)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(QtGui.QPen(color, 1.6))
-        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-        painter.drawEllipse(QtCore.QRectF(1.4, 1.4, 8.6, 8.6))
-        painter.drawLine(QtCore.QPointF(8.8, 8.8), QtCore.QPointF(13.4, 13.4))
-        painter.end()
-        return QtGui.QIcon(pixmap)
-
-    def _polish_surface(self, widget, blur=26, y=7, alpha=34):
-        if widget is None:
-            return
-        palette = get_ui_palette()
-        dark = _is_dark_palette(palette)
-        effect = QtWidgets.QGraphicsDropShadowEffect(widget)
-        effect.setBlurRadius(blur + (8 if dark else 0))
-        effect.setOffset(0, y)
-        if dark:
-            effect.setColor(QtGui.QColor(0, 0, 0, 110))
-        else:
-            effect.setColor(QtGui.QColor(28, 52, 96, alpha))
-        widget.setGraphicsEffect(effect)
+        return make_vector_icon("search", palette.get("text_muted", "#8E929B"), 14)
 
     def _apply_editor_theme(self):
         palette = get_ui_palette()
         dark = _is_dark_palette(palette)
+        app_bg = palette.get("bg_app", "#F5F6F8")
         card = palette.get("bg_card", "#FFFFFF")
-        soft = palette.get("bg_soft", "#F4F5F7")
-        border = palette.get("border", "#D8DBE0")
+        soft = palette.get("bg_soft", "#F3F4F6")
+        border = palette.get("border", "#E2E5EA")
+        border_strong = palette.get("border_strong", "#CBD0D8")
         accent = palette.get("accent", "#0A84FF")
         accent_hover = palette.get("accent_hover", "#0071E3")
-        accent_soft = palette.get("accent_soft", "#E8F1FF")
-        text = palette.get("text_primary", "#1D1D1F")
-        secondary = palette.get("text_secondary", "#6E6E73")
-        muted = palette.get("text_muted", "#8E8E93")
-        danger = palette.get("danger", "#FF453A")
+        accent_soft = palette.get("accent_soft", "#EBF4FF")
+        text = palette.get("text_primary", "#18181B")
+        secondary = palette.get("text_secondary", "#52525B")
+        muted = palette.get("text_muted", "#8E929B")
+        danger = palette.get("danger", "#EF4444")
         warning = palette.get("warning", "#F59E0B")
-        app_bg = palette.get("bg_app", "#EBECEF")
+        warning_fg = "#FCD34D" if dark else "#B45309"
         checked = accent if dark else accent_hover
+        sidebar_bg = app_bg if dark else soft
+        group_bg = app_bg if dark else soft
+        divider = hex_to_rgba(border, 0.70)
+        subtle_border = hex_to_rgba(border, 0.55)
+        primary_fg = "#0B1120" if (dark and QtGui.QColor(accent).lightness() > 165) else "#FFFFFF"
+
         self.setStyleSheet(
             get_tool_dialog_styles()
             + f"""
             QDialog {{
-                background: transparent;
+                background: {card};
             }}
             QLabel, QCheckBox {{
                 background: transparent;
                 color: {text};
             }}
-            QFrame#editorSidebarCard, QFrame#editorStageCard, QFrame#editorFooterCard {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 {hex_to_rgba(card, 0.97)},
-                    stop:1 {hex_to_rgba(card, 0.90)});
-                border: 1px solid {hex_to_rgba("#FFFFFF" if not dark else border, 0.72 if not dark else 0.38)};
-                border-radius: 20px;
+            QFrame#editorSidebar {{
+                background: {sidebar_bg};
+                border: none;
+                border-right: 1px solid {border};
+                border-radius: 0px;
             }}
-            QFrame#editorGroupCard, QFrame#editorSectionCard {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 {hex_to_rgba(card, 0.99)},
-                    stop:1 {hex_to_rgba(soft, 0.55)});
-                border: 1px solid {hex_to_rgba(border, 0.55)};
-                border-radius: 16px;
+            QFrame#editorMainCanvas {{
+                background: {card};
+                border: none;
+                border-radius: 0px;
+            }}
+            QFrame#editorHeader {{
+                background: {card};
+                border: none;
+                border-bottom: 1px solid {subtle_border};
+                border-radius: 0px;
+            }}
+            QFrame#editorFooter {{
+                background: {card};
+                border: none;
+                border-top: 1px solid {subtle_border};
+                border-radius: 0px;
             }}
             QFrame#editorEnableRow {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                    stop:0 {hex_to_rgba(card, 0.96)},
-                    stop:1 {hex_to_rgba(soft, 0.92)});
-                border: 1px solid {hex_to_rgba(border, 0.35)};
-                border-radius: 14px;
+                background: {card};
+                border: 1px solid {border};
+                border-radius: 10px;
+            }}
+            QLabel#editorEnableText {{
+                color: {text};
+                font-size: 12.5px;
+                font-weight: 600;
+                background: transparent;
+            }}
+            QFrame#sidebarFootDivider {{
+                background: {divider};
+                border: none;
+                min-height: 1px;
+                max-height: 1px;
             }}
             QFrame#editorActionWell {{
                 background: transparent;
                 border: none;
             }}
+            QPushButton#sidebarLinkBtn {{
+                background: transparent;
+                color: {secondary};
+                border: none;
+                border-radius: 8px;
+                padding: 6px 8px;
+                text-align: left;
+                font-size: 12px;
+                font-weight: 500;
+            }}
+            QPushButton#sidebarLinkBtn:hover {{
+                background: {soft if dark else hex_to_rgba(border, 0.45)};
+                color: {text};
+            }}
+            QFrame#editorGroupCard {{
+                background: {group_bg};
+                border: 1px solid {border};
+                border-radius: 12px;
+            }}
+            QFrame#rowHairline {{
+                background: {divider};
+                border: none;
+                margin-left: 14px;
+                margin-right: 14px;
+            }}
             QFrame#settingMiniCard {{
                 background: transparent;
                 border: none;
-                border-bottom: 1px solid {hex_to_rgba(border, 0.9)};
                 border-radius: 0px;
-            }}
-            QFrame#settingMiniCard:hover {{
-                background: {hex_to_rgba(accent, 0.05)};
             }}
             QFrame#settingMiniCardWarn {{
                 background: {hex_to_rgba(warning, 0.12)};
@@ -2770,42 +2958,46 @@ class PluginEditorDialog(QtWidgets.QDialog):
             }}
             QLineEdit, QComboBox, QTextEdit {{
                 background: {card};
-                border: 1px solid {hex_to_rgba(border, 0.75)};
-                border-radius: 12px;
-                min-height: 32px;
+                border: 1px solid {border};
+                border-radius: 8px;
                 padding: 4px 10px;
                 color: {text};
+                font-size: 12.5px;
             }}
             QLineEdit:focus, QComboBox:focus, QTextEdit:focus {{
                 border: 1.5px solid {accent};
                 background: {card};
             }}
+            QLineEdit:read-only {{
+                background: {soft};
+                color: {muted};
+            }}
             QLineEdit#pluginSearchInput {{
-                background: {card};
+                background: {app_bg};
                 color: {text};
-                border: 1px solid {hex_to_rgba(border, 0.7)};
-                border-radius: 14px;
-                padding: 4px 12px;
+                border: 1px solid {border};
+                border-radius: 9px;
+                padding: 3px 10px;
                 font-size: 12px;
-                min-height: 36px;
             }}
             QLineEdit#pluginSearchInput:focus {{
+                background: {card};
                 border: 1.5px solid {accent};
             }}
             QFrame#editorEmptyCard {{
-                background: {hex_to_rgba(soft, 0.72)};
+                background: {app_bg};
                 border: 1px dashed {border};
                 border-radius: 12px;
             }}
             QFrame#editorNoticeWarn {{
                 background: {hex_to_rgba(warning, 0.14)};
                 border: 1px solid {hex_to_rgba(warning, 0.45)};
-                border-radius: 10px;
+                border-radius: 9px;
             }}
             QFrame#editorNoticeInfo {{
                 background: {accent_soft};
-                border: 1px solid {hex_to_rgba(accent, 0.4)};
-                border-radius: 10px;
+                border: 1px solid {hex_to_rgba(accent, 0.35)};
+                border-radius: 9px;
             }}
             QLabel#editorNoticeText {{
                 color: {text};
@@ -2813,251 +3005,221 @@ class PluginEditorDialog(QtWidgets.QDialog):
                 background: transparent;
             }}
             QLabel#editorDirtyOn {{
-                color: {warning};
-                background: {hex_to_rgba(warning, 0.13)};
-                border: 1px solid {hex_to_rgba(warning, 0.32)};
-                border-radius: 12px;
-                padding: 5px 12px;
+                color: {warning_fg};
+                background: transparent;
+                border: none;
                 font-size: 12px;
-                font-weight: 700;
+                font-weight: 600;
             }}
             QLabel#editorDirtyOff {{
                 color: {muted};
                 background: transparent;
                 border: none;
-                padding: 4px 8px;
                 font-size: 12px;
-                font-weight: 600;
-            }}
-            QLabel#stageKicker, QLabel#groupHeader {{
-                color: {muted};
-                font-size: 11px;
-                font-weight: 700;
-                letter-spacing: 0.6px;
-                background: transparent;
+                font-weight: 500;
             }}
             QLabel#groupHeader {{
-                padding: 8px 10px 2px 10px;
+                color: {muted};
+                font-size: 11.5px;
+                font-weight: 700;
+                letter-spacing: 0.2px;
+                background: transparent;
+            }}
+            QLabel#groupHeaderHint {{
+                color: {muted};
+                font-size: 11px;
+                font-weight: 500;
+                background: transparent;
             }}
             QLabel#stageTitle {{
                 color: {text};
-                font-size: 20px;
-                font-weight: 800;
-                background: transparent;
-            }}
-            QLabel#stageSubtitle, QLabel#editorModeLine {{
-                color: {muted};
-                font-size: 12px;
-                font-weight: 500;
-                background: transparent;
-            }}
-            QLabel#countBadge {{
-                background: {accent_soft};
-                color: {checked};
-                border: 1px solid {hex_to_rgba(accent, 0.35)};
-                padding: 1px 6px;
-                border-radius: 8px;
-                font-size: 10px;
-                font-weight: 600;
-            }}
-            QLabel#settingFieldTitle, QLabel#sectionHeaderTitle {{
-                color: {text};
-                font-weight: 700;
-                background: transparent;
-            }}
-            QLabel#settingFieldTitle {{
-                font-size: 13px;
-                font-weight: 700;
-            }}
-            QLabel#sectionHeaderTitle {{
-                font-size: 13px;
-            }}
-            QLabel#settingFieldDesc, QLabel#tagEmptyLabel {{
-                color: {muted};
-                font-size: 11px;
-                font-weight: 500;
-                background: transparent;
-            }}
-            QLabel#settingFieldWarn {{
-                color: {warning};
-                font-size: 11px;
-                background: transparent;
-            }}
-            QLabel#settingFieldNote {{
-                color: {checked};
-                font-size: 11px;
-                background: transparent;
-                padding: 0px 8px 6px 8px;
-            }}
-            QFrame#permSubCard {{
-                background: {soft};
-                border: none;
-                border-radius: 12px;
-                margin: 4px 8px 6px 8px;
-            }}
-            QFrame#tagChipBox {{
-                background: {soft};
-                border: 1px solid {border};
-                border-radius: 14px;
-            }}
-            QFrame#tagInputDivider {{
-                background: {border};
-                border: none;
-                min-height: 1px;
-                max-height: 1px;
-            }}
-            QLineEdit#tagInlineInput {{
-                background: transparent;
-                border: none;
-                padding: 0px 4px;
-                min-height: 26px;
-                font-size: 12px;
-            }}
-            QLineEdit#tagInlineInput:focus {{
-                border: none;
-                background: transparent;
-            }}
-            QPushButton#tagAddPillBtn {{
-                background: {accent};
-                color: #FFFFFF;
-                border: none;
-                border-radius: 9px;
-                padding: 4px 14px;
-                font-size: 12px;
-                font-weight: 700;
-                min-height: 28px;
-            }}
-            QPushButton#tagAddPillBtn:hover {{
-                background: {accent_hover};
-            }}
-            QFrame#tagChip {{
-                background: {accent_soft};
-                border: none;
-                border-radius: 11px;
-            }}
-            QLabel#tagChipText {{
-                color: {checked};
-                font-size: 12px;
-                font-weight: 600;
-                background: transparent;
-            }}
-            QFrame#stepperShell {{
-                background: {card};
-                border: 1px solid {hex_to_rgba(border, 0.65)};
-                border-radius: 12px;
-            }}
-            QPushButton#stepperBtn {{
-                background: {soft};
-                color: {secondary};
-                border: none;
-                border-radius: 8px;
-                padding: 0px;
-                min-width: 28px;
-                max-width: 28px;
-                min-height: 28px;
-                max-height: 28px;
                 font-size: 16px;
                 font-weight: 700;
-            }}
-            QPushButton#stepperBtn:hover {{
-                background: {accent_soft};
-                color: {checked};
-            }}
-            QSpinBox#stepperSpin, QDoubleSpinBox#stepperSpin {{
                 background: transparent;
-                border: none;
-                padding: 0px 2px;
-                min-height: 26px;
-                font-size: 13px;
-                font-weight: 700;
-                color: {text};
             }}
-            QLabel#editorTriggerBadge {{
-                background: {soft};
-                color: {secondary};
-                border: 1px solid {border};
-                padding: 1px 7px;
-                border-radius: 6px;
-                font-size: 10px;
-                font-weight: 600;
+            QLabel#stageSubtitle {{
+                color: {muted};
+                font-size: 12px;
+                font-weight: 500;
+                background: transparent;
+            }}
+            QLabel#editorModeLine {{
+                color: {muted};
+                font-size: 11px;
+                font-family: 'Cascadia Mono', 'Consolas', monospace;
+                padding: 2px 8px 0px 8px;
+                background: transparent;
+            }}
+            QLabel#editorHeaderSub {{
+                color: {muted};
+                font-size: 11px;
+                background: transparent;
             }}
             QLabel#editorHeaderDesc {{
                 color: {secondary};
+                font-size: 11.5px;
+                padding: 0px 2px;
+                background: transparent;
+            }}
+            QLabel#settingFieldTitle, QLabel#sectionHeaderTitle {{
+                color: {text};
+                font-size: 13px;
+                font-weight: 600;
+                background: transparent;
+            }}
+            QLabel#settingFieldDesc, QLabel#tagEmptyLabel {{
+                color: {muted};
+                font-size: 11.5px;
+                font-weight: 400;
+                background: transparent;
+            }}
+            QLabel#settingFieldWarn {{
+                color: {warning_fg};
+                font-size: 11px;
+                background: transparent;
+            }}
+            QLabel#permSubLabel {{
+                color: {secondary};
                 font-size: 12px;
+                font-weight: 500;
+                background: transparent;
+            }}
+            QFrame#permSubCard {{
+                background: {card};
+                border: none;
+                border-top: 1px solid {subtle_border};
+                border-bottom-left-radius: 11px;
+                border-bottom-right-radius: 11px;
+            }}
+            QFrame#tagChipBox {{
+                background: transparent;
+                border: none;
+            }}
+            QLineEdit#tagInlineInput {{
+                background: {card};
+                border: 1px solid {border};
+                border-radius: 8px;
+                padding: 4px 10px;
+                font-size: 12.5px;
+            }}
+            QLineEdit#tagInlineInput:focus {{
+                border: 1.5px solid {accent};
+            }}
+            QPushButton#tagAddPillBtn {{
+                background: {accent_soft};
+                color: {checked};
+                border: 1px solid {hex_to_rgba(accent, 0.30)};
+                border-radius: 8px;
+                padding: 4px 13px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#tagAddPillBtn:hover {{
+                background: {accent};
+                color: {primary_fg};
+                border-color: {accent};
+            }}
+            QFrame#tagChip {{
+                background: {card};
+                border: 1px solid {border};
+                border-radius: 8px;
+            }}
+            QLabel#tagChipText {{
+                color: {text};
+                font-size: 12px;
+                font-weight: 500;
+                background: transparent;
             }}
             QPushButton#tagChipRemoveBtn {{
                 background: transparent;
                 color: {muted};
                 border: none;
-                border-radius: 8px;
+                border-radius: 4px;
                 padding: 0px;
                 min-height: 16px;
                 max-height: 16px;
                 min-width: 16px;
                 max-width: 16px;
-                font-size: 12px;
-                font-weight: 700;
+                font-size: 13px;
+                font-weight: 600;
             }}
             QPushButton#tagChipRemoveBtn:hover {{
-                background: {hex_to_rgba(danger, 0.16)};
+                background: {hex_to_rgba(danger, 0.14)};
                 color: {danger};
             }}
-            QLabel#sectionHeaderTitle {{
-                font-size: 13px;
-                font-weight: 700;
+            QFrame#stepperShell {{
+                background: {card};
+                border: 1px solid {border};
+                border-radius: 8px;
+            }}
+            QPushButton#stepperBtn {{
+                background: transparent;
+                color: {secondary};
+                border: none;
+                border-radius: 6px;
+                padding: 0px;
+                font-size: 14px;
+                font-weight: 600;
+            }}
+            QPushButton#stepperBtn:hover {{
+                background: {soft};
                 color: {text};
             }}
-            QPushButton#metaCollapseBtn {{
+            QSpinBox#stepperSpin, QDoubleSpinBox#stepperSpin {{
                 background: transparent;
                 border: none;
-                text-align: left;
-                padding: 2px 0px;
-                font-size: 12px;
-                font-weight: 700;
+                padding: 0px;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: {text};
+            }}
+            QPushButton#footerGhostBtn {{
+                background: transparent;
                 color: {secondary};
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 4px 12px;
+                font-size: 12.5px;
+                font-weight: 600;
             }}
-            QPushButton#metaCollapseBtn:hover {{
-                color: {checked};
+            QPushButton#footerGhostBtn:hover {{
+                background: {soft};
+                color: {text};
             }}
-            QPushButton#ghostPillBtn, QPushButton#path_btn, QPushButton#cancel_btn {{
+            QPushButton#path_btn, QPushButton#cancel_btn {{
                 background: {card};
                 color: {text};
-                border: 1px solid {hex_to_rgba(border, 0.8)};
-                border-radius: 12px;
-                padding: 6px 14px;
+                border: 1px solid {border};
+                border-radius: 8px;
+                padding: 4px 12px;
                 font-size: 12px;
                 font-weight: 600;
-                min-height: 36px;
             }}
-            QPushButton#ghostPillBtn:hover, QPushButton#path_btn:hover, QPushButton#cancel_btn:hover {{
-                background: {accent_soft};
-                color: {checked};
-                border-color: {hex_to_rgba(accent, 0.4)};
+            QPushButton#path_btn:hover, QPushButton#cancel_btn:hover {{
+                background: {soft};
+                border-color: {border_strong};
             }}
             QPushButton#primaryAction {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 {QtGui.QColor(accent).lighter(112).name()},
-                    stop:1 {accent});
-                color: #FFFFFF;
+                background: {accent};
+                color: {primary_fg};
                 border: none;
-                min-height: 38px;
-                padding: 6px 20px;
-                border-radius: 12px;
-                font-size: 13px;
-                font-weight: 700;
+                padding: 4px 16px;
+                border-radius: 8px;
+                font-size: 12.5px;
+                font-weight: 600;
             }}
             QPushButton#primaryAction:hover {{
                 background: {accent_hover};
-                color: #FFFFFF;
+                color: {primary_fg};
             }}
             QPushButton#dangerSmallBtn {{
-                background-color: {hex_to_rgba(danger, 0.12)};
+                background-color: {hex_to_rgba(danger, 0.10)};
                 color: {danger};
-                border: 1px solid {hex_to_rgba(danger, 0.35)};
+                border: 1px solid {hex_to_rgba(danger, 0.30)};
                 border-radius: 6px;
                 padding: 2px 8px;
                 font-size: 11px;
-                font-weight: 700;
+                font-weight: 600;
             }}
             QPushButton#dangerSmallBtn:hover {{
                 background-color: {danger};
@@ -3067,31 +3229,16 @@ class PluginEditorDialog(QtWidgets.QDialog):
         )
         if hasattr(self, "header_name_label"):
             self.header_name_label.setStyleSheet(
-                f"font-size: 16px; font-weight: 800; color: {text}; background: transparent;"
+                f"font-size: 14.5px; font-weight: 700; color: {text}; background: transparent;"
             )
-            self.header_desc_label.setStyleSheet(
-                f"color: {muted}; font-size: 12px; font-weight: 500; background: transparent;"
-            )
-            self.header_desc_label.setMaximumHeight(52)
+            self.header_desc_label.setMaximumHeight(54)
         if hasattr(self, "_search_action"):
             self._search_action.setIcon(self._make_search_icon())
-        self._polish_surface(getattr(self, "section_bar", None), blur=28, y=8, alpha=32)
-        self._polish_surface(getattr(self, "stage_card", None), blur=28, y=8, alpha=30)
-        self._polish_surface(getattr(self, "footer_card", None), blur=22, y=6, alpha=26)
-        if hasattr(self, "save_btn"):
-            accent_shadow = QtGui.QColor(accent)
-            accent_shadow.setAlpha(88 if not dark else 70)
-            glow = QtWidgets.QGraphicsDropShadowEffect(self.save_btn)
-            glow.setBlurRadius(16)
-            glow.setOffset(0, 4)
-            glow.setColor(accent_shadow)
-            self.save_btn.setGraphicsEffect(glow)
-        if hasattr(self, "header_icon"):
-            icon_shadow = QtWidgets.QGraphicsDropShadowEffect(self.header_icon)
-            icon_shadow.setBlurRadius(16)
-            icon_shadow.setOffset(0, 4)
-            icon_shadow.setColor(QtGui.QColor(15, 23, 42, 40 if not dark else 90))
-            self.header_icon.setGraphicsEffect(icon_shadow)
+        if hasattr(self, "readme_btn"):
+            self.readme_btn.setIcon(make_vector_icon("book", muted, 14))
+        if getattr(self, "_special_action_btn", None):
+            icon_key, btn = self._special_action_btn
+            btn.setIcon(make_vector_icon(icon_key, muted, 14))
         self._restyle_queue_lists()
         for chip in self.findChildren(TagChipEditor):
             chip.refresh_theme()
@@ -3394,8 +3541,8 @@ class PluginEditorDialog(QtWidgets.QDialog):
                 card_layout.addWidget(widget)
             else:
                 card_layout = QtWidgets.QHBoxLayout(mini_card)
-                card_layout.setContentsMargins(12, 8, 12, 8)
-                card_layout.setSpacing(10)
+                card_layout.setContentsMargins(14, 11, 14, 11)
+                card_layout.setSpacing(14)
 
                 left_col = QtWidgets.QVBoxLayout()
                 left_col.setContentsMargins(0, 0, 0, 0)
@@ -3426,9 +3573,12 @@ class PluginEditorDialog(QtWidgets.QDialog):
                         QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
                     )
                 else:
-                    widget.setMinimumWidth(230)
+                    widget.setMinimumWidth(190)
+                    widget.setMaximumWidth(270)
                     card_layout.addWidget(
-                        widget, 1, QtCore.Qt.AlignmentFlag.AlignVCenter
+                        widget,
+                        0,
+                        QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
                     )
 
             mini_card.setVisible(False)
@@ -3711,9 +3861,10 @@ class PluginEditorDialog(QtWidgets.QDialog):
             line_edit = QtWidgets.QLineEdit()
             line_edit.setText(url)
             line_edit.setReadOnly(True)
-            line_edit.setFixedHeight(28)
+            line_edit.setFixedHeight(31)
             open_btn = QtWidgets.QPushButton("打开 WebUI")
             open_btn.setObjectName("path_btn")
+            open_btn.setFixedHeight(31)
             open_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             open_btn.setAutoDefault(False)
             open_btn.clicked.connect(
@@ -3729,7 +3880,7 @@ class PluginEditorDialog(QtWidgets.QDialog):
             line_edit.setReadOnly(True)
             line_edit.setText(str(value) if value is not None else "")
             line_edit.setPlaceholderText("还没有")
-            line_edit.setFixedHeight(28)
+            line_edit.setFixedHeight(31)
             self.config_fields[key] = ("status", line_edit)
             widget = line_edit
 
@@ -3746,12 +3897,13 @@ class PluginEditorDialog(QtWidgets.QDialog):
 
                 line_edit = QtWidgets.QLineEdit()
                 line_edit.setText(text)
-                line_edit.setPlaceholderText("请输入敏感信息...")
+                line_edit.setPlaceholderText("请输入密钥或凭据…")
                 line_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-                line_edit.setFixedHeight(28)
+                line_edit.setFixedHeight(31)
 
                 toggle_btn = QtWidgets.QPushButton("显示")
                 toggle_btn.setObjectName("path_btn")
+                toggle_btn.setFixedHeight(31)
                 toggle_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
                 toggle_btn.setAutoDefault(False)
 
@@ -3785,17 +3937,17 @@ class PluginEditorDialog(QtWidgets.QDialog):
                 placeholder = ""
                 if isinstance(setting_info, dict):
                     placeholder = str(setting_info.get("placeholder") or "").strip()
-                line_edit.setPlaceholderText(placeholder or "请输入...")
-                line_edit.setFixedHeight(28)
+                line_edit.setPlaceholderText(placeholder or "请输入…")
+                line_edit.setFixedHeight(31)
                 self.config_fields[key] = ("string", line_edit)
                 widget = line_edit
             else:
                 text_edit = QtWidgets.QTextEdit()
-                text_edit.setMaximumHeight(68)
+                text_edit.setMaximumHeight(74)
                 placeholder = ""
                 if isinstance(setting_info, dict):
                     placeholder = str(setting_info.get("placeholder") or "").strip()
-                text_edit.setPlaceholderText(placeholder or "请输入多行文本或 JSON...")
+                text_edit.setPlaceholderText(placeholder or "请输入多行文本或 JSON…")
                 text_edit.setPlainText(text)
                 self.config_fields[key] = ("text", text_edit)
                 widget = text_edit
@@ -3835,7 +3987,7 @@ class PluginEditorDialog(QtWidgets.QDialog):
                 spinbox.setValue(numeric)
             self.config_fields[key] = ("number", spinbox)
             stepper = _wrap_spin_stepper(spinbox)
-            stepper.setMinimumWidth(156 if use_float else 132)
+            stepper.setFixedWidth(136 if use_float else 124)
             widget = stepper
 
         elif setting_type == "boolean" or setting_type == "bool":
@@ -3931,11 +4083,12 @@ class PluginEditorDialog(QtWidgets.QDialog):
             path_layout.setSpacing(6)
             line_edit = QtWidgets.QLineEdit()
             line_edit.setText(str(value) if value is not None else "")
-            line_edit.setPlaceholderText("选择或输入路径...")
-            line_edit.setFixedHeight(28)
+            line_edit.setPlaceholderText("选择或输入路径…")
+            line_edit.setFixedHeight(31)
 
-            path_btn = QtWidgets.QPushButton("浏览...")
+            path_btn = QtWidgets.QPushButton("浏览…")
             path_btn.setObjectName("path_btn")
+            path_btn.setFixedHeight(31)
             path_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             path_btn.setAutoDefault(False)
             path_btn.clicked.connect(
@@ -3956,11 +4109,12 @@ class PluginEditorDialog(QtWidgets.QDialog):
             file_layout.setSpacing(6)
             line_edit = QtWidgets.QLineEdit()
             line_edit.setText(str(value) if value is not None else "")
-            line_edit.setPlaceholderText("选择或输入文件路径...")
-            line_edit.setFixedHeight(28)
+            line_edit.setPlaceholderText("选择或输入文件路径…")
+            line_edit.setFixedHeight(31)
 
-            file_btn = QtWidgets.QPushButton("浏览...")
+            file_btn = QtWidgets.QPushButton("浏览…")
             file_btn.setObjectName("path_btn")
+            file_btn.setFixedHeight(31)
             file_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             file_btn.clicked.connect(
                 lambda checked, le=line_edit: self._select_file(le)
@@ -3977,8 +4131,8 @@ class PluginEditorDialog(QtWidgets.QDialog):
         elif setting_type in {"choice", "select"}:
             combo = QtWidgets.QComboBox()
             combo.addItems(choices)
-            combo.setFixedHeight(28)
-            combo.setMinimumWidth(140)
+            combo.setFixedHeight(31)
+            combo.setMinimumWidth(148)
             if value is not None and str(value) in choices:
                 combo.setCurrentText(str(value))
             self.config_fields[key] = ("choice", combo)

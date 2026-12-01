@@ -75,6 +75,13 @@ def split_gateway_text_parts(text: str) -> List[str]:
     clean = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not clean:
         return []
+    if "||" in clean and not re.search(r"https?://\S*\|\|", clean):
+        explicit_segments = [seg.strip() for seg in clean.split("||") if seg.strip()]
+        if len(explicit_segments) > 1:
+            merged: List[str] = []
+            for seg in explicit_segments:
+                merged.extend(split_gateway_text_parts(seg))
+            return [item for item in merged if item]
     clean = re.sub(r"\n{3,}", "\n\n", clean)
 
     def _is_structured_line(line: str) -> bool:

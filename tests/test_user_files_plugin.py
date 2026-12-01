@@ -144,6 +144,7 @@ def test_user_files_declares_command_and_natural_capabilities():
         "user_files.command",
         "user_files.read",
         "user_files.list",
+        "workspace.read",
     ]
 
 

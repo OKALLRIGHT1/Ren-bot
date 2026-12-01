@@ -211,27 +211,57 @@ class ModelRoutingOverviewDialog(QtWidgets.QDialog):
         bold_font = QtGui.QFont()
         bold_font.setBold(True)
         
-        # 1. 刷新任务路由 Tab
+        # 1. 刷新任务路由 Tab（优先展示 5 个核心路由及生效回退链，并兼容展示旧覆盖项）
+        from modules.model_catalog import (
+            ROUTE_TASK_OPTIONS,
+            chat_fallback_task,
+            resolve_router_model_ids,
+        )
+
         self.route_view.setRowCount(0)
-        sorted_tasks = sorted(LLM_ROUTER.keys())
-        self.route_view.setRowCount(len(sorted_tasks))
-        for row, task in enumerate(sorted_tasks):
-            chain = LLM_ROUTER.get(task, [])
-            if isinstance(chain, str):
-                chain = [chain]
-            
-            # 任务名称
-            task_item = QtWidgets.QTableWidgetItem(task)
+        canonical_ids = [item[0] for item in ROUTE_TASK_OPTIONS]
+        canonical_labels = {item[0]: item[1] for item in ROUTE_TASK_OPTIONS}
+        extra_tasks = sorted(
+            t for t in LLM_ROUTER.keys() if t not in canonical_labels
+        )
+        ordered_tasks = canonical_ids + extra_tasks
+        self.route_view.setRowCount(len(ordered_tasks))
+        for row, task in enumerate(ordered_tasks):
+            raw_chain = LLM_ROUTER.get(task, [])
+            if isinstance(raw_chain, str):
+                raw_chain = [raw_chain] if raw_chain.strip() else []
+            raw_chain = [str(x).strip() for x in (raw_chain or []) if str(x).strip()]
+            effective_chain = raw_chain
+            fb = chat_fallback_task(task)
+            if not raw_chain and fb:
+                resolved = resolve_router_model_ids(
+                    task,
+                    catalog=MODELS,
+                    router=LLM_ROUTER,
+                    fallback_task=fb,
+                )
+                effective_chain = (
+                    [f"(回退→{fb})"] + resolved if resolved else [f"(回退→{fb})"]
+                )
+
+            label_suffix = (
+                f" · {canonical_labels[task]}"
+                if task in canonical_labels
+                else " · 兼容旧路由"
+            )
+            task_item = QtWidgets.QTableWidgetItem(f"{task}{label_suffix}")
             task_item.setFont(bold_font)
             self.route_view.setItem(row, 0, task_item)
-            
-            # 增加占位文字项以撑开列宽（包含胶囊及箭头额外的左右内边距）
-            placeholder_text = "       " + "   ➔   ".join(chain) + "       " if chain else "   (未配置)   "
+
+            placeholder_text = (
+                "       " + "   ➔   ".join(effective_chain) + "       "
+                if effective_chain
+                else "   (未配置)   "
+            )
             placeholder_item = self._make_sizer_item(placeholder_text)
             self.route_view.setItem(row, 1, placeholder_item)
-            
-            # 模型流胶囊组件
-            chain_widget = ModelChainWidget(chain, palette, self.route_view)
+
+            chain_widget = ModelChainWidget(effective_chain, palette, self.route_view)
             self.route_view.setCellWidget(row, 1, chain_widget)
 
         # 2. 刷新 Caller 注册表 Tab

@@ -1774,6 +1774,7 @@ Output ONLY "YES" or "NO".
         person_id: str = "owner",
         conversation_scope=None,
         prompt_parts: Optional[PromptParts] = None,
+        include_owner_tasks: Optional[bool] = None,
     ):
         active_char = character_manager.get_active_character()
         active_character_id = str(
@@ -1890,7 +1891,9 @@ Output ONLY "YES" or "NO".
         try:
             from modules.memory_sqlite import format_active_tasks_for_prompt
 
-            if self.sqlite_store:
+            if include_owner_tasks is None:
+                include_owner_tasks = person_id == "owner"
+            if self.sqlite_store and include_owner_tasks:
                 sqlite_tasks_text = format_active_tasks_for_prompt(
                     self.sqlite_store, limit=6
                 )
@@ -1995,10 +1998,6 @@ Output ONLY "YES" or "NO".
         messages = [{"role": "system", "content": final_system}]
         if prompt_parts is not None and str(tool_desc or "").strip():
             messages.append({"role": "system", "content": str(tool_desc).strip()})
-        if memory_intent in {"episode", "profile"}:
-            short_ctx = [
-                m for m in short_ctx if (m.get("role") or "").strip() == "user"
-            ][-4:]
         while short_ctx:
             last = short_ctx[-1]
             if (

@@ -147,24 +147,23 @@ class QqGatewayGuiService:
             return {"ok": False, "error": "empty_payload"}
         if self._update_runtime is None:
             return {"ok": False, "error": "runtime_store_unavailable"}
-        current = self._normalize(self._runtime())
-        merged = dict(current)
-        for key in DEFAULTS.keys():
-            if key not in body:
-                continue
-            if key in {"napcat_access_token", "napcat_api_token"}:
-                secret = SecretUpdate.parse(body.get(key))
-                merged[key] = secret.apply(str(current.get(key) or ""))
-            else:
-                merged[key] = body.get(key)
-        settings = self._normalize(merged)
+        values = {key: body[key] for key in DEFAULTS if key in body}
+        for key in ("napcat_access_token", "napcat_api_token"):
+            if key in values:
+                secret = SecretUpdate.parse(values[key])
+                if secret.action == "keep":
+                    del values[key]
+                else:
+                    values[key] = secret.apply("")
+        normalized = self._normalize(values)
+        patch = {key: normalized[key] for key in values}
         try:
-            self._update_runtime(settings)
+            settings = self._normalize(self._update_runtime(patch))
         except Exception as exc:
             return {"ok": False, "error": str(exc) or "save_failed"}
         if self._apply_settings is not None:
             try:
-                self._apply_settings(settings)
+                self._apply_settings(patch)
             except Exception:
                 pass
         return {"ok": True, "data": self._client(settings)}

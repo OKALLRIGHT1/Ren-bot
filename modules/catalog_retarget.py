@@ -140,30 +140,23 @@ def _retarget_plugin_manager(plugin_manager: Any, old_id: str, new_id: str) -> i
 
 
 def _retarget_runtime_embedding_ids(old_id: str, new_id: str) -> bool:
-    try:
-        from modules.runtime_settings import (
-            EMBEDDING_MODEL_ID_KEY,
-            EMBEDDING_MODEL_IDS_KEY,
-            load_runtime_settings,
-            save_runtime_settings,
-        )
-    except Exception:
-        return False
-    settings = load_runtime_settings()
-    if not isinstance(settings, dict) or not settings:
-        return False
+    from modules.runtime_settings import EMBEDDING_MODEL_ID_KEY, EMBEDDING_MODEL_IDS_KEY, edit_runtime_settings
+
     changed = False
-    if str(settings.get(EMBEDDING_MODEL_ID_KEY) or "") == old_id:
-        settings[EMBEDDING_MODEL_ID_KEY] = new_id
-        changed = True
-    ids = settings.get(EMBEDDING_MODEL_IDS_KEY)
-    rewritten, did = _rewrite_id_list(ids, old_id, new_id)
-    if did:
-        settings[EMBEDDING_MODEL_IDS_KEY] = rewritten
-        changed = True
-    if not changed:
-        return False
-    return bool(save_runtime_settings(settings))
+
+    def retarget(settings):
+        nonlocal changed
+        if str(settings.get(EMBEDDING_MODEL_ID_KEY) or "") == old_id:
+            settings[EMBEDDING_MODEL_ID_KEY] = new_id
+            changed = True
+        rewritten, did = _rewrite_id_list(settings.get(EMBEDDING_MODEL_IDS_KEY), old_id, new_id)
+        if did:
+            settings[EMBEDDING_MODEL_IDS_KEY] = rewritten
+            changed = True
+        return settings if changed else None
+
+    edit_runtime_settings(retarget)
+    return changed
 
 
 def retarget_model_id(

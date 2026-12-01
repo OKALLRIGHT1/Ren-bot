@@ -229,24 +229,31 @@ def test_route_task_options_keep_capability_routes_only():
     ids = route_task_ids()
     assert ids == [
         "default",
-        "tool_reasoning",
         "summary",
         "vision",
         "web_search",
         "image_gen",
     ]
+    assert "tool_reasoning" not in ids
     assert "image_edit" not in ids
     assert "sensor_vision_talk" not in ids
     assert "memory_writeback" not in ids
     assert "embedding" not in ids
     assert route_task_purposes("vision") == ("vision",)
     assert route_task_purposes("tool_reasoning") == ("chat",)
+    assert route_task_purposes("gatekeeper") == ("chat",)
     assert route_task_allow_untagged("vision") is False
     assert route_task_allow_untagged("default") is True
     labels = {item[0]: item[1] for item in ROUTE_TASK_OPTIONS}
+    assert labels["default"] == "主对话"
+    assert labels["summary"] == "轻量 / 后台"
     assert labels["vision"] == "识图"
     assert chat_fallback_task("tool_reasoning") == "default"
     assert chat_fallback_task("sensor_vision_talk") == "default"
+    assert chat_fallback_task("gatekeeper") == "summary"
+    assert chat_fallback_task("memory_writeback") == "summary"
+    assert chat_fallback_task("translation") == "summary"
+    assert chat_fallback_task("summary") == "default"
     assert chat_fallback_task("vision") == ""
     assert chat_fallback_task("web_search") == ""
     assert chat_fallback_task("image_edit") == "image_gen"
@@ -300,14 +307,36 @@ def test_resolve_router_model_ids_uses_explicit_chain_then_named_fallback():
 def test_empty_reasoning_route_falls_back_to_chat():
     catalog = {
         "chat-a": {"purposes": ["chat"]},
+        "cheap-b": {"purposes": ["chat"]},
         "vl-a": {"purposes": ["chat", "vision"]},
     }
     assert resolve_router_model_ids(
         "tool_reasoning",
         catalog=catalog,
         router={"default": ["chat-a"], "tool_reasoning": []},
-        fallback_task="default",
+        fallback_task=chat_fallback_task("tool_reasoning"),
     ) == ["chat-a"]
+    # Legacy lightweight routes (gatekeeper / memory_writeback / translation) hit `summary` first...
+    assert resolve_router_model_ids(
+        "gatekeeper",
+        catalog=catalog,
+        router={"default": ["chat-a"], "summary": ["cheap-b"], "gatekeeper": []},
+        fallback_task=chat_fallback_task("gatekeeper"),
+    ) == ["cheap-b"]
+    # ...and seamlessly multi-hop to `default` when `summary` is also empty!
+    assert resolve_router_model_ids(
+        "memory_writeback",
+        catalog=catalog,
+        router={"default": ["chat-a"], "summary": [], "memory_writeback": []},
+        fallback_task=chat_fallback_task("memory_writeback"),
+    ) == ["chat-a"]
+    # Explicit legacy override still wins if present in user's existing config
+    assert resolve_router_model_ids(
+        "tool_reasoning",
+        catalog=catalog,
+        router={"default": ["chat-a"], "tool_reasoning": ["cheap-b"]},
+        fallback_task=chat_fallback_task("tool_reasoning"),
+    ) == ["cheap-b"]
 
 
 def test_chat_route_has_vision_uses_default_chain():

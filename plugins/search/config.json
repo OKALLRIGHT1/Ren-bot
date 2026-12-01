@@ -1,7 +1,11 @@
 {
-    "name": "联网搜索",
+    "name": "联网搜索与网页阅读",
     "trigger": "search_web",
     "llm_command": "search",
+    "llm_commands": [
+        "search",
+        "web_reader"
+    ],
     "aliases": [
         "搜索",
         "查",
@@ -19,10 +23,16 @@
         "给我提供链接",
         "给我链接",
         "web",
-        "query"
+        "query",
+        "网页解析",
+        "网页阅读",
+        "读网页",
+        "解析链接",
+        "打开链接",
+        "网页内容"
     ],
     "type": "delegate",
-    "description": "联网搜索插件。优先 Tavily，失败后再用主程序联网模型、Grok 或 Exa，最后可回退 DDG。",
+    "description": "联网搜索最新资料与新闻，并直接读取解析你发送的网页链接正文。优先 Tavily，失败后走主程序联网模型/Grok/Exa/DDG。",
     "example_arg": "今天有什么新闻",
     "timeout_sec": 60,
     "self_callable": true,
@@ -152,6 +162,22 @@
             "label": "失败回退 DDG",
             "description": "当 Grok 或 Exa 失败时自动回退到 DuckDuckGo。",
             "default": true
+        },
+        "web_reader_timeout_sec": {
+            "type": "number",
+            "label": "网页链接抓取超时(秒)",
+            "description": "读取并解析用户发送的网页链接时的超时时间。",
+            "default": 12,
+            "min": 3,
+            "max": 60
+        },
+        "web_reader_max_chars": {
+            "type": "number",
+            "label": "网页正文最大字符数",
+            "description": "解析网页链接正文后的最大保留字符长度。",
+            "default": 2400,
+            "min": 400,
+            "max": 8000
         }
     },
     "access_control": {

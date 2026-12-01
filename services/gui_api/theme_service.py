@@ -144,10 +144,11 @@ class ThemeGuiService:
             ui_palette = _as_dict(runtime.get("ui_palette"))
         if not isinstance(ui_palette, dict):
             return {"ok": False, "error": "invalid_palette"}
-        patch = {
-            "theme_name": theme_name,
-            "ui_palette": ui_palette,
-        }
+        patch = {}
+        if "theme_name" in body:
+            patch["theme_name"] = theme_name
+        if isinstance(body.get("flat"), dict) or body.get("ui_palette") is not None:
+            patch["ui_palette"] = ui_palette
         try:
             self._update_runtime(patch)
         except Exception as exc:

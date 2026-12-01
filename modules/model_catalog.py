@@ -140,16 +140,28 @@ _PURPOSE_ALIASES: Dict[str, str] = {
 
 IMAGE_PURPOSES: Set[str] = {"image_gen"}
 
-# Tasks shown in GUI / API. Empty chains fall back to 闲聊 except vision/image/search.
+# Tasks shown in GUI / API. Canonical 5-slot routing:
+# - default: primary chat + native tool calling
+# - summary: lightweight / background tasks (heartbeat, gatekeeper, memory consolidation, summaries)
+# - vision / web_search / image_gen: dedicated capability routes
 # embedding is not a router task — it uses runtime_settings.embedding_model_ids.
 ROUTE_TASK_OPTIONS: List[tuple[str, str, str, tuple[str, ...], bool]] = [
-    ("default", "闲聊", "主回复；没单独配的任务也走这里", ("chat",), True),
-    ("tool_reasoning", "推理", "工具规划和复杂推理；空则用闲聊", ("chat",), True),
-    ("summary", "总结", "摘要压缩；空则用闲聊", ("chat",), True),
-    ("vision", "识图", "聊天模型不能看图时，用来描述图片和截图", ("vision",), False),
+    ("default", "主对话", "日常陪聊与原生工具调用；其他未单独配置的任务均回退至此", ("chat",), True),
+    ("summary", "轻量 / 后台", "心跳评估、看门人、记忆反刍与摘要；建议配便宜快模型，空则用主对话", ("chat",), True),
+    ("vision", "识图", "主对话模型不能看图时，用来描述图片和截图", ("vision",), False),
     ("web_search", "联网搜索", "搜索插件；空则用插件自己的接口", ("web_search", "chat"), False),
     ("image_gen", "画图", "文生图和图生图共用；带参考图时走模型的图生图接口", ("image_gen",), False),
 ]
+
+# Legacy / fine-grained lightweight background tasks that automatically route to `summary`
+# (and then to `default` if `summary` is empty), preserving 100% compatibility with old callers.
+LIGHTWEIGHT_BACKGROUND_TASKS: Set[str] = {
+    "gatekeeper",
+    "tool_gatekeeper",
+    "memory_writeback",
+    "screen_classify",
+    "translation",
+}
 
 
 def route_task_ids() -> List[str]:
@@ -161,6 +173,10 @@ def route_task_purposes(task_name: str) -> tuple[str, ...]:
     for task_id, _label, _desc, purposes, _allow in ROUTE_TASK_OPTIONS:
         if task_id == wanted:
             return tuple(purposes)
+    if wanted == "image_edit":
+        return ("image_gen",)
+    if chat_fallback_task(wanted) in {"default", "summary"}:
+        return ("chat",)
     return ()
 
 
@@ -172,7 +188,7 @@ def route_task_allow_untagged(task_name: str) -> bool:
     return True
 
 
-# Empty chains use 闲聊, except these capability-specific tasks.
+# Empty chains fall back through lightweight/default chain, except these capability-specific tasks.
 SPECIAL_ROUTE_TASKS: Set[str] = {"vision", "web_search", "image_gen"}
 
 
@@ -182,6 +198,8 @@ def chat_fallback_task(task_name: str) -> str:
         return "image_gen"
     if wanted in SPECIAL_ROUTE_TASKS or wanted == "default":
         return ""
+    if wanted in LIGHTWEIGHT_BACKGROUND_TASKS:
+        return "summary"
     return "default"
 
 
@@ -606,9 +624,17 @@ def resolve_router_model_ids(
         if task_id == "image_gen"
         else router_chain(router, task_name)
     )
-    fallback_name = str(fallback_task or "").strip()
-    if not selected and fallback_name and fallback_name != str(task_name or "").strip():
-        selected = router_chain(router, fallback_name)
+    visited = {task_id}
+    next_fallback = str(fallback_task or "").strip()
+    while not selected and next_fallback and next_fallback not in visited:
+        visited.add(next_fallback)
+        selected = (
+            image_router_chain(router)
+            if next_fallback == "image_gen"
+            else router_chain(router, next_fallback)
+        )
+        if not selected:
+            next_fallback = chat_fallback_task(next_fallback)
     if not selected:
         selected = [
             str(item).strip() for item in (fallbacks or []) if str(item).strip()

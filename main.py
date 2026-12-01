@@ -14,9 +14,13 @@ import time
 import os
 from core.single_instance import SingleInstanceLock
 
-# 定义重启暗号 (如果在程序里 sys.exit(100)，守护进程就会立刻重启而不等待)
-RESTART_EXIT_CODE = 100
-CORE_ALREADY_RUNNING_EXIT_CODE = 101
+from core.process_lifecycle import (
+    CORE_ALREADY_RUNNING_EXIT_CODE,
+    RESTART_EXIT_CODE,
+    WATCHDOG_PID_ENV,
+    background_python,
+)
+
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -31,7 +35,7 @@ def classify_worker_exit(exit_code):
 
 def run_worker():
     """启动子进程运行 boot.py"""
-    python_exe = os.environ.get("SUZU_PYTHON") or sys.executable
+    python_exe = background_python(os.environ.get("SUZU_PYTHON") or sys.executable)
     # 获取 boot.py 的绝对路径
     script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "boot.py")
     
@@ -39,6 +43,7 @@ def run_worker():
     
     # 启动子进程
     env = os.environ.copy()
+    env[WATCHDOG_PID_ENV] = str(os.getpid())
     env["GUI_BACKEND"] = "qt"
     env["SUZU_AUTOSTART_LIVE2D"] = "1"
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

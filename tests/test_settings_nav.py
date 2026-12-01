@@ -42,6 +42,7 @@ def test_settings_nav_groups_and_hides_developer(monkeypatch):
     assert "聊天模型" in texts
     assert "能力" in texts
     assert "QQ" in texts
+    assert "Web 控制台" in texts
     assert "角色" in texts
     assert "对话" in texts
     assert "记忆与资料" in texts

@@ -67,5 +67,10 @@ def test_sedentary_settings_page_collects_and_saves_state(monkeypatch):
 
     page.save_state()
 
-    assert saved_patches == [state]
-    assert applied_patches == [state]
+    assert saved_patches == [{
+        "sedentary_reminder_minutes": 30,
+        "sedentary_popup_enabled": True,
+        "sedentary_status_visible": True,
+        "sedentary_popup_title": state["sedentary_popup_title"],
+    }]
+    assert applied_patches == saved_patches

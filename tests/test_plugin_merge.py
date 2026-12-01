@@ -27,6 +27,11 @@ LIBRARY_TRIGGERS = {
     "qq截图",
     "打开",
     "monitor",
+    "web_reader",
+    "diary_manager",
+    "owner_channel_bridge",
+    "workspace_ops",
+    "backup_manager",
 }
 
 COMPOSITE_TRIGGERS = {
@@ -35,6 +40,9 @@ COMPOSITE_TRIGGERS = {
     "owner_console",
     "vision",
     "desktop_hub",
+    "search_web",
+    "memory_tools",
+    "user_files",
 }
 
 
@@ -70,6 +78,31 @@ def test_extra_llm_commands_map_to_composites():
     assert manager.llm_command_map["app_control"] == "owner_console"
     assert manager.llm_command_map["open_app"] == "desktop_hub"
     assert manager.llm_command_map["qq_screenshot"] == "vision"
+    assert manager.llm_command_map["web_reader"] == "search_web"
+    assert manager.llm_command_map["diary_manager"] == "memory_tools"
+    assert manager.llm_command_map["owner_channel_bridge"] == "memory_tools"
+    assert manager.llm_command_map["workspace_ops"] == "user_files"
+    assert manager.llm_command_map["backup_manager"] == "owner_console"
+
+
+def test_extension_bus_respects_qq_only_channels_and_search_web_reader():
+    from core.extension_bus import ExtensionBus
+
+    manager = PluginManager(plugin_dir="plugins")
+    manager.load_plugins()
+    bus = ExtensionBus(plugin_manager=manager)
+
+    assert "search" in bus._plugin_tools
+    assert "web_reader" in bus._plugin_tools
+    assert bus._plugin_tools["web_reader"].plugin_trigger == "search_web"
+    assert bus._plugin_tools["web_reader"].exposure == "core"
+    assert "diary_manager" in bus._plugin_tools
+    assert bus._plugin_tools["diary_manager"].plugin_trigger == "memory_tools"
+    assert bus._plugin_tools["diary_manager"].exposure == "on_demand"
+    if "qq_draw" in bus._plugin_tools:
+        assert "desktop" not in bus._plugin_tools["qq_draw"].allowed_channels
+    if "qq_watermark" in bus._plugin_tools:
+        assert "desktop" not in bus._plugin_tools["qq_watermark"].allowed_channels
     assert manager.react_map["timer"] is manager.plugins["life_hub"]
     assert manager.react_map["info_gateway"] is manager.plugins["magic_daily"]
     assert "/提醒" in manager.direct_map

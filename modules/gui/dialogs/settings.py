@@ -13,6 +13,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from modules.gui.styles import get_settings_styles
 from modules.gui.utils import apply_embedded_mode, wrap_in_scroll_area
 from modules.gui.settings_pages.sedentary_page import SedentarySettingsPage
+from modules.gui.settings_pages.heartbeat_page import HeartbeatSettingsPage
 from modules.gui.settings_pages.info_sources_page import InfoSourcesSettingsPage
 from modules.gui.settings_pages.asr_page import AsrSettingsPage
 from modules.gui.settings_pages.color_page import ColorSettingsPage
@@ -60,7 +61,7 @@ except Exception:
         return {}
 
     def update_runtime_settings(patch):
-        return patch or {}
+        raise RuntimeError("运行时设置存储不可用")
 
 
 try:
@@ -1823,11 +1824,11 @@ class SettingsDialog(QtWidgets.QDialog):
         screen = QtWidgets.QApplication.primaryScreen()
         if screen:
             avail = screen.availableGeometry()
-            width = min(1040, int(avail.width() * 0.9))
+            width = min(1160, int(avail.width() * 0.9))
             height = min(620, int(avail.height() * 0.82))
             self.resize(width, height)
         else:
-            self.resize(1040, 620)
+            self.resize(1160, 620)
 
         self.setMinimumSize(600, 320)
 
@@ -1877,7 +1878,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         self.nav_list = QtWidgets.QListWidget()
         self.nav_list.setObjectName("settingsNav")
-        self.nav_list.setFixedWidth(212)
+        self.nav_list.setFixedWidth(196)
         self.nav_list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.nav_list.currentRowChanged.connect(self._on_tab_changed)
         self.nav_list.itemClicked.connect(self._on_nav_item_clicked)
@@ -1990,6 +1991,7 @@ class SettingsDialog(QtWidgets.QDialog):
             "knowledge": self._init_knowledge_page,
             "expression": self._init_expression_library_page,
             "meme": self._init_meme_page,
+            "heartbeat": self._init_heartbeat_page,
             "sedentary": self._init_sedentary_page,
             "sensor_prompts": self._init_sensor_prompts_page,
             "screen_apps": self._init_screen_app_rules_page,
@@ -2001,6 +2003,7 @@ class SettingsDialog(QtWidgets.QDialog):
             "info_sources": self._init_info_sources_page,
             "status_screen": self._init_status_screen_page,
             "runtime_health": self._init_runtime_health_page,
+            "token_usage": self._init_token_usage_page,
             "dependency": self._init_dependency_page,
         }
 
@@ -2056,6 +2059,11 @@ class SettingsDialog(QtWidgets.QDialog):
         self._start_page = widget
         self.stack.addWidget(widget)
 
+    def _init_heartbeat_page(self):
+        widget = wrap_in_scroll_area(HeartbeatSettingsPage(main_app=self.main_app))
+        self._heartbeat_page = widget
+        self.stack.addWidget(widget)
+
     def _set_developer_mode(self, enabled: bool):
         set_developer_mode(bool(enabled))
         if hasattr(self, "dev_check"):
@@ -2100,6 +2108,7 @@ class SettingsDialog(QtWidgets.QDialog):
         "info_sources": "🌐",
         "status_screen": "📟",
         "runtime_health": "💓",
+        "token_usage": "🌐",
         "dependency": "🩺",
     }
 
@@ -2268,6 +2277,13 @@ class SettingsDialog(QtWidgets.QDialog):
             if start_page is not None and hasattr(start_page, "refresh"):
                 try:
                     start_page.refresh()
+                except Exception:
+                    pass
+        elif page_id == "token_usage":
+            usage_page = getattr(self, "_token_usage_page", None)
+            if usage_page is not None and hasattr(usage_page, "refresh_all"):
+                try:
+                    usage_page.refresh_all()
                 except Exception:
                     pass
 
@@ -4068,13 +4084,19 @@ class SettingsDialog(QtWidgets.QDialog):
                 "/" + new_settings["napcat_webhook_path"]
             )
 
-        update_runtime_settings(new_settings)
+        patch = {k: v for k, v in new_settings.items() if self._loaded_gateway_settings.get(k) != v}
+        try:
+            update_runtime_settings(patch)
+        except (OSError, RuntimeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "外部接入", f"配置保存失败：{exc}")
+            return
 
+        self._loaded_gateway_settings = new_settings.copy()
         apply_result = {}
 
         if getattr(self.main_app, "apply_external_settings", None):
             try:
-                apply_result = self.main_app.apply_external_settings(new_settings) or {}
+                apply_result = self.main_app.apply_external_settings(patch) or {}
 
             except Exception as e:
                 apply_result = {"error": str(e)}
@@ -4112,7 +4134,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         restart_needed = (
             any(
-                old_settings.get(key) != new_settings.get(key)
+                key in patch and old_settings.get(key) != new_settings.get(key)
                 for key in restart_sensitive_keys
             )
             and not live_apply_ok
@@ -4132,7 +4154,7 @@ class SettingsDialog(QtWidgets.QDialog):
             "group_reply_backoff_cap_sec",
             "group_reply_backoff_bypass_count",
         )
-        if any(old_settings.get(key) != new_settings.get(key) for key in group_reply_keys):
+        if any(key in patch and old_settings.get(key) != new_settings.get(key) for key in group_reply_keys):
             message_lines.append("- 群聊开口判断：下一条群消息就按新设置")
 
         if live_apply_ok:
@@ -4968,6 +4990,7 @@ class SettingsDialog(QtWidgets.QDialog):
 
         btn_save.setObjectName("primaryAction")
 
+        self._loaded_gateway_settings = self._collect_gateway_settings()
         btn_save.clicked.connect(self._save_gateway_settings)
 
         footer.addWidget(btn_save)
@@ -5299,6 +5322,13 @@ class SettingsDialog(QtWidgets.QDialog):
         apply_embedded_mode(widget)
         layout.addWidget(widget, 1)
         self.stack.addWidget(page)
+
+    def _init_token_usage_page(self):
+        from modules.gui.settings_pages.token_usage_page import TokenUsageSettingsPage
+
+        widget = TokenUsageSettingsPage()
+        self._token_usage_page = widget
+        self.stack.addWidget(widget)
 
     def _init_screen_app_rules_page(self):
         from modules.gui.dialogs.screen_app_rules import ScreenAppRulesDialog

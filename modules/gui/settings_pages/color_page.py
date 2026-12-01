@@ -18,7 +18,7 @@ try:
 except Exception:
 
     def update_runtime_settings(patch):
-        return patch or {}
+        raise RuntimeError("运行时设置存储不可用")
 
 
 class ColorSettingsPage(QtWidgets.QWidget):
@@ -148,14 +148,18 @@ class ColorSettingsPage(QtWidgets.QWidget):
     def refresh(self):
         self._refresh_color_inputs()
 
+    def _save_palette_patch(self, patch):
+        try:
+            update_runtime_settings(patch)
+            return True
+        except (OSError, RuntimeError) as exc:
+            QtWidgets.QMessageBox.warning(self, "主题配色", f"配置保存失败：{exc}")
+            return False
+
     def _on_theme_apply_clicked(self):
         theme_name = self.combo_theme.currentText()
-        update_runtime_settings(
-            {
-                "theme_name": theme_name,
-                "ui_palette": None,
-            }
-        )
+        if not self._save_palette_patch({"theme_name": theme_name, "ui_palette": None}):
+            return
         self._refresh_color_inputs()
         self._apply_palette_now()
 
@@ -258,10 +262,12 @@ class ColorSettingsPage(QtWidgets.QWidget):
         palette = self.collect_settings()
         if not palette:
             return
-        update_runtime_settings({"ui_palette": palette})
+        if not self._save_palette_patch({"ui_palette": palette}):
+            return
         self._apply_palette_now()
 
     def reset_settings(self):
-        update_runtime_settings({"ui_palette": None})
+        if not self._save_palette_patch({"ui_palette": None}):
+            return
         self._refresh_color_inputs()
         self._apply_palette_now()

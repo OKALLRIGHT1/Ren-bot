@@ -69,8 +69,10 @@ def test_list_catalog_masks_providers_and_models(tmp_path: Path):
     assert data["router"]["default"] == ["chat-a"]
     assert data["purpose_options"]
     tasks = {item["id"]: item for item in data["route_tasks"]}
-    assert tasks["default"]["label"] == "闲聊"
-    assert tasks["tool_reasoning"]["purposes"] == ["chat"]
+    assert tasks["default"]["label"] == "主对话"
+    assert tasks["summary"]["label"] == "轻量 / 后台"
+    assert tasks["summary"]["purposes"] == ["chat"]
+    assert "tool_reasoning" not in tasks
     assert "memory_writeback" not in tasks
     assert "sensor_vision_talk" not in tasks
     assert tasks["vision"]["label"] == "识图"
@@ -269,3 +271,42 @@ def test_secret_update_parse():
     assert SecretUpdate.parse({"action": "replace", "value": "x"}).value == "x"
     assert SecretUpdate.parse("plain").action == "replace"
     assert SecretUpdate.parse(None).action == "keep"
+
+
+def test_resolve_probe_config_and_extended_fields(tmp_path: Path):
+    path = tmp_path / "custom_models.json"
+    path.write_text(json.dumps(_catalog(), ensure_ascii=False), encoding="utf-8")
+    service = ModelsCatalogService(path)
+
+    # Probe existing model with action=keep falls back to stored model api_key & provider base_url
+    cfg = service.resolve_probe_config(
+        {
+            "original_id": "chat-a",
+            "provider": "demo",
+            "model": "gpt-test",
+            "base_url": "",
+            "api_key": {"action": "keep"},
+        }
+    )
+    assert cfg["base_url"] == "https://example.com/v1"
+    assert cfg["api_key"] == "secret-model-key"
+    assert cfg["model"] == "gpt-test"
+
+    # Extended fields persisted and clearing base_url works
+    res = service.upsert_model(
+        {
+            "id": "chat-a",
+            "model": "gpt-test-new",
+            "base_url": "",
+            "provider": "demo",
+            "api_style": "responses",
+            "api_key_env": "MY_CUSTOM_KEY",
+            "purposes": ["chat", "vision"],
+        }
+    )
+    assert res["ok"] is True
+    row = next(m for m in res["data"]["models"] if m["id"] == "chat-a")
+    assert row["base_url"] == ""
+    assert row["api_style"] == "responses"
+    assert row["api_key_env"] == "MY_CUSTOM_KEY"
+    assert set(row["purposes"]) == {"chat", "vision"}

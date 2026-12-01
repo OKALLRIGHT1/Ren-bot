@@ -39,13 +39,6 @@ class ExternalServicesGuiService:
         except Exception:
             return {}
 
-    def _save_runtime(self, patch: Dict[str, Any]) -> Dict[str, Any]:
-        if self._update_runtime is not None:
-            return _as_dict(self._update_runtime(patch))
-        from modules.runtime_settings import update_runtime_settings
-
-        return _as_dict(update_runtime_settings(patch))
-
     def list_services(self) -> Dict[str, Any]:
         runtime = self._runtime()
         data = list_services_status(runtime)
@@ -64,24 +57,27 @@ class ExternalServicesGuiService:
             if not sid:
                 return {"ok": False, "error": "empty_services"}
             services_in = {sid: body}
-        current = load_services_settings(self._runtime())
-        for sid, raw in services_in.items():
-            if not str(sid).strip():
-                continue
-            cur = dict(current.get(str(sid).lower()) or {})
-            incoming = _as_dict(raw)
-            cur.update(incoming)
-            current[str(sid).lower()] = cur
-        dumped = dump_services_settings(current)
-        self._save_runtime(
-            {
+        def service_patch(runtime):
+            current = load_services_settings(runtime)
+            for sid, raw in services_in.items():
+                key = str(sid).strip().lower()
+                if key:
+                    current[key] = {**current.get(key, {}), **_as_dict(raw)}
+            dumped = dump_services_settings(current)
+            return {
                 "external_services": dumped,
-                # keep legacy key in sync for ollama
-                "ollama_autostart_enabled": bool(
-                    (dumped.get("ollama") or {}).get("autostart_enabled")
-                ),
+                "ollama_autostart_enabled": bool(dumped["ollama"]["autostart_enabled"]),
             }
-        )
+
+        try:
+            if self._update_runtime is None:
+                from modules.runtime_settings import edit_runtime_settings
+
+                edit_runtime_settings(lambda current: {**current, **service_patch(current)})
+            else:
+                self._update_runtime(service_patch(self._runtime()))
+        except (OSError, RuntimeError) as exc:
+            return {"ok": False, "error": "write_failed", "message": str(exc)}
         return self.list_services()
 
     def ensure(self, payload: Dict[str, Any] | None = None) -> Dict[str, Any]:
@@ -103,7 +99,9 @@ class ExternalServicesGuiService:
                 "port",
             )
         ):
-            self.save_services({"services": {sid: body}})
+            saved = self.save_services({"services": {sid: body}})
+            if not saved.get("ok"):
+                return saved
         runtime = self._runtime()
         result = ensure_service(
             sid,

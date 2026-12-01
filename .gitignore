@@ -151,3 +151,12 @@ build_runtime/
 runtime/
 .cache/
 modules/gui/assets/
+
+# WebUI frontend dependencies
+webui/node_modules/
+
+# Local external plugin sidecars (kept outside main repo)
+pokemon_ai_engine/
+hardware/esp32_s3_smart_desk/
+tests/test_pokemon_battle_plugin.py
+tests/test_smart_desk.py

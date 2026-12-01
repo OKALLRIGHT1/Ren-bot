@@ -299,3 +299,19 @@ async def test_assemble_chat_context_messages_attaches_pending_images(
     assert content[0]["text"] == "看看这张图"
     assert content[1]["type"] == "image_url"
     assert "abc123" in content[1]["image_url"]["url"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("meta", "allowed"), [
+    ({"message_type": "private", "is_owner": True}, True),
+    ({"message_type": "private"}, False),
+    ({"message_type": "group", "is_owner": True}, False),
+])
+async def test_legacy_prompt_scopes_owner_tasks(monkeypatch, meta, allowed):
+    _stub_thought_and_guard(monkeypatch)
+    brain = _Brain()
+    await assemble_chat_context_messages(
+        user_text="你好", ctx={"source": "qq_gateway", "channel_meta": meta},
+        hooks=_hooks(brain=brain), conversation_session_id="qq", memory_session_id="qq",
+    )
+    assert brain.last_build_kwargs["include_owner_tasks"] is allowed

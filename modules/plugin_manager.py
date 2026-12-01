@@ -512,6 +512,15 @@ class PluginManager:
 
         self._report_load_health()
         self._log_plugin_security_summary()
+        self._sync_extension_bus()
+
+    def _sync_extension_bus(self) -> None:
+        bus = getattr(self, "extension_bus", None)
+        if bus is not None and hasattr(bus, "sync_from_plugin_manager"):
+            try:
+                bus.sync_from_plugin_manager()
+            except Exception:
+                pass
 
     def _plugin_scan_roots(self) -> List[str]:
         roots = []
@@ -1995,6 +2004,7 @@ class PluginManager:
             return False
 
         self._map_plugin(trigger, plugin)
+        self._sync_extension_bus()
 
         return True
 
@@ -2012,6 +2022,7 @@ class PluginManager:
             return False
 
         self._unmap_plugin(trigger, plugin)
+        self._sync_extension_bus()
 
         return True
 
@@ -2316,6 +2327,7 @@ class PluginManager:
 
             self._map_plugin(trigger, inst)
 
+        self._sync_extension_bus()
         _safe_print(
             f"✅ 插件映射已重建: react={len(self.react_map)}, delegate={len(self.delegate_map)}, direct={len(self.direct_map)}, observe={len(self.observe_map)}"
         )

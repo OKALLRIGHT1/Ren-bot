@@ -63,3 +63,22 @@ def test_settings_dialog_clamp_accounts_for_window_frame(monkeypatch):
     dialog.ensure_on_screen()
 
     assert moves[-1] == (8, 38)
+
+
+def test_llm_page_fits_default_width_without_horizontal_clipping():
+    from modules.gui.settings_pages.llm_page import LlmSettingsPage
+
+    app = _app()
+    page = LlmSettingsPage()
+    page.resize(780, 560)
+    page.show()
+    app.processEvents()
+
+    scroll = page.findChild(QtWidgets.QScrollArea)
+    assert scroll is not None
+    viewport_w = scroll.viewport().width()
+    body = scroll.widget()
+    assert body is not None
+    assert body.minimumSizeHint().width() <= viewport_w
+    assert body.width() <= viewport_w + 2
+    assert not scroll.horizontalScrollBar().isVisible()

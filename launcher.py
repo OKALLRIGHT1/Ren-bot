@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import setup_env
+from core.process_lifecycle import background_python
 
 CONDA_ENV = setup_env.CONDA_ENV
 
@@ -133,11 +134,11 @@ def _candidate_commands() -> list[list[str]]:
 
     def add_python(python_exe: str) -> None:
         exe = Path(python_exe)
+        add([background_python(str(exe)), str(APP_ENTRY)])
         if os.name == "nt":
             pythonw = exe.with_name("pythonw.exe")
             if pythonw.is_file():
                 add([str(pythonw), str(APP_ENTRY)])
-        add([str(exe), str(APP_ENTRY)])
 
     ready = setup_env.ready_python(ROOT)
     if ready:
@@ -167,9 +168,9 @@ def _candidate_commands() -> list[list[str]]:
         if conda_exe:
             add([conda_exe, "run", "-n", CONDA_ENV, "python", str(APP_ENTRY)])
 
-    py_exe = shutil.which("pythonw") or shutil.which("python")
+    py_exe = shutil.which("python") or shutil.which("pythonw")
     if py_exe:
-        add([py_exe, str(APP_ENTRY)])
+        add_python(py_exe)
 
     return commands
 

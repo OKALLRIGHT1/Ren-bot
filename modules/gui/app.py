@@ -60,7 +60,7 @@ except ImportError:
         return {}
 
     def update_runtime_settings(*_args, **_kwargs):
-        return {}
+        raise RuntimeError("运行时设置存储不可用")
 
 # 引入配置
 try:
@@ -1031,6 +1031,7 @@ class QtChatTrayApp(QtCore.QObject):
         menu.addSeparator()
         menu.addAction("语音").triggered.connect(self._on_asr_clicked)
         menu.addAction("QQ").triggered.connect(self._on_qq_clicked)
+        menu.addAction("🌐 打开 Web 控制台").triggered.connect(self._on_open_webui_clicked)
         if is_developer_mode():
             menu.addSeparator()
             dev_menu = menu.addMenu("开发者")
@@ -1059,8 +1060,16 @@ class QtChatTrayApp(QtCore.QObject):
         if not hasattr(config, "TTS_ENABLED"):
             config.TTS_ENABLED = True
 
-        config.TTS_ENABLED = not bool(config.TTS_ENABLED)
-        enabled = bool(config.TTS_ENABLED)
+        enabled = not bool(config.TTS_ENABLED)
+        try:
+            if self.on_tts_toggle_callback:
+                self.on_tts_toggle_callback(enabled)
+            else:
+                update_runtime_settings({"tts_enabled": enabled})
+        except (OSError, RuntimeError) as exc:
+            self.append("system", f"语音设置保存失败：{exc}")
+            return
+        config.TTS_ENABLED = enabled
 
         if enabled:
             self._btn_tts.setText("🔊")
@@ -1071,11 +1080,7 @@ class QtChatTrayApp(QtCore.QObject):
             self._btn_tts.setToolTip("语音播报 (当前: 关闭)")
             self.append("system", "🔈 已关闭语音播报。")
 
-        # 通知后端切换 Presenter 的 TTS 状态
         self._refresh_companion_summary()
-
-        if self.on_tts_toggle_callback:
-            self.on_tts_toggle_callback(enabled)
 
     # 🟢 新增：语音监听切换逻辑 (将此函数粘贴到 _toggle_dnd 函数的上方或下方)
     def _toggle_voice(self):
@@ -1430,14 +1435,15 @@ class QtChatTrayApp(QtCore.QObject):
         enabled = not bool(config.DND_MODE)
         app = getattr(self, "app", None)
         setter = getattr(app, "set_dnd_mode", None)
-        if callable(setter):
-            setter(enabled)
-        else:
-            config.DND_MODE = enabled
-            try:
+        try:
+            if callable(setter):
+                setter(enabled)
+            else:
                 update_runtime_settings({"dnd_mode": enabled})
-            except Exception:
-                pass
+                config.DND_MODE = enabled
+        except (OSError, RuntimeError) as exc:
+            self.append("system", f"免打扰设置保存失败：{exc}")
+            return
 
         # 更新 UI 和提示
         if config.DND_MODE:
@@ -1887,6 +1893,20 @@ class QtChatTrayApp(QtCore.QObject):
             "[CMD: llm_monitor | summary ||| 50]",
             "[MONITOR] 查看最近模型调用摘要",
         )
+
+    def _on_open_webui_clicked(self):
+        import webbrowser
+        try:
+            import config as _cfg
+            port = int(getattr(_cfg, "GUI_HTTP_PORT", 8097) or 8097)
+        except Exception:
+            port = 8097
+        url = f"http://127.0.0.1:{port}/webui/"
+        try:
+            webbrowser.open(url)
+            self.append("system", f"🌐 已在浏览器打开 Web 控制台：{url}")
+        except Exception as exc:
+            self.append("system", f"打开 Web 控制台失败：{exc}（可手动访问 {url}）")
 
     def _sync_mode_status_buttons(self):
         try:
@@ -2364,12 +2384,17 @@ class QtChatTrayApp(QtCore.QObject):
         tts_action.triggered.connect(self._toggle_tts)
         menu.addSeparator()
         menu.addAction("运行健康").triggered.connect(self._on_runtime_health_clicked)
+        menu.addAction("🌐 打开 Web 控制台").triggered.connect(self._on_open_webui_clicked)
         if is_developer_mode():
             menu.addAction("控制台").triggered.connect(self._on_console_clicked)
         menu.addSeparator()
         if self.on_restart_callback:
-            menu.addAction("重启程序").triggered.connect(self._handle_restart)
-        menu.addAction("退出").triggered.connect(self._quit)
+            menu.addAction("重启程序").triggered.connect(
+                lambda _checked=False: QtCore.QTimer.singleShot(0, self._handle_restart)
+            )
+        menu.addAction("退出").triggered.connect(
+            lambda _checked=False: QtCore.QTimer.singleShot(0, self._quit)
+        )
 
     def _on_tray_activated(self, reason):
         if reason in {
@@ -2379,23 +2404,34 @@ class QtChatTrayApp(QtCore.QObject):
             self._toggle_ball_from_tray()
 
     def _handle_restart(self):
-        reply = QtWidgets.QMessageBox.question(
-            None,
-            "重启确认",
-            "确定要重启 Live2D-Suzu 吗？\n可能会中断当前的对话。",
+        dlg = QtWidgets.QMessageBox(None)
+        dlg.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        dlg.setWindowTitle("重启确认")
+        dlg.setText("确定要重启 Live2D-Suzu 吗？")
+        dlg.setInformativeText("重启期间会短暂中断当前对话，外部服务（如 NapCat/Ollama）将保持运行。")
+        dlg.setStandardButtons(
             QtWidgets.QMessageBox.StandardButton.Yes
-            | QtWidgets.QMessageBox.StandardButton.No,
+            | QtWidgets.QMessageBox.StandardButton.No
         )
+        dlg.setDefaultButton(QtWidgets.QMessageBox.StandardButton.Yes)
+        dlg.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        reply = dlg.exec()
         if reply == QtWidgets.QMessageBox.StandardButton.Yes:
             if self.on_restart_callback:
-                box = QtWidgets.QProgressDialog("正在重启，请稍候…", "", 0, 0, None)
-                box.setWindowTitle("重启")
+                box = QtWidgets.QProgressDialog("正在保存状态并重启，请稍候…", "", 0, 0, None)
+                box.setWindowTitle("正在重启")
                 box.setCancelButton(None)
-                box.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
+                box.setWindowModality(QtCore.Qt.WindowModality.NonModal)
+                box.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
                 box.setMinimumDuration(0)
                 box.show()
+                box.raise_()
+                self._restart_progress_box = box
                 QtWidgets.QApplication.processEvents()
-                self.on_restart_callback()
+                QtCore.QTimer.singleShot(60, self.on_restart_callback)
 
     def request_quit(self):
         """从工作线程请求退出。"""
@@ -2403,10 +2439,46 @@ class QtChatTrayApp(QtCore.QObject):
 
     def _quit(self):
         self._stop_global_listeners()
-        self._tray.hide()
+        for timer_name in ("_work_session_timer", "_runtime_health_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        for dlg_name in (
+            "_restart_progress_box",
+            "_settings_dialog",
+            "_knowledge_dialog",
+            "_status_screen_dialog",
+            "_plugin_dialog",
+            "_memory_dialog",
+            "_console_dialog",
+            "_runtime_health_dialog",
+            "_expression_library_dialog",
+            "_meme_dialog",
+        ):
+            dlg = getattr(self, dlg_name, None)
+            if dlg is not None:
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+        try:
+            if getattr(self, "_win", None) is not None:
+                self._win.hide()
+                self._win.close()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_tray", None) is not None:
+                self._tray.hide()
+        except Exception:
+            pass
         if self.on_quit_callback:
             self.on_quit_callback()
         self._app.quit()
+        QtCore.QTimer.singleShot(0, self._app.quit)
 
     def _enable_drag(self, widget):
         interactive_types = (
