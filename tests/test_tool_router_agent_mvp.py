@@ -190,7 +190,7 @@ def test_router_uses_workspace_read_capability_when_available():
 
 def test_router_uses_mcp_domain_capability_when_available():
     plugin = McpToolsPlugin()
-    plugin.settings = {"servers": [{"name": "demo", "enabled": False}]}
+    plugin.settings = {"servers": [{"name": "demo", "enabled": True}]}
     route = ToolRouter(
         react_map={},
         direct_map={},

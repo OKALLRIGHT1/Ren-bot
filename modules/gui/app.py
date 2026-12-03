@@ -144,7 +144,7 @@ class _Bridge(QtCore.QObject):
     sig_set_tts = QtCore.Signal(bool)
     sig_toggle_gui = QtCore.Signal()
     sig_send_text = QtCore.Signal(str)
-    sig_sedentary_popup = QtCore.Signal(str, int, str, object)
+    sig_sedentary_popup = QtCore.Signal(str, int, str, object, str)
     sig_action_confirm = QtCore.Signal(str, str, object)
     sig_refresh_work_session = QtCore.Signal()
     sig_ptt_start = QtCore.Signal()
@@ -2012,6 +2012,7 @@ class QtChatTrayApp(QtCore.QObject):
         active_minutes: int,
         image_path: str = "",
         on_result: Optional[Callable[[str], None]] = None,
+        role_message: str = "",
     ):
         self._emit_bridge_signal(
             "sig_sedentary_popup",
@@ -2019,6 +2020,7 @@ class QtChatTrayApp(QtCore.QObject):
             int(active_minutes or 0),
             str(image_path or ""),
             on_result,
+            role_message,
         )
 
     def request_action_confirm(self, title: str, summary: str) -> bool:
@@ -2087,9 +2089,9 @@ class QtChatTrayApp(QtCore.QObject):
             except Exception:
                 pass
 
-    @QtCore.Slot(str, int, str, object)
+    @QtCore.Slot(str, int, str, object, str)
     def _show_sedentary_popup_ui(
-        self, app_name: str, active_minutes: int, image_path: str, on_result: object
+        self, app_name: str, active_minutes: int, image_path: str, on_result: object, role_message: str = ""
     ):
         try:
             import config
@@ -2099,6 +2101,7 @@ class QtChatTrayApp(QtCore.QObject):
                 app_name=app_name,
                 active_minutes=active_minutes,
                 image_path_override=image_path,
+                role_message=role_message,
             )
             result = show_sedentary_popup_dialog(self._win, options)
         except Exception as exc:

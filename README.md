@@ -97,6 +97,20 @@ Ren-bot 采用前后端解耦架构，只需三步即可开启完整体验：
 
 ---
 
+## 🌐 Web 控制台（Companion Control Center）
+
+启动后可从 Qt 托盘/设置的「Web 控制台」进入（默认 `http://127.0.0.1:8097/webui/`），由主程序单进程托管 `webui/dist` 构建产物，无需单独起第二个服务：
+
+- **5 套主题与角色徽章**：内置 **晴空水波（高松灯清新浅色默认）**、樱雾浅昼、午夜极光、暗夜玫瑰、赛博翠影 5 套主题，自动读取当前角色/服装配置的圆形徽章并联动纸质手账书桌；
+- **陪伴与手账**：包含「角色日记本（物理纸质手账）」、「陪伴首页（实时心情、今日小日常与快捷控制）」、「主动陪伴与心跳（自动同步 QQ 网关唯一 Master QQ 与夜间勿扰）」；
+- **信息查询中心**：独立侧栏页面，支持配置默认天气城市（同步驱动角色每日小日常天气）与各信息源 Token，一键查询实况/7日天气、今日新番、节假日、参考汇率、早报/科技资讯/B 站热搜、一言与农历，并支持自定义接口与文档草稿解析；
+- **系统与观测**：集成模型与 5 槽位路由、插件管理、角色与外部托管服务（Ollama / GPT-SoVITS / NapCat）、Token 用量与 KV Cache 成本统计、请求流/后端日志与远程令牌鉴权；
+- **可选扩展入口**：多游戏抽卡分析中心等可选能力随外部插件安装与启停自动显示。
+
+首次部署或更新前端源码后，在 `webui` 目录执行 `npm install` 和 `npm run build`，然后刷新 `/webui/` 即可。
+
+默认聊天流程、工具调用、智能记忆 2.0 与自主心跳详见 [V2 系统总览](docs/architecture/V2_SYSTEM_OVERVIEW_AND_RESUME.md)。
+
 ## 💻 平台与运行模式支持矩阵
 
 | 运行特性 | Windows 桌面完整模式 | Linux / macOS 无头服务器模式 |
@@ -324,6 +338,7 @@ Live2D-Suzu/
 │   └── asr/             # 语音捕获、Qwen3 / Sherpa-ONNX 语音识别
 ├── services/            # 对话主链路、模型调度、意图解析与回复输出
 ├── integrations/        # 外部通信网关（NapCat QQ、GUI HTTP/WebSocket 接口）
+├── webui/               # Companion Control Center Web 控制台（React + TypeScript + Vite）
 ├── plugins/             # 随主程序发布的核心插件；可选插件见 Ren-bot-plugin
 ├── assets/              # 图标、角色头像与全局静态资源
 ├── data/                # 用户配置、角色数据（characters.json）与运行状态

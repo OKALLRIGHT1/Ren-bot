@@ -73,7 +73,7 @@ def test_concurrent_qt_http_and_core_save(settings_file, monkeypatch):
 
     assert json.loads(settings_file.read_text("utf-8")) == {
         "old": True, "gui_access_token": "test-token", "dnd_mode": True,
-        "sedentary_reminder_minutes": 35, "sedentary_break_minutes": 17,
+        "sedentary_reminder_minutes": 35, "sedentary_break_minutes": 17, "activity_config_revision": 2,
     }
 
 
@@ -150,3 +150,22 @@ for _ in range(10):
                 process.kill()
                 process.wait()
     assert store.load_runtime_settings()["count"] == 30
+
+@pytest.mark.asyncio
+async def test_http_patch_applies_only_the_saved_domain(settings_file, monkeypatch):
+    from tests.test_sedentary_runtime_settings import _make_app, FakeGuiWs
+
+    app = _make_app(settings_file.parent)
+    app.runtime_settings_path = settings_file
+    app.gui_ws_server = FakeGuiWs()
+    app.chat_gateway_server = Mock()
+    monkeypatch.setattr(app, "_apply_sedentary_settings", Mock())
+    monkeypatch.setattr(app, "_sync_live2d_activity_settings", Mock())
+    store.update_runtime_settings({"napcat_access_token": "fixture", "napcat_enabled": True})
+    async with http_client(settings_file, app) as client:
+        response = await client.post("/gui/settings/runtime", json={"sedentary_break_minutes": 6})
+        assert response.status == 200
+    assert app.get_activity_client_config()["sedentary_break_minutes"] == 6
+    assert app.gui_ws_server.capability_emitted == [
+        ("activity.config.v1", {"type": "activity_config_changed", "revision": 1})]
+    app.chat_gateway_server.stop.assert_not_called()

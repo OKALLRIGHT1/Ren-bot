@@ -178,6 +178,7 @@ class GatewaySender:
         rng: Optional[random.Random] = None,
     ):
         self._chat_gateway_getter = chat_gateway_getter
+        self._image_cleanup_tasks = set()
         self.logger = logger
         self.prepare_reply_for_output = prepare_reply_for_output
         self.strip_emo_tags = strip_emo_tags
@@ -209,6 +210,11 @@ class GatewaySender:
                 os.remove(file_path)
         except Exception:
             pass
+
+    def schedule_image_cleanup(self, path: str) -> None:
+        task = asyncio.create_task(self.cleanup_image_file(path))
+        self._image_cleanup_tasks.add(task)
+        task.add_done_callback(self._image_cleanup_tasks.discard)
 
     async def cleanup_image_file(self, path: str, delay_sec: float = 45.0):
         file_path = str(path or "").strip()
@@ -558,7 +564,7 @@ class GatewaySender:
             return False
         finally:
             if staged_path:
-                asyncio.create_task(self.cleanup_image_file(staged_path))
+                self.schedule_image_cleanup(staged_path)
 
     async def send_reply(
         self,

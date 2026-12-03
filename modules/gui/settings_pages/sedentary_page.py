@@ -1,6 +1,5 @@
 import os
 
-import config
 from PySide6 import QtCore, QtWidgets
 
 from modules.gui.sedentary_popup import (
@@ -8,37 +7,9 @@ from modules.gui.sedentary_popup import (
     show_sedentary_popup_dialog,
 )
 
-try:
-    from modules.runtime_settings import load_runtime_settings, update_runtime_settings
-except Exception:
-
-    def load_runtime_settings():
-        return {}
-
-    def update_runtime_settings(patch):
-        raise RuntimeError("运行时设置存储不可用")
-
-
-try:
-    from config import (
-        SEDENTARY_REMINDER_MINUTES,
-        SEDENTARY_REMINDER_COOLDOWN_MINUTES,
-        SEDENTARY_POPUP_ENABLED,
-        SEDENTARY_POPUP_TITLE,
-        SEDENTARY_POPUP_MESSAGE,
-        SEDENTARY_POPUP_IMAGE_PATH,
-        SEDENTARY_POPUP_SNOOZE_MINUTES,
-        SEDENTARY_POPUP_AUTO_CLOSE_SECONDS,
-    )
-except ImportError:
-    SEDENTARY_REMINDER_MINUTES = 60
-    SEDENTARY_REMINDER_COOLDOWN_MINUTES = 30
-    SEDENTARY_POPUP_ENABLED = True
-    SEDENTARY_POPUP_TITLE = "该起来活动一下了"
-    SEDENTARY_POPUP_MESSAGE = "你已经连续使用 {app_name} {active_minutes} 分钟。"
-    SEDENTARY_POPUP_IMAGE_PATH = ""
-    SEDENTARY_POPUP_SNOOZE_MINUTES = 10
-    SEDENTARY_POPUP_AUTO_CLOSE_SECONDS = 20
+from config import SEDENTARY_POPUP_MESSAGE, SEDENTARY_POPUP_TITLE
+from modules.external_settings import normalize_sedentary
+from modules.runtime_settings import load_runtime_settings, update_runtime_settings
 
 
 def select_sedentary_preview_image_path(main_app, app_name: str, active_minutes: int) -> str:
@@ -56,58 +27,7 @@ def select_sedentary_preview_image_path(main_app, app_name: str, active_minutes:
 
 
 def load_sedentary_settings_state() -> dict:
-    runtime = load_runtime_settings()
-    return {
-        "sedentary_reminder_minutes": int(
-            runtime.get("sedentary_reminder_minutes", SEDENTARY_REMINDER_MINUTES)
-            or SEDENTARY_REMINDER_MINUTES
-        ),
-        "sedentary_break_minutes": int(
-            runtime.get(
-                "sedentary_break_minutes",
-                getattr(config, "SEDENTARY_BREAK_MINUTES", 5),
-            )
-            or 5
-        ),
-        "sedentary_cooldown_minutes": int(
-            runtime.get(
-                "sedentary_cooldown_minutes",
-                SEDENTARY_REMINDER_COOLDOWN_MINUTES,
-            )
-            or SEDENTARY_REMINDER_COOLDOWN_MINUTES
-        ),
-        "sedentary_popup_enabled": bool(
-            runtime.get("sedentary_popup_enabled", SEDENTARY_POPUP_ENABLED)
-        ),
-        "sedentary_status_visible": bool(
-            runtime.get("sedentary_status_visible", True)
-        ),
-        "sedentary_popup_title": str(
-            runtime.get("sedentary_popup_title", SEDENTARY_POPUP_TITLE)
-            or SEDENTARY_POPUP_TITLE
-        ),
-        "sedentary_popup_message": str(
-            runtime.get("sedentary_popup_message", SEDENTARY_POPUP_MESSAGE)
-            or SEDENTARY_POPUP_MESSAGE
-        ),
-        "sedentary_popup_image_path": str(
-            runtime.get("sedentary_popup_image_path", SEDENTARY_POPUP_IMAGE_PATH) or ""
-        ),
-        "sedentary_popup_snooze_minutes": int(
-            runtime.get(
-                "sedentary_popup_snooze_minutes",
-                SEDENTARY_POPUP_SNOOZE_MINUTES,
-            )
-            or SEDENTARY_POPUP_SNOOZE_MINUTES
-        ),
-        "sedentary_popup_auto_close_seconds": int(
-            runtime.get(
-                "sedentary_popup_auto_close_seconds",
-                SEDENTARY_POPUP_AUTO_CLOSE_SECONDS,
-            )
-            or SEDENTARY_POPUP_AUTO_CLOSE_SECONDS
-        ),
-    }
+    return normalize_sedentary(load_runtime_settings())
 
 
 class SedentarySettingsPage(QtWidgets.QWidget):

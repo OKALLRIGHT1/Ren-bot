@@ -261,6 +261,15 @@ def chat_route_has_vision(
     return bool(vision_capable_chat_model_ids(catalog=catalog, router=router))
 
 
+def multimodal_chat_chain(catalog=None, router=None) -> List[str]:
+    """Only explicitly vision-capable candidates may receive a screenshot."""
+    primary = vision_capable_chat_model_ids(catalog=catalog, router=router)
+    fallback = resolve_router_model_ids(
+        "vision", catalog=catalog, router=router, required_purpose="vision", allow_untagged=False
+    )
+    return list(dict.fromkeys([*primary, *fallback]))
+
+
 def image_data_url(image_base64: str) -> str:
     raw = str(image_base64 or "").strip()
     if not raw:

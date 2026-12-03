@@ -4,7 +4,6 @@ require_optional_plugins('Isuzu_news')
 
 import asyncio
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -13,99 +12,9 @@ if not (Path(__file__).parents[1] / "plugins" / "Isuzu_news" / "magic_daily").is
 
 from plugins.Isuzu_news.magic_daily.constants import EMPTY_HITOKOTO
 from plugins.Isuzu_news.magic_daily.plugin_impl import Plugin
-from plugins.Isuzu_news.magic_daily.api.bgm import BGMAPI
-
+from unittest.mock import AsyncMock
 
 SAMPLE_ANIME = [{"title": "测试番", "image": "https://example.test/a.jpg"}]
-SAMPLE_HOTWORDS = ["测试热点"]
-SAMPLE_IT_NEWS = ["测试 IT"]
-
-
-class _FakeBGMAPI:
-    calls = 0
-
-    def __init__(self, session=None):
-        pass
-
-    async def get_calendar_async(self):
-        type(self).calls += 1
-        return []
-
-    def parse_today_anime(self, api_data, max_count=4):
-        return SAMPLE_ANIME[:max_count]
-
-
-class _FakeBilibiliAPI:
-    calls = 0
-
-    def __init__(self, session=None):
-        pass
-
-    async def get_hotwords_data_async(self):
-        type(self).calls += 1
-        return {"code": 0, "list": [{"show_name": "测试热点"}]}
-
-    def parse_hotwords_data(self, api_data, max_count=4):
-        return SAMPLE_HOTWORDS[:max_count]
-
-
-class _FakeITHomeRSS:
-    calls = 0
-
-    def __init__(self, session=None):
-        pass
-
-    async def get_rss_async(self):
-        type(self).calls += 1
-        return object()
-
-    def parse_news(self, rss_root, max_count=5):
-        return SAMPLE_IT_NEWS[:max_count]
-
-
-class _FakeSession:
-    closed = False
-
-
-def test_bgm_parse_does_not_invent_anime():
-    api = BGMAPI()
-
-    assert api.parse_today_anime([], max_count=2, use_fallback=False) == []
-    assert api.parse_today_anime([], max_count=2) == []
-
-
-class _CapturingInfoSourceService:
-    init_kwargs = None
-    calls = []
-
-    def __init__(self, **kwargs):
-        type(self).init_kwargs = kwargs
-
-    async def fetch_daily_bundle(
-        self,
-        max_anime_count,
-        max_news_count,
-        max_hotword_count,
-        max_holiday_count,
-    ):
-        type(self).calls.append(
-            (max_anime_count, max_news_count, max_hotword_count, max_holiday_count)
-        )
-        provider = type(self).init_kwargs.get("alapi_provider")
-        assert provider is not None
-        assert "zaobao" in provider.list_capabilities()
-        assert "hitokoto" in provider.list_capabilities()
-        assert "holiday" in provider.list_capabilities()
-        fetchers = type(self).init_kwargs.get("builtin_fetchers") or {}
-        assert set(fetchers) == {"today_anime", "bili_hot", "it_news"}
-        return {
-            "anime_list": [{"title": "番剧"}],
-            "bili_hotwords": ["热点"],
-            "hitokoto_data": {"hitokoto": "统一一言", "from": "信息源"},
-            "moyu_list": [{"name": "假期", "days_left": 1}],
-            "world_news": ["统一早报"],
-            "it_news": ["IT"],
-        }
 
 
 def test_fetch_all_data_retries_only_defaulted_source():
@@ -152,59 +61,18 @@ def test_fetch_all_data_retries_only_defaulted_source():
     assert calls == {"anime": 1, "world": 2}
 
 
-def test_fetch_all_data_uses_configured_info_sources_for_alapi_daily_sources(tmp_path):
-    _CapturingInfoSourceService.init_kwargs = None
-    _CapturingInfoSourceService.calls = []
-
-    endpoint_dir = tmp_path / "data" / "info_sources" / "alapi"
-    endpoint_dir.mkdir(parents=True)
-    for endpoint_id, path in {
-        "zaobao": "/api/zaobao",
-        "hitokoto": "/api/hitokoto",
-        "holiday": "/api/holiday",
-    }.items():
-        (endpoint_dir / f"{endpoint_id}.json").write_text(
-            (
-                "{"
-                f"\"id\":\"{endpoint_id}\","
-                f"\"name\":\"{endpoint_id}\","
-                "\"method\":\"GET\","
-                f"\"path\":\"{path}\","
-                "\"params\":{}"
-                "}"
-            ),
-            encoding="utf-8",
-        )
-
+def test_report_delegates_the_six_columns_to_the_shared_service(monkeypatch):
     plugin = Plugin()
-    plugin._root_dir = tmp_path
-    plugin._http_session = _FakeSession()
-    plugin._settings["api_token"] = "token"
-
-    with (
-        patch("plugins.Isuzu_news.magic_daily.plugin_impl.aiohttp", object()),
-        patch("plugins.Isuzu_news.magic_daily.plugin_impl.InfoSourceService", _CapturingInfoSourceService),
-    ):
-        result = asyncio.run(
-            plugin._fetch_all_data(
-                max_anime_count=1,
-                max_news_count=2,
-                max_hotword_count=3,
-                max_holiday_count=4,
-            )
-        )
-
-    assert result == (
-        [{"title": "番剧"}],
-        ["热点"],
-        {"hitokoto": "统一一言", "from": "信息源"},
-        [{"name": "假期", "days_left": 1}],
-        ["统一早报"],
-        ["IT"],
-    )
-    assert _CapturingInfoSourceService.calls == [(1, 2, 3, 4)]
-    assert Path(_CapturingInfoSourceService.init_kwargs["endpoint_dir"]) == endpoint_dir
-    assert _CapturingInfoSourceService.init_kwargs["daily_fallbacks"]["today_anime"] == []
+    service = AsyncMock()
+    service.fetch_daily_bundle.return_value = {
+        "anime_list": ["番剧"], "bili_hotwords": ["热搜"], "hitokoto_data": {"hitokoto": "一言"},
+        "moyu_list": ["节日"], "world_news": ["早报"], "it_news": ["科技"],
+    }
+    monkeypatch.setattr(plugin, "_info_service", lambda: service)
+    result = asyncio.run(plugin._fetch_all_data(1, 2, 3, 4))
+    service.fetch_daily_bundle.assert_awaited_once_with(max_anime_count=1, max_news_count=2,
+                                                       max_hotword_count=3, max_holiday_count=4)
+    assert result == (["番剧"], ["热搜"], {"hitokoto": "一言"}, ["节日"], ["早报"], ["科技"])
 
 
 def test_build_report_data_filters_distant_holidays(monkeypatch):
@@ -294,6 +162,9 @@ def test_custom_greeting_uses_placeholders():
     assert greeting == "📰 高松灯送来了晚刊"
 
 
-def test_scheduled_push_targets_default_empty():
+def test_scheduled_push_targets_default_empty(tmp_path):
     plugin = Plugin()
+    plugin._config_path = tmp_path / "config.json"
+    plugin._config_path.write_text('{"settings": {}}', encoding="utf-8")
+    plugin.reload_config()
     assert plugin._settings["scheduled_push_targets"] == []

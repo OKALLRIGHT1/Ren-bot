@@ -311,3 +311,52 @@ def test_publish_gui_activity_endpoint_syncs_enhanced_and_creates_backend_launch
     assert "backend_root" in launch_data
     assert "python_executable" in launch_data
 
+
+
+def test_sedentary_service_notifies_once_and_leaves_qq_connected(tmp_path):
+    from unittest.mock import Mock
+    from services.gui_api.sedentary_service import SedentaryGuiService
+
+    app = _make_app(tmp_path)
+    app.gui_ws_server = FakeGuiWs()
+    app.chat_gateway_server = Mock()
+    app._sync_live2d_activity_settings = Mock()
+    app._apply_sedentary_settings = Mock()
+    app._save_runtime_settings({"activity_config_revision": 2, "sedentary_reminder_minutes": 60,
+                                "napcat_enabled": True, "napcat_access_token": "test"})
+    service = SedentaryGuiService(update_runtime=app._save_runtime_settings,
+                                  apply_settings=app.apply_saved_external_settings)
+    for _ in range(2):
+        result = service.save_settings({"sedentary_reminder_minutes": 45})
+        assert result["ok"] and result["data"]["applied"]
+    assert app.get_activity_client_config()["revision"] == 3
+    assert app.get_activity_client_config()["sedentary_reminder_minutes"] == 45
+    assert app.gui_ws_server.capability_emitted == [
+        ("activity.config.v1", {"type": "activity_config_changed", "revision": 3})
+    ]
+    app.chat_gateway_server.stop.assert_not_called()
+
+def test_failed_qq_application_can_retry_the_same_saved_values(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from services.gui_api.qq_gateway_service import QqGatewayGuiService
+
+    app = _make_app(tmp_path)
+    app._save_runtime_settings({"napcat_access_token": "fixture"})
+    app.chat_gateway = Mock()
+    app.loop = Mock()
+    app._napcat_watchdog_task = object()
+    app._report_qq_gateway_health = Mock()
+    server = Mock()
+    server.start.side_effect = [OSError("fixture bind failure"), None]
+    monkeypatch.setattr(application_module, "NapCatWebhookServer", Mock(return_value=server))
+    monkeypatch.setattr(application_module, "NapCatOneBotAdapter", Mock())
+    monkeypatch.setattr(application_module, "_pick_bindable_port", Mock(return_value=0))
+    monkeypatch.setattr(application_module, "_sync_napcat_reverse_ws", Mock(return_value=False))
+    service = QqGatewayGuiService(update_runtime=app._save_runtime_settings,
+                                  apply_settings=app.apply_saved_external_settings)
+    failed = service.save_settings({"napcat_enabled": True})
+    assert not failed["ok"] and failed["data"]["saved"] and not failed["data"]["applied"]
+    for _ in range(2):
+        saved = service.save_settings({"napcat_enabled": True})
+        assert saved["ok"] and saved["data"]["applied"]
+    assert server.start.call_count == 2

@@ -243,12 +243,15 @@ async def test_vision_separate_generation_attaches_image_when_chat_has_vision(
         lambda **_kwargs: True,
     )
 
+    monkeypatch.setattr("modules.model_catalog.multimodal_chat_chain", lambda: ["vision-a", "vision-b"])
+
     async def fake_analyze_image(*_args, **_kwargs):
         raise AssertionError("chat-with-vision should skip analyze_image")
 
     def fake_chat_with_ai(messages, *args, **kwargs):
         captured["messages"] = messages
         captured["task_type"] = kwargs.get("task_type")
+        assert kwargs["model_keys_override"] == ["vision-a", "vision-b"]
         return "<emo=neutral>屏幕上还在写代码。"
 
     result = await _service().run_vision_separate_generation(

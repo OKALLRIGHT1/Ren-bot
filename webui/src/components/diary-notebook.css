@@ -82,6 +82,38 @@
 }
 
 /* ==================== Theme Study Desk Lighting + Paper Tint ==================== */
+/* Tomori Aquarium: sunlit pale birch & sky-aqua desk + crisp warm cream paper */
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="tomori"] {
+  --nb-desk-bg: #dbeaf4;
+  --nb-desk-photo-opacity: 0.22;
+  --nb-desk-photo-filter: saturate(0.26) brightness(1.48) contrast(0.95);
+  --nb-desk-tint: rgba(119, 187, 221, 0.18);
+  --nb-lamp-beam: rgba(255, 253, 246, 0.74);
+  --nb-lamp-ambient: rgba(119, 187, 221, 0.16);
+
+  --nb-paper-l-top: #fcfaf5;
+  --nb-paper-l-mid: #f7f3ea;
+  --nb-paper-l-bot: #f0eadf;
+  --nb-paper-r-top: #faf7f0;
+  --nb-paper-r-bot: #eee7db;
+  --nb-paper-warm-veil: transparent;
+
+  --nb-ink: #1e3142;
+  --nb-ink-soft: #435c70;
+  --nb-ink-faint: #758da1;
+  --nb-title: #2f75a0;
+  --nb-line-soft: rgba(94, 162, 198, 0.28);
+  --nb-margin-red: rgba(212, 114, 122, 0.38);
+  --nb-card-hover-border: rgba(70, 153, 206, 0.42);
+  --nb-tag-bg: rgba(70, 153, 206, 0.10);
+  --nb-tag-fg: #2f75a0;
+  --nb-tag-border: rgba(70, 153, 206, 0.24);
+  --nb-ink-btn-bg: rgba(70, 153, 206, 0.10);
+  --nb-ink-btn-fg: #2f75a0;
+  --nb-ink-btn-border: rgba(70, 153, 206, 0.26);
+  --nb-ink-btn-primary-bg: #4699ce;
+}
+
 /* Sakura Daylight: sunlit sakura-wood desk + bright ivory-blush paper */
 .maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="sakura"] {
   --nb-desk-bg: #e7d5e0;
@@ -246,6 +278,11 @@
   background:
     radial-gradient(ellipse 92% 76% at 50% 45%, transparent 32%, rgba(0, 0, 0, 0.28) 100%),
     linear-gradient(90deg, rgba(0, 0, 0, 0.16), transparent 16%, transparent 84%, rgba(0, 0, 0, 0.16));
+}
+
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="tomori"] .maigo-desk-shade {
+  background:
+    radial-gradient(ellipse 92% 76% at 50% 45%, transparent 48%, rgba(74, 124, 160, 0.14) 100%);
 }
 
 .maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="sakura"] .maigo-desk-shade {
@@ -448,6 +485,12 @@
     0 26px 56px rgba(10, 5, 0, 0.42),
     0 6px 16px rgba(10, 5, 0, 0.24);
   margin-bottom: 0.7rem;
+}
+
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="tomori"] .maigo-notebook {
+  box-shadow:
+    0 22px 46px rgba(56, 108, 146, 0.18),
+    0 6px 14px rgba(56, 108, 146, 0.10);
 }
 
 .maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="sakura"] .maigo-notebook {
@@ -1161,6 +1204,10 @@
   letter-spacing: 0.12em;
   color: rgba(255, 244, 224, 0.68);
   flex-shrink: 0;
+}
+
+.maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="tomori"] .maigo-foot {
+  color: rgba(62, 92, 116, 0.76);
 }
 
 .maigo-diary-desk[data-desk-mode="theme"][data-ui-theme="sakura"] .maigo-foot {

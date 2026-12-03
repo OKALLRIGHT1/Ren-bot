@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from modules.motion_names import normalize_motion_name, is_generic_motion_group, iter_motion_groups
 import asyncio
 import hashlib
 import hmac
@@ -585,63 +586,19 @@ class GuiHttpServer:
             write_root=Path(root) / "knowledge_docs",
         )
 
+    def _saved_settings_applier(self):
+        apply = getattr(self.app_ref, "apply_saved_external_settings", None)
+        return apply or getattr(self.app_ref, "apply_external_settings", None)
+
     def _sedentary_gui_service(self):
         from modules.runtime_settings import load_runtime_settings, update_runtime_settings
         from services.gui_api.sedentary_service import SedentaryGuiService
 
-        apply_settings = None
-        app = self.app_ref
-        if app is not None and hasattr(app, "apply_external_settings"):
-            apply_settings = app.apply_external_settings
-        defaults = None
-        try:
-            import config as runtime_config
-
-            defaults = {
-                "sedentary_reminder_minutes": int(
-                    getattr(runtime_config, "SEDENTARY_REMINDER_MINUTES", 60) or 60
-                ),
-                "sedentary_break_minutes": int(
-                    getattr(runtime_config, "SEDENTARY_BREAK_MINUTES", 5) or 5
-                ),
-                "sedentary_cooldown_minutes": int(
-                    getattr(runtime_config, "SEDENTARY_REMINDER_COOLDOWN_MINUTES", 30)
-                    or 30
-                ),
-                "sedentary_popup_enabled": bool(
-                    getattr(runtime_config, "SEDENTARY_POPUP_ENABLED", True)
-                ),
-                "sedentary_status_visible": True,
-                "sedentary_popup_title": str(
-                    getattr(runtime_config, "SEDENTARY_POPUP_TITLE", "该起来活动一下了")
-                    or "该起来活动一下了"
-                ),
-                "sedentary_popup_message": str(
-                    getattr(
-                        runtime_config,
-                        "SEDENTARY_POPUP_MESSAGE",
-                        "你已经连续使用 {app_name} {active_minutes} 分钟。",
-                    )
-                    or "你已经连续使用 {app_name} {active_minutes} 分钟。"
-                ),
-                "sedentary_popup_image_path": str(
-                    getattr(runtime_config, "SEDENTARY_POPUP_IMAGE_PATH", "") or ""
-                ),
-                "sedentary_popup_snooze_minutes": int(
-                    getattr(runtime_config, "SEDENTARY_POPUP_SNOOZE_MINUTES", 10) or 10
-                ),
-                "sedentary_popup_auto_close_seconds": int(
-                    getattr(runtime_config, "SEDENTARY_POPUP_AUTO_CLOSE_SECONDS", 20)
-                    or 20
-                ),
-            }
-        except Exception:
-            defaults = None
+        apply_settings = self._saved_settings_applier()
         return SedentaryGuiService(
             load_runtime=load_runtime_settings,
             update_runtime=update_runtime_settings,
             apply_settings=apply_settings,
-            defaults=defaults,
         )
 
     def _sedentary_result_status(self, result: Dict[str, Any]) -> int:
@@ -757,10 +714,7 @@ class GuiHttpServer:
         from modules.runtime_settings import load_runtime_settings, update_runtime_settings
         from services.gui_api.qq_gateway_service import QqGatewayGuiService
 
-        apply_settings = None
-        app = self.app_ref
-        if app is not None and hasattr(app, "apply_external_settings"):
-            apply_settings = app.apply_external_settings
+        apply_settings = self._saved_settings_applier()
         return QqGatewayGuiService(
             load_runtime=load_runtime_settings,
             update_runtime=update_runtime_settings,
@@ -802,8 +756,8 @@ class GuiHttpServer:
         error = str(result.get("error") or "")
         if error in {"runtime_store_unavailable"}:
             return 503
-        if error in {"empty_payload"}:
-            return 400
+        if error.startswith("apply_failed"):
+            return 500
         return 400
 
     def _app_rules_gui_service(self):
@@ -1003,15 +957,6 @@ class GuiHttpServer:
         return None
 
     @staticmethod
-    def _normalize_motion_name(raw_motion_name: str) -> str:
-        name = str(raw_motion_name or "").strip()
-        if not name:
-            return ""
-        if ":" in name:
-            return name
-        return f"Motion:{name}"
-
-    @staticmethod
     def _motion_name_from_file(file_name: str) -> str:
         raw = str(file_name or "").replace("\\", "/").strip()
         if not raw:
@@ -1021,21 +966,6 @@ class GuiHttpServer:
         name = re.sub(r"\.mtn$", "", name, flags=re.IGNORECASE)
         name = re.sub(r"\.[a-z0-9]+$", "", name, flags=re.IGNORECASE)
         return name.strip()
-
-    @staticmethod
-    def _is_generic_motion_group(group_name: str) -> bool:
-        group = str(group_name or "").strip().lower()
-        return group in {"", "motion", "motions", "idle", "tapbody"}
-
-    @staticmethod
-    def _iter_motion_groups(raw_motion_refs: Any):
-        if isinstance(raw_motion_refs, dict):
-            for group_name, items in raw_motion_refs.items():
-                if isinstance(items, list):
-                    yield str(group_name), items
-            return
-        if isinstance(raw_motion_refs, list):
-            yield "Motion", raw_motion_refs
 
     def _parse_model_meta(self, model_path: str) -> Dict[str, Any]:
         motions = []
@@ -1055,7 +985,7 @@ class GuiHttpServer:
 
             refs = data.get("FileReferences", {}) if isinstance(data, dict) else {}
             motion_refs = refs.get("Motions", {}) if isinstance(refs, dict) else {}
-            for group_name, motion_items in self._iter_motion_groups(motion_refs):
+            for group_name, motion_items in iter_motion_groups(motion_refs):
                 for idx, item in enumerate(motion_items):
                     if not isinstance(item, dict):
                         continue
@@ -1069,7 +999,7 @@ class GuiHttpServer:
                     motion_name = (
                         str(raw_name).strip() if raw_name else f"{group_name}:{idx}"
                     )
-                    motion_name = self._normalize_motion_name(motion_name)
+                    motion_name = normalize_motion_name(motion_name)
                     motions.append(
                         {
                             "name": motion_name,
@@ -1080,19 +1010,19 @@ class GuiHttpServer:
 
             if not motions and isinstance(data, dict):
                 legacy_motions = data.get("motions", {})
-                for group_name, motion_items in self._iter_motion_groups(legacy_motions):
+                for group_name, motion_items in iter_motion_groups(legacy_motions):
                     for idx, item in enumerate(motion_items):
                         if isinstance(item, dict):
                             file_name = str(item.get("file") or item.get("File") or "").strip()
                             raw_name = item.get("name") or item.get("Name") or item.get("mtn")
-                            if not raw_name and not self._is_generic_motion_group(group_name):
+                            if not raw_name and not is_generic_motion_group(group_name):
                                 raw_name = group_name
                             if not raw_name:
                                 raw_name = self._motion_name_from_file(file_name)
                         else:
                             raw_name = (
                                 group_name
-                                if not self._is_generic_motion_group(group_name)
+                                if not is_generic_motion_group(group_name)
                                 else self._motion_name_from_file(str(item)) or str(item)
                             )
                         motion_name = (
@@ -2244,6 +2174,8 @@ class GuiHttpServer:
             model_filter=model_filter,
             task_type=task_type,
         )
+        has_gacha = self._gacha_web_action() is not None
+        data["capabilities"] = {"gacha_hub": has_gacha, "hsr_gacha": has_gacha}
         return self._json_response(data)
 
     async def _handle_monitor_recent(self, request: web.Request) -> web.Response:
@@ -2425,11 +2357,19 @@ class GuiHttpServer:
             # full object by returning its companion version, checked under the lock.
             expected = request.headers.get("X-Runtime-Settings-Version")
 
+            changed_keys = set()
+
             def edit(current):
                 if expected is not None and expected != self._runtime_settings_version(current):
                     raise web.HTTPConflict()
                 restored = self._restore_masked_secrets(payload, current)
-                return restored if expected is not None else {**current, **restored}
+                updated = restored if expected is not None else {**current, **restored}
+                if expected is None:
+                    # A client may retry a persisted patch whose live apply failed.
+                    changed_keys.update(restored)
+                changed_keys.update(key for key in current.keys() | updated.keys()
+                                    if key not in current or key not in updated or current[key] != updated[key])
+                return updated
 
             try:
                 await asyncio.to_thread(edit_runtime_settings, edit, path=Path(target))
@@ -2450,7 +2390,10 @@ class GuiHttpServer:
                 if section == "customModels":
                     self._reload_custom_models()
                 elif section == "runtimeSettings":
-                    self.app_ref.apply_external_settings()
+                    apply_saved = getattr(self.app_ref, "apply_saved_external_settings", None)
+                    result = apply_saved(changed_keys) if apply_saved else self.app_ref.apply_external_settings()
+                    if isinstance(result, dict) and result.get("error"):
+                        return self._json_response({"ok": False, "saved": True, "error": "saved_but_apply_failed"}, status=500)
                 elif section == "characters":
                     character_module = self._load_local_module(
                         "gui_http_character_manager",
@@ -2460,7 +2403,7 @@ class GuiHttpServer:
                     character_manager.load()
             except Exception:
                 if section == "runtimeSettings":
-                    return self._json_response({"ok": False, "error": "saved_but_apply_failed"}, status=500)
+                    return self._json_response({"ok": False, "saved": True, "error": "saved_but_apply_failed"}, status=500)
 
         snapshot = self._load_data_snapshot(root)
         return self._json_response({"ok": True, "data": snapshot})
@@ -3012,6 +2955,145 @@ class GuiHttpServer:
             return self._json_response(result, status=self._diary_result_status(result))
         return self._json_response(result)
 
+    def _gacha_web_action(self):
+        manager = self._get_plugin_manager()
+        disabled = getattr(manager, "disabled_plugins", set())
+        fallback = None
+        for trigger, plugin in dict(getattr(manager, "plugins", {}) or {}).items():
+            if trigger in disabled:
+                continue
+            action = getattr(plugin, "handle_gacha_web_action", None)
+            if callable(action):
+                return action
+            legacy = getattr(plugin, "handle_hsr_gacha_web_action", None)
+            if fallback is None and callable(legacy):
+                fallback = legacy
+        return fallback
+
+    def _hsr_gacha_web_action(self):
+        return self._gacha_web_action()
+
+    async def _handle_gacha(self, request: web.Request) -> web.StreamResponse:
+        action = request.match_info["operation"]
+        params = await self._read_payload(request) if request.method == "POST" else dict(request.query)
+        handler = self._gacha_web_action()
+        if handler is None:
+            return self._json_response({"ok": False, "error": "plugin_unavailable"}, status=503)
+        try:
+            status, data = await asyncio.to_thread(handler, action, params)
+            if action == "report-image" and status == 200:
+                return web.FileResponse(path=data, headers={"Cache-Control": "no-store"})
+            if action == "capture-ca" and status == 200:
+                return web.FileResponse(
+                    path=data,
+                    headers={
+                        "Content-Type": "application/x-x509-ca-cert",
+                        "Content-Disposition": 'attachment; filename="SuzuGachaCA.crt"',
+                        "Cache-Control": "no-store",
+                    },
+                )
+            return self._json_response(data, status=status)
+        except Exception as exc:
+            return self._json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_hsr_gacha(self, request: web.Request) -> web.StreamResponse:
+        return await self._handle_gacha(request)
+
+    def _info_sources_gui_service(self):
+        from services.gui_api.info_sources_service import InfoSourcesGuiService
+        from services.info_sources.defaults import SOURCE_ROOT
+        from services.info_sources.factory import secret_store
+
+        try:
+            store = secret_store()
+        except Exception:
+            store = None
+        return InfoSourcesGuiService(source_root=SOURCE_ROOT, secret_store=store)
+
+    def _info_gateway_default_city(self) -> tuple[str, bool]:
+        from services.info_sources.factory import setting_value
+
+        manager = self._get_plugin_manager()
+        if manager is None:
+            return "", False
+        disabled = set(getattr(manager, "disabled_plugins", ()) or ())
+        enabled = "info_gateway" not in disabled
+        plugin = (getattr(manager, "plugins", {}) or {}).get("info_gateway")
+        if plugin is not None:
+            return setting_value(getattr(plugin, "settings", {}), "default_city"), enabled
+        cfg = (getattr(manager, "plugin_configs", {}) or {}).get("info_gateway") or {}
+        return setting_value(cfg.get("settings"), "default_city"), enabled
+
+    async def _handle_info_sources_overview(self, request: web.Request) -> web.Response:
+        provider_id = str(request.query.get("provider_id") or "").strip()
+        service = self._info_sources_gui_service()
+        result = await asyncio.to_thread(service.list_overview, provider_id)
+        if not result.get("ok"):
+            return self._json_response(result, status=400)
+        city, plugin_enabled = self._info_gateway_default_city()
+        data = dict(result.get("data") or {})
+        data["default_city"] = city
+        data["plugin_enabled"] = plugin_enabled
+        return self._json_response({"ok": True, "data": data})
+
+    async def _handle_info_sources_endpoint_get(self, request: web.Request) -> web.Response:
+        endpoint_id = str(request.query.get("id") or request.query.get("endpoint_id") or "").strip()
+        provider_id = str(request.query.get("provider_id") or "").strip()
+        service = self._info_sources_gui_service()
+        result = await asyncio.to_thread(service.get_endpoint, endpoint_id, provider_id=provider_id)
+        return self._json_response(result, status=200 if result.get("ok") else 404)
+
+    async def _handle_info_sources_endpoint_save(self, request: web.Request) -> web.Response:
+        payload = await self._read_payload(request)
+        service = self._info_sources_gui_service()
+        result = await asyncio.to_thread(service.save_endpoint, payload)
+        return self._json_response(result, status=200 if result.get("ok") else 400)
+
+    async def _handle_info_sources_provider_save(self, request: web.Request) -> web.Response:
+        payload = await self._read_payload(request)
+        service = self._info_sources_gui_service()
+        result = await asyncio.to_thread(service.save_provider, payload)
+        return self._json_response(result, status=200 if result.get("ok") else 400)
+
+    async def _handle_info_sources_draft(self, request: web.Request) -> web.Response:
+        payload = await self._read_payload(request)
+        text = str(payload.get("text") or "")
+        service = self._info_sources_gui_service()
+        result = await asyncio.to_thread(service.build_draft, text)
+        return self._json_response(result, status=200 if result.get("ok") else 400)
+
+    async def _handle_info_sources_token(self, request: web.Request) -> web.Response:
+        payload = await self._read_payload(request)
+        service = self._info_sources_gui_service()
+        result = await asyncio.to_thread(service.update_token, payload)
+        return self._json_response(result, status=200 if result.get("ok") else 400)
+
+    async def _handle_info_sources_settings_save(self, request: web.Request) -> web.Response:
+        payload = await self._read_payload(request)
+        default_city = str(payload.get("default_city") or "").strip()
+        result = self._plugins_gui_service().save_settings(
+            "info_gateway", {"default_city": default_city}
+        )
+        if not result.get("ok"):
+            return self._json_response(result, status=400)
+        city, plugin_enabled = self._info_gateway_default_city()
+        return self._json_response(
+            {"ok": True, "data": {"default_city": city or default_city, "plugin_enabled": plugin_enabled}}
+        )
+
+    async def _handle_info_sources_test(self, request: web.Request) -> web.Response:
+        payload = await self._read_payload(request)
+        service = self._info_sources_gui_service()
+        result = await service.test_endpoint(payload)
+        return self._json_response(result, status=200 if result.get("ok") else 400)
+
+    async def _handle_info_sources_query(self, request: web.Request) -> web.Response:
+        payload = await self._read_payload(request)
+        service = self._info_sources_gui_service()
+        default_city, _ = self._info_gateway_default_city()
+        result = await service.quick_query(payload, default_city=default_city)
+        return self._json_response(result, status=200 if result.get("ok") else 400)
+
     async def _handle_memory_core_list(self, request: web.Request) -> web.Response:
         result = self._memory_gui_service().list_core_records(
             status=str(request.query.get("status") or "active"),
@@ -3325,29 +3407,9 @@ class GuiHttpServer:
             except Exception:
                 settings = {}
 
-        def _int(key: str, default: int) -> int:
-            try:
-                value = int(settings.get(key, default) or default)
-            except Exception:
-                value = int(default)
-            return max(1, value)
+        from modules.external_settings import activity_client_config
 
-        data = {
-            "revision": max(0, int(settings.get("activity_config_revision") or 0)),
-            "monitor_enabled": bool(settings.get("activity_monitor_enabled", True)),
-            "sedentary_reminder_minutes": _int("sedentary_reminder_minutes", 60),
-            "sedentary_break_minutes": _int("sedentary_break_minutes", 5),
-            "sedentary_cooldown_minutes": _int("sedentary_cooldown_minutes", 60),
-            "include_process_path": bool(
-                settings.get("activity_include_process_path", False)
-            ),
-            "include_window_title": bool(
-                settings.get("activity_include_window_title", True)
-            ),
-            "include_browser_context": bool(
-                settings.get("activity_include_browser_context", True)
-            ),
-        }
+        data = activity_client_config(settings)
         return self._json_response({"ok": True, "data": data})
 
     async def _handle_sedentary_get(self, _request: web.Request) -> web.Response:
@@ -4087,6 +4149,46 @@ class GuiHttpServer:
         )
         app.router.add_post(
             self._api_path("/plugin-market/uninstall"), self._handle_plugin_market_uninstall
+        )
+        app.router.add_get(
+            self._api_path("/gacha/{operation:overview|export|report-image|game-qr-status|fgo-qr-status|fgo-helper-status|capture-status|capture-ca}"), self._handle_gacha
+        )
+        app.router.add_post(
+            self._api_path("/gacha/{operation:sync|import|delete|game-qr-start|game-qr-cancel|fgo-qr-start|fgo-qr-cancel|fgo-protocol-save|fgo-helper-launch|fgo-helper-stop|fgo-helper-config|capture-start|capture-stop}"), self._handle_gacha
+        )
+        app.router.add_get(
+            self._api_path("/hsr-gacha/{operation:overview|export|report-image}"), self._handle_hsr_gacha
+        )
+        app.router.add_post(
+            self._api_path("/hsr-gacha/{operation:sync|import|delete}"), self._handle_hsr_gacha
+        )
+        # Info Sources / Info Gateway Hub
+        app.router.add_get(
+            self._api_path("/info-sources/overview"), self._handle_info_sources_overview
+        )
+        app.router.add_get(
+            self._api_path("/info-sources/endpoint"), self._handle_info_sources_endpoint_get
+        )
+        app.router.add_post(
+            self._api_path("/info-sources/endpoint"), self._handle_info_sources_endpoint_save
+        )
+        app.router.add_post(
+            self._api_path("/info-sources/provider"), self._handle_info_sources_provider_save
+        )
+        app.router.add_post(
+            self._api_path("/info-sources/draft"), self._handle_info_sources_draft
+        )
+        app.router.add_post(
+            self._api_path("/info-sources/token"), self._handle_info_sources_token
+        )
+        app.router.add_post(
+            self._api_path("/info-sources/settings"), self._handle_info_sources_settings_save
+        )
+        app.router.add_post(
+            self._api_path("/info-sources/test"), self._handle_info_sources_test
+        )
+        app.router.add_post(
+            self._api_path("/info-sources/query"), self._handle_info_sources_query
         )
         # WebUI Auth, Observability Dashboard, Remote Control & Static SPA Hosting
         app.router.add_get(self._api_path("/auth/status"), self._handle_auth_status)

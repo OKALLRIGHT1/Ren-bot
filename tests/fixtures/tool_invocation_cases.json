@@ -9,7 +9,7 @@
     "id": "weather.paraphrase.umbrella",
     "layer": "route",
     "text": "明天出门要不要带伞",
-    "expect": { "need_tools": true, "plugin": "info_gateway", "capability": "info.weather_now" }
+    "expect": { "need_tools": true, "plugin": "info_gateway", "capability": "info.weather_7d" }
   },
   {
     "id": "weather.paraphrase.rain",

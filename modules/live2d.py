@@ -1,4 +1,5 @@
 # modules/live2d.py
+from modules.motion_names import normalize_motion_name, is_generic_motion_group, iter_motion_groups
 import asyncio
 import inspect
 import json
@@ -559,14 +560,6 @@ async def _send_to_models(msg: int, msg_id: int, data_builder, max_retries: int 
 # ==========================================
 
 
-def _normalize_motion_name(raw_motion_name: str) -> str:
-    name = str(raw_motion_name or "").strip()
-    if not name:
-        return ""
-    if ":" in name:
-        return name
-    return f"Motion:{name}"
-
 
 def _motion_name_from_file(file_name: str) -> str:
     raw = str(file_name or "").replace("\\", "/").strip()
@@ -582,19 +575,6 @@ def _motion_name_from_file(file_name: str) -> str:
     return name.strip()
 
 
-def _is_generic_motion_group(group_name: str) -> bool:
-    group = str(group_name or "").strip().lower()
-    return group in {"", "motion", "motions", "idle", "tapbody"}
-
-
-def _iter_motion_groups(raw_motion_refs):
-    if isinstance(raw_motion_refs, dict):
-        for group_name, items in raw_motion_refs.items():
-            if isinstance(items, list):
-                yield str(group_name), items
-        return
-    if isinstance(raw_motion_refs, list):
-        yield "Motion", raw_motion_refs
 
 
 def resolve_model_default_motion(model_path: Optional[str] = None) -> Optional[str]:
@@ -611,7 +591,7 @@ def resolve_model_default_motion(model_path: Optional[str] = None) -> Optional[s
     refs = data.get("FileReferences", {}) if isinstance(data, dict) else {}
     motion_refs = refs.get("Motions", {}) if isinstance(refs, dict) else {}
     if motion_refs:
-        groups = list(_iter_motion_groups(motion_refs))
+        groups = list(iter_motion_groups(motion_refs))
         group_names = [name for name, _ in groups]
         selected_name = (
             next((name for name in group_names if name.lower() == "idle"), "")
@@ -633,10 +613,10 @@ def resolve_model_default_motion(model_path: Optional[str] = None) -> Optional[s
             else:
                 raw_name = _motion_name_from_file(str(first)) or str(first)
             motion_name = str(raw_name or "").strip()
-            return _normalize_motion_name(motion_name or f"{group_name}:0")
+            return normalize_motion_name(motion_name or f"{group_name}:0")
 
     legacy_motions = data.get("motions", {}) if isinstance(data, dict) else {}
-    groups = list(_iter_motion_groups(legacy_motions))
+    groups = list(iter_motion_groups(legacy_motions))
     if not groups:
         return None
     group_names = [name for name, _ in groups]
@@ -652,14 +632,14 @@ def resolve_model_default_motion(model_path: Optional[str] = None) -> Optional[s
         if isinstance(first, dict):
             file_name = str(first.get("file") or first.get("File") or "").strip()
             raw_name = first.get("name") or first.get("Name") or first.get("mtn")
-            if not raw_name and not _is_generic_motion_group(group_name):
+            if not raw_name and not is_generic_motion_group(group_name):
                 raw_name = group_name
             if not raw_name:
                 raw_name = _motion_name_from_file(file_name)
         else:
             raw_name = (
                 group_name
-                if not _is_generic_motion_group(group_name)
+                if not is_generic_motion_group(group_name)
                 else _motion_name_from_file(str(first)) or str(first)
             )
         motion_name = str(raw_name or "").strip()

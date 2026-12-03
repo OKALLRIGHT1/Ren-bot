@@ -16,6 +16,7 @@ class ActiveAlertService:
         apply_character_catchphrase: Callable[[str], str],
         logger: Any = None,
         conversation_event_service: Any = None,
+        mood_getter: Callable[[], str] | None = None,
     ) -> None:
         self.default_persona = default_persona
         self.event_bus = event_bus
@@ -24,6 +25,7 @@ class ActiveAlertService:
         self.apply_character_catchphrase = apply_character_catchphrase
         self.logger = logger
         self.conversation_event_service = conversation_event_service
+        self.mood_getter = mood_getter
 
     def _active_character_prompt(self) -> str:
         try:
@@ -100,10 +102,18 @@ class ActiveAlertService:
                 return self._fallback_alert_text(minutes)
         return cleaned
 
-    async def send_active_alert(self, app_name: str, minutes: int) -> None:
+    async def send_active_alert(self, app_name: str, minutes: int) -> str:
         print(f"⏰ [Chat] 收到久坐提醒请求: {app_name} ({minutes}m)")
         fallback = self._fallback_alert_text(minutes)
         persona = str(self._active_character_prompt() or "").strip()
+        try:
+            if callable(getattr(self.event_bus, "emit", None)):
+                await self.event_bus.emit("live2d.emotion", emotion="think", intensity=0.35)
+            if self.mood_getter:
+                persona += "\n" + self.mood_getter()
+        except Exception as exc:
+            if self.logger:
+                self.logger.debug("Care reminder context unavailable: %s", exc)
         minutes_text = str(max(1, int(minutes or 0)))
         messages = [
             {
@@ -113,7 +123,7 @@ class ActiveAlertService:
             {
                 "role": "user",
                 "content": (
-                    f"对方已经连续工作了 {minutes_text} 分钟。"
+                    f"对方已经连续使用电脑 {minutes_text} 分钟，当前应用为 {str(app_name)[:80]}。"
                     "用你自己的方式提醒对方起来活动一下。"
                     "只说一句，不要加标题。"
                 ),
@@ -128,6 +138,8 @@ class ActiveAlertService:
                 task_type="default",
                 caller="active_alert",
             )
+            if str(reply or "").lstrip().startswith("❌"):
+                reply = fallback
             extracted_emo, clean_reply = self.extract_emo_tag(reply or "")
             clean_reply = self._sanitize_alert_reply(clean_reply, minutes=minutes)
             clean_reply = self.apply_character_catchphrase(clean_reply)
@@ -158,6 +170,7 @@ class ActiveAlertService:
                         self.logger.warning(
                             f"[ActiveAlert] care event failed: {event_exc}"
                         )
+            return clean_reply
         except Exception as exc:
             if self.logger:
                 self.logger.error(f"Active alert failed: {exc}")
@@ -170,3 +183,4 @@ class ActiveAlertService:
                 )
             except Exception:
                 pass
+            return fallback

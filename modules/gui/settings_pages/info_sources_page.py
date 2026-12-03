@@ -11,40 +11,9 @@ from modules.plugin_secret_store import PluginSecretStore
 from services.info_sources.config_manager import InfoSourceConfigManager
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-INFO_SOURCE_ROOT = PROJECT_ROOT / "data" / "info_sources"
-ALAPI_ENDPOINT_DIR = PROJECT_ROOT / "data" / "info_sources" / "alapi"
-ISUZU_CONFIG_PATH = PROJECT_ROOT / "plugins" / "Isuzu_news" / "config.json"
-ALAPI_SECRET_PLUGIN_TRIGGER = "magic_daily"
-ALAPI_SECRET_KEY = "api_token"
+from services.info_sources.factory import SOURCE_ROOT as INFO_SOURCE_ROOT, invalidate_info_sources, provider_token, secret_owner
 
-
-def read_alapi_token(secret_store: Optional[Any] = None) -> str:
-    if secret_store is not None:
-        try:
-            value = secret_store.get_secret(ALAPI_SECRET_PLUGIN_TRIGGER, ALAPI_SECRET_KEY)
-        except Exception:
-            value = ""
-        if value:
-            return str(value or "").strip()
-    try:
-        config = json.loads(ISUZU_CONFIG_PATH.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return ""
-    raw = (config.get("settings") or {}).get("api_token", "")
-    if isinstance(raw, dict):
-        raw = raw.get("value", raw.get("default", ""))
-    return str(raw or "").strip()
-
-
-def write_alapi_token(token: str, secret_store: Optional[Any] = None) -> None:
-    if secret_store is None:
-        raise RuntimeError("ALAPI Token 存储不可用")
-    secret_store.set_secret(
-        ALAPI_SECRET_PLUGIN_TRIGGER,
-        ALAPI_SECRET_KEY,
-        str(token or "").strip(),
-    )
+ALAPI_ENDPOINT_DIR = INFO_SOURCE_ROOT / "alapi"
 
 
 class _EndpointTestWorker(QtCore.QObject):
@@ -171,9 +140,9 @@ class InfoSourcesSettingsPage(QtWidgets.QWidget):
         token_row.setSpacing(8)
         self.alapi_token_input = QtWidgets.QLineEdit()
         self.alapi_token_input.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        self.alapi_token_input.setPlaceholderText("ALAPI Token")
+        self.alapi_token_input.setPlaceholderText("当前数据源的 Token")
         self.alapi_token_input.setMinimumWidth(140)
-        self.alapi_token_input.setText(read_alapi_token(self.alapi_secret_store))
+        self.alapi_token_input.setText(provider_token(self.manager.provider_id, self.alapi_secret_store))
         self.btn_toggle_alapi_token = QtWidgets.QPushButton("显示")
         self.btn_toggle_alapi_token.setMinimumWidth(56)
         self.btn_toggle_alapi_token.clicked.connect(self.toggle_alapi_token_visible)
@@ -183,7 +152,7 @@ class InfoSourcesSettingsPage(QtWidgets.QWidget):
         token_row.addWidget(self.alapi_token_input, 1)
         token_row.addWidget(self.btn_toggle_alapi_token)
         token_row.addWidget(self.btn_save_alapi_token)
-        token_layout.addRow("ALAPI Token:", token_row)
+        token_layout.addRow("当前源 Token:", token_row)
         right.addWidget(token_group)
 
         form_group = QtWidgets.QGroupBox("接口配置")
@@ -279,6 +248,7 @@ class InfoSourcesSettingsPage(QtWidgets.QWidget):
         if not provider_id:
             return
         self.manager.set_provider(str(provider_id))
+        self.alapi_token_input.setText(provider_token(str(provider_id), self.alapi_secret_store))
         self.refresh_list()
 
     def refresh_list(self):
@@ -382,10 +352,9 @@ class InfoSourcesSettingsPage(QtWidgets.QWidget):
         self.btn_test.setEnabled(False)
         self._test_thread = QtCore.QThread(self)
         self._test_worker = _EndpointTestWorker(
-            self.manager,
+            InfoSourceConfigManager(self.manager.endpoint_dir, provider_id=self.manager.provider_id),
             endpoint,
-            self.alapi_token_input.text().strip()
-            or read_alapi_token(self.alapi_secret_store),
+            self.alapi_token_input.text().strip(),
             params,
         )
         self._test_worker.moveToThread(self._test_thread)
@@ -418,11 +387,11 @@ class InfoSourcesSettingsPage(QtWidgets.QWidget):
 
     def save_alapi_token(self):
         try:
-            write_alapi_token(
-                self.alapi_token_input.text().strip(),
-                self.alapi_secret_store,
+            self.alapi_secret_store.set_secret(
+                secret_owner(self.manager.provider_id), "api_token", self.alapi_token_input.text().strip()
             )
         except Exception as exc:
-            self._show_error(f"保存 ALAPI Token 失败: {exc}")
+            self._show_error(f"保存 Token 失败: {exc}")
             return
-        QtWidgets.QMessageBox.information(self, "信息源 API", "ALAPI Token 已保存")
+        invalidate_info_sources()
+        QtWidgets.QMessageBox.information(self, "信息源 API", "当前源 Token 已保存")

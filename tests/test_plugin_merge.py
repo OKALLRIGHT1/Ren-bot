@@ -18,7 +18,6 @@ LIBRARY_TRIGGERS = {
     "qq提醒",
     "task",
     "timer",
-    "info_gateway",
     "app_control",
     "qq帮助",
     "agent_runtime",
@@ -74,7 +73,7 @@ def test_extra_llm_commands_map_to_composites():
     assert manager.llm_command_map["timer"] == "life_hub"
     assert manager.llm_command_map["task_manager"] == "life_hub"
     assert manager.llm_command_map["life_manager"] == "life_hub"
-    assert manager.llm_command_map["info_gateway"] == "magic_daily"
+    assert manager.llm_command_map["get_weather"] == "info_gateway"
     assert manager.llm_command_map["app_control"] == "owner_console"
     assert manager.llm_command_map["open_app"] == "desktop_hub"
     assert manager.llm_command_map["qq_screenshot"] == "vision"
@@ -104,7 +103,7 @@ def test_extension_bus_respects_qq_only_channels_and_search_web_reader():
     if "qq_watermark" in bus._plugin_tools:
         assert "desktop" not in bus._plugin_tools["qq_watermark"].allowed_channels
     assert manager.react_map["timer"] is manager.plugins["life_hub"]
-    assert manager.react_map["info_gateway"] is manager.plugins["magic_daily"]
+    assert manager.react_map["info_gateway"] is manager.plugins["info_gateway"]
     assert "/提醒" in manager.direct_map
     assert manager.direct_map["/提醒"] is manager.plugins["life_hub"]
     assert "/重启" in manager.direct_map
@@ -129,8 +128,8 @@ def test_merged_tool_schemas_keep_old_function_names():
     assert "check" in names
     assert "life_manager" in names
 
-    daily = manager.plugins["magic_daily"]
-    schema = schema_for_tool(daily, "info_gateway")
+    query = manager.plugins["info_gateway"]
+    schema = schema_for_tool(query, "info_gateway")
     assert schema is not None
     assert schema["name"] == "info_gateway"
 
@@ -198,8 +197,8 @@ async def test_owner_console_restart_stays_owner_only():
 
 
 @pytest.mark.asyncio
-async def test_daily_plugin_dispatches_weather_tool():
-    from plugins.Isuzu_news.plugin import Plugin
+async def test_independent_gateway_dispatches_legacy_weather_tool():
+    from plugins.info_gateway.plugin import Plugin
 
     class Service:
         def list_capabilities(self):
@@ -216,8 +215,7 @@ async def test_daily_plugin_dispatches_weather_tool():
                 summary=f"{params.get('city')}天气：多云",
             )
 
-    plugin = Plugin()
-    plugin._weather._service_getter = lambda _ctx: Service()
+    plugin = Plugin(service_getter=lambda _ctx: Service())
     result = await plugin.run(
         "weather_now city=上海",
         {"invoked_tool": "info_gateway", "source": "text_input"},
@@ -279,7 +277,6 @@ def test_library_flag_in_source_configs():
         "qq_reminder",
         "task_manager",
         "timer",
-        "info_gateway",
         "app_control",
         "qq_help",
         "agent_runtime",

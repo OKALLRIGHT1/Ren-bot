@@ -86,6 +86,7 @@ export interface FailureRow {
 }
 
 export interface MonitorOverview {
+  capabilities?: { gacha_hub?: boolean; hsr_gacha?: boolean };
   ok: boolean;
   generated_at: string;
   system: {
@@ -156,6 +157,7 @@ export interface MonitorOverview {
       id: string;
       name: string;
       user_address: string;
+      current_costume?: string;
     };
     core_memory_preview?: string;
     plugin_stats?: {
@@ -184,6 +186,7 @@ export interface MonitorOverview {
       closeness?: number;
       emotion?: string;
       inner_note?: string;
+      daily_scene?: string;
     };
     open_loops: Array<{ id: string; topic: string; emotion_tone: string; notified_count: number }>;
   };
@@ -328,6 +331,200 @@ export interface ModelProbeResult {
   message: string;
 }
 
+export type GachaGameId = "hsr" | "endfield" | "fgo";
+
+export interface GachaGameInfo {
+  id: GachaGameId;
+  name: string;
+  short_name: string;
+  top_rarity_label: string;
+  supports_local_sync: boolean;
+  supports_url_sync: boolean;
+  supports_file_import: boolean;
+  local_sync_hint: string;
+  url_placeholder: string;
+  import_hint: string;
+  account_count: number;
+}
+
+export interface GachaAccount {
+  game?: GachaGameId;
+  uid: string;
+  nickname: string;
+  region: string;
+  lang: string;
+  region_time_zone: number;
+  owner_key: string;
+  updated_at: string;
+  total_pulls: number;
+}
+
+export interface GachaTopItem {
+  id: string;
+  name: string;
+  count: number;
+  time: string;
+  is_standard: boolean;
+  is_up: boolean | null;
+  was_guaranteed: boolean | null;
+  chip_text?: string;
+  is_free?: boolean;
+  interval_known?: boolean;
+}
+
+export interface GachaBanner {
+  kind: string;
+  id: string;
+  version: string;
+  name: string;
+  has_up: boolean;
+  target: string;
+  total: number;
+  free: number;
+  last_time: string;
+  events: GachaTopItem[];
+}
+
+export interface GachaPoolAnalysis {
+  base_type?: string;
+  gacha_type: string;
+  name: string;
+  short: string;
+  has_up: boolean;
+  hard_pity: number;
+  soft_pity: number;
+  total: number;
+  pity: number;
+  four_pity: number;
+  four_count: number;
+  five_count: number;
+  up_count: number;
+  avg_pulls: number | null;
+  avg_up_pulls: number | null;
+  win_rate: number | null;
+  small_pity_wins: number;
+  small_pity_attempts: number;
+  is_guaranteed: boolean | null;
+  is_box_section?: boolean;
+  pity_known?: boolean;
+  target_notes?: string[];
+  five_stars: GachaTopItem[];
+}
+
+export interface GachaKpiCard {
+  label: string;
+  value: string;
+  tone: string;
+}
+
+export interface GachaAccountAnalysis {
+  game: GachaGameId;
+  game_name: string;
+  report_title: string;
+  top_rarity_label: string;
+  uid: string;
+  masked_uid: string;
+  nickname: string;
+  region: string;
+  updated_at: string;
+  first_time: string;
+  last_time: string;
+  total_pulls: number;
+  total_5: number;
+  total_4: number;
+  char_avg_pulls: number | null;
+  char_avg_up_pulls: number | null;
+  char_win_rate: number | null;
+  lc_avg_pulls: number | null;
+  combined_win_rate: number | null;
+  luck_label: string;
+  luck_tone: string;
+  summary_line?: string;
+  extra_summary_line?: string;
+  kpis?: GachaKpiCard[];
+  pools: GachaPoolAnalysis[];
+  banners?: GachaBanner[];
+}
+
+export interface GachaHubOverviewData {
+  game: GachaGameId;
+  games: GachaGameInfo[];
+  accounts: GachaAccount[];
+  active_uid: string;
+  analysis: GachaAccountAnalysis | null;
+  device_supported?: boolean;
+  device_remembered?: boolean;
+}
+
+export type GachaSyncStatus = "updated" | "unchanged" | "partial";
+
+export interface GameQrStatus {
+  sync_status?: GachaSyncStatus | "";
+  sync_message?: string;
+  game: "hsr" | "endfield";
+  phase: string;
+  message: string;
+  error: string;
+  has_qr: boolean;
+  qr_data_url: string;
+  remaining_seconds: number;
+  imported_uid: string;
+  imported_inserted: number;
+  imported_total: number;
+}
+
+export interface FgoQrStatus {
+  phase: string;
+  message: string;
+  error: string;
+  server: "android" | "ios";
+  server_name: string;
+  has_qr: boolean;
+  qr_data_url: string;
+  remaining_seconds: number;
+  protocol_configured: boolean;
+  protocol_version: string;
+  imported_uid: string;
+  imported_inserted: number;
+}
+
+export interface FgoHelperStatus {
+  phase: string;
+  message: string;
+  error: string;
+  running: boolean;
+  exe_found: boolean;
+  exe_path: string;
+  inbox_dir: string;
+  release_url: string;
+  remaining_seconds: number;
+  imported_uid: string;
+  imported_inserted: number;
+  imported_file: string;
+}
+
+export interface GachaCaptureStatus {
+  running: boolean;
+  phase: string;
+  message: string;
+  error: string;
+  target_game: "all" | GachaGameId;
+  host: string;
+  tailscale_host?: string;
+  port: number;
+  ca_url: string;
+  ca_qr_data_url: string;
+  tailscale_ca_url?: string;
+  tailscale_ca_qr_data_url?: string;
+  remaining_seconds: number;
+  captured_game: string;
+  captured_uid: string;
+  captured_inserted: number;
+  captured_summary: string;
+  sync_status?: GachaSyncStatus | "";
+  seen_hosts: string[];
+}
+
 export interface DiaryItem {
   id: string;
   title: string;
@@ -336,6 +533,20 @@ export interface DiaryItem {
   tags: string[];
   updated_at: string;
   created_at: string;
+}
+
+export interface CharacterBadgeData {
+  character_id: string;
+  costume_name: string;
+  source: "costume" | "character" | "none" | string;
+  badge: {
+    path?: string;
+    scale?: number;
+    offset_x?: number;
+    offset_y?: number;
+    updated_at?: number;
+  } | null;
+  image_data_url: string;
 }
 
 export interface CharacterItem {
@@ -347,6 +558,55 @@ export interface CharacterItem {
   is_active: boolean;
   user_address: string;
   aliases: string[];
+}
+
+export interface InfoSourceProvider {
+  id: string;
+  name: string;
+  base_url: string;
+  token_param: string;
+}
+
+export interface InfoSourceEndpointSummary {
+  id: string;
+  name: string;
+  method: string;
+  path: string;
+}
+
+export interface InfoSourceEndpoint extends InfoSourceEndpointSummary {
+  params: Record<string, unknown>;
+  cache_ttl_sec: number;
+  provider_id?: string;
+  file?: string;
+}
+
+export interface InfoSourceCapability {
+  id: string;
+  available: boolean;
+}
+
+export interface InfoSourcesOverviewData {
+  provider_id: string;
+  providers: InfoSourceProvider[];
+  provider: InfoSourceProvider;
+  endpoints: InfoSourceEndpointSummary[];
+  capabilities: InfoSourceCapability[];
+  has_token: boolean;
+  has_alapi_token: boolean;
+  default_city: string;
+  plugin_enabled: boolean;
+}
+
+export interface InfoSourceQueryResult {
+  ok: boolean;
+  provider: string;
+  capability: string;
+  cached?: boolean;
+  summary: string;
+  error: string;
+  data: unknown;
+  meta?: Record<string, unknown>;
 }
 
 export interface ExternalServiceItem {
@@ -521,6 +781,115 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  // Multi-Game Gacha Hub (HSR / Endfield / FGO)
+  getGachaOverview: (game: GachaGameId = "hsr", uid = "") => {
+    const q = new URLSearchParams();
+    q.set("game", game);
+    if (uid) q.set("uid", uid);
+    return reqJson<{ ok: boolean; data?: GachaHubOverviewData; error?: string }>(
+      `/gui/gacha/overview?${q.toString()}`
+    );
+  },
+  syncGacha: (payload: { game: GachaGameId; mode: "local" | "url"; url?: string; full_sync?: boolean }) =>
+    reqJson<{
+      ok: boolean;
+      sync?: { game?: GachaGameId; uid: string; inserted: number; total: number; fetched: number; status?: GachaSyncStatus; message?: string; failed_pools?: Record<string, string> };
+      data?: GachaHubOverviewData;
+      error?: string;
+    }>("/gui/gacha/sync", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importGacha: (payload: { game: GachaGameId | "auto"; data?: unknown; raw_text?: string }) =>
+    reqJson<{
+      ok: boolean;
+      import?: { game?: GachaGameId; primary_uid: string; total_inserted: number };
+      data?: GachaHubOverviewData;
+      error?: string;
+    }>("/gui/gacha/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  exportGacha: (game: GachaGameId, uid: string) =>
+    reqJson<{ ok: boolean; game?: GachaGameId; uid?: string; data?: unknown; error?: string }>(
+      `/gui/gacha/export?game=${encodeURIComponent(game)}&uid=${encodeURIComponent(uid)}`
+    ),
+  deleteGachaAccount: (game: GachaGameId, uid: string) =>
+    reqJson<{ ok: boolean; data?: GachaHubOverviewData; error?: string }>("/gui/gacha/delete", {
+      method: "POST",
+      body: JSON.stringify({ game, uid }),
+    }),
+  getGameQrStatus: (game: "hsr" | "endfield") =>
+    reqJson<{ ok: boolean; qr?: GameQrStatus; data?: GachaHubOverviewData | null; error?: string }>(
+      `/gui/gacha/game-qr-status?game=${encodeURIComponent(game)}`
+    ),
+  forgetEndfieldDevice: (uid: string) =>
+    reqJson<{ ok: boolean; data?: GachaHubOverviewData; error?: string }>("/gui/gacha/game-qr-cancel", {
+      method: "POST", body: JSON.stringify({ game: "endfield", uid, scope: "device_authorization" }),
+    }),
+  startGameQr: (game: "hsr" | "endfield", full_sync = false,
+    device?: { uid: string; use_saved: boolean; remember_device: boolean }) =>
+    reqJson<{ ok: boolean; qr?: GameQrStatus; error?: string; code?: string }>(
+      "/gui/gacha/game-qr-start",
+      { method: "POST", body: JSON.stringify({ game, full_sync, ...device }) }
+    ),
+  cancelGameQr: (game: "hsr" | "endfield") =>
+    reqJson<{ ok: boolean; qr?: GameQrStatus; error?: string }>("/gui/gacha/game-qr-cancel", {
+      method: "POST",
+      body: JSON.stringify({ game }),
+    }),
+  getFgoQrStatus: () =>
+    reqJson<{ ok: boolean; qr?: FgoQrStatus; data?: GachaHubOverviewData | null; error?: string }>(
+      "/gui/gacha/fgo-qr-status"
+    ),
+  startFgoQr: (server: "android" | "ios") =>
+    reqJson<{ ok: boolean; qr?: FgoQrStatus; error?: string; code?: string }>(
+      "/gui/gacha/fgo-qr-start",
+      { method: "POST", body: JSON.stringify({ server }) }
+    ),
+  cancelFgoQr: () =>
+    reqJson<{ ok: boolean; qr?: FgoQrStatus; error?: string }>("/gui/gacha/fgo-qr-cancel", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  saveFgoProtocol: (protocol: unknown) =>
+    reqJson<{ ok: boolean; qr?: FgoQrStatus; error?: string }>("/gui/gacha/fgo-protocol-save", {
+      method: "POST",
+      body: JSON.stringify({ protocol }),
+    }),
+  getFgoHelperStatus: () =>
+    reqJson<{ ok: boolean; helper?: FgoHelperStatus; data?: GachaHubOverviewData | null; error?: string }>(
+      "/gui/gacha/fgo-helper-status"
+    ),
+  launchFgoHelper: () =>
+    reqJson<{ ok: boolean; helper?: FgoHelperStatus; error?: string; code?: string }>(
+      "/gui/gacha/fgo-helper-launch",
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+  stopFgoHelper: () =>
+    reqJson<{ ok: boolean; helper?: FgoHelperStatus; error?: string }>("/gui/gacha/fgo-helper-stop", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  saveFgoHelperConfig: (exe_path: string) =>
+    reqJson<{ ok: boolean; helper?: FgoHelperStatus; error?: string }>("/gui/gacha/fgo-helper-config", {
+      method: "POST",
+      body: JSON.stringify({ exe_path }),
+    }),
+  getGachaCaptureStatus: () =>
+    reqJson<{ ok: boolean; capture?: GachaCaptureStatus; data?: GachaHubOverviewData | null; error?: string }>(
+      "/gui/gacha/capture-status"
+    ),
+  startGachaCapture: (target_game: "all" | GachaGameId = "all", port = 8899) =>
+    reqJson<{ ok: boolean; capture?: GachaCaptureStatus; error?: string }>("/gui/gacha/capture-start", {
+      method: "POST",
+      body: JSON.stringify({ target_game, port }),
+    }),
+  stopGachaCapture: () =>
+    reqJson<{ ok: boolean; capture?: GachaCaptureStatus; error?: string }>("/gui/gacha/capture-stop", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   // Diary
   listDiaries: (query = "", limit = 500) => {
     const q = new URLSearchParams();
@@ -557,6 +926,10 @@ export const api = {
     reqJson<{ ok: boolean; data?: { active_id: string; characters: CharacterItem[] }; error?: string }>(
       "/gui/characters"
     ),
+  getCurrentCharacterBadge: () =>
+    reqJson<{ ok: boolean; data?: CharacterBadgeData; error?: string }>(
+      "/gui/characters/badge/current"
+    ),
   activateCharacter: (id: string) =>
     reqJson<{ ok: boolean; error?: string }>("/gui/characters/activate", {
       method: "POST",
@@ -576,6 +949,89 @@ export const api = {
     reqJson<{ ok: boolean; error?: string; data?: { message?: string } }>("/gui/external-services/stop", {
       method: "POST",
       body: JSON.stringify({ id, only_if_started_by_us: false }),
+    }),
+  // Info Sources / Info Gateway
+  getInfoSourcesOverview: (providerId = "") => {
+    const q = providerId ? `?provider_id=${encodeURIComponent(providerId)}` : "";
+    return reqJson<{ ok: boolean; data?: InfoSourcesOverviewData; error?: string }>(
+      `/gui/info-sources/overview${q}`
+    );
+  },
+  getInfoSourceEndpoint: (id: string, providerId = "") => {
+    const q = new URLSearchParams({ id });
+    if (providerId) q.set("provider_id", providerId);
+    return reqJson<{ ok: boolean; data?: InfoSourceEndpoint; error?: string }>(
+      `/gui/info-sources/endpoint?${q.toString()}`
+    );
+  },
+  saveInfoSourceEndpoint: (payload: {
+    provider_id: string;
+    id: string;
+    name: string;
+    method: string;
+    path: string;
+    params: Record<string, unknown>;
+    cache_ttl_sec: number;
+  }) =>
+    reqJson<{ ok: boolean; data?: InfoSourceEndpoint; error?: string }>("/gui/info-sources/endpoint", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  saveInfoSourceProvider: (payload: {
+    id: string;
+    name: string;
+    base_url: string;
+    token_param: string;
+  }) =>
+    reqJson<{ ok: boolean; data?: InfoSourceProvider; error?: string }>("/gui/info-sources/provider", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  buildInfoSourceDraft: (text: string) =>
+    reqJson<{ ok: boolean; data?: InfoSourceEndpoint; error?: string }>("/gui/info-sources/draft", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  updateInfoSourceToken: (provider_id: string, api_token: string | { action: "keep" | "clear" | "replace"; value?: string }) =>
+    reqJson<{
+      ok: boolean;
+      data?: { provider_id: string; has_token: boolean; has_alapi_token: boolean; updated: boolean };
+      error?: string;
+    }>("/gui/info-sources/token", {
+      method: "POST",
+      body: JSON.stringify({ provider_id, api_token }),
+    }),
+  saveInfoSourceSettings: (default_city: string) =>
+    reqJson<{ ok: boolean; data?: { default_city: string; plugin_enabled: boolean }; error?: string }>(
+      "/gui/info-sources/settings",
+      {
+        method: "POST",
+        body: JSON.stringify({ default_city }),
+      }
+    ),
+  testInfoSourceEndpoint: (payload: {
+    provider_id: string;
+    id?: string;
+    endpoint?: InfoSourceEndpoint;
+    params?: Record<string, unknown>;
+  }) =>
+    reqJson<{ ok: boolean; data?: InfoSourceQueryResult; error?: string }>("/gui/info-sources/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  queryInfoSource: (payload: {
+    capability: string;
+    city?: string;
+    day?: string;
+    limit?: number;
+    base?: string;
+    target?: string;
+    amount?: number;
+    params?: Record<string, unknown>;
+  }) =>
+    reqJson<{ ok: boolean; data?: InfoSourceQueryResult; error?: string }>("/gui/info-sources/query", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
 };
 

@@ -17,13 +17,22 @@ import {
   ArrowRight,
   Clock,
 } from "lucide-react";
-import { api, fmtCompact, fmtCurrencyMap, fmtUptime, type MonitorOverview } from "../api";
+import {
+  api,
+  fmtCompact,
+  fmtCurrencyMap,
+  fmtUptime,
+  type CharacterBadgeData,
+  type MonitorOverview,
+} from "../api";
 import type { ThemeSpec } from "../themes";
+import { CharacterBadge } from "./CharacterBadge";
 import { TrafficChart } from "./TrafficChart";
 import { HealthTimeline } from "./HealthTimeline";
 
 interface Props {
   overview: MonitorOverview;
+  charBadge?: CharacterBadgeData | null;
   rangeLabel: string;
   theme: ThemeSpec;
   onRefresh: () => void;
@@ -33,17 +42,22 @@ interface Props {
 const EMOTION_LABELS: Record<string, string> = {
   happy: "愉悦",
   warm: "温暖",
+  gentle: "温柔",
   curious: "好奇",
   calm: "平和",
   neutral: "平静",
+  think: "轻思",
   sleepy: "犯困",
   concerned: "挂念",
   anxious: "微焦",
   shy: "害羞",
+  flustered: "微窘",
+  sad: "低落",
 };
 
 export const DashboardTab: React.FC<Props> = ({
   overview,
+  charBadge,
   rangeLabel,
   theme,
   onRefresh,
@@ -54,6 +68,7 @@ export const DashboardTab: React.FC<Props> = ({
   const [toast, setToast] = useState("");
 
   const charName = companion.active_character?.name || "Suzu";
+  const currentCostume = companion.active_character?.current_costume || "";
   const userAddress = companion.active_character?.user_address || "Master";
   const mind = companion.mind || {};
   const hb = companion.heartbeat;
@@ -101,38 +116,42 @@ export const DashboardTab: React.FC<Props> = ({
       )}
 
       {/* Companion Hero Banner */}
-      <section className="glass-card rounded-2xl p-5 relative overflow-hidden">
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+      <section className="glass-card hero-companion-card rounded-3xl p-5 sm:p-6">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-5">
           <div className="flex items-start gap-4 min-w-0">
-            <div
-              className="w-14 h-14 rounded-2xl shrink-0 flex items-center justify-center font-black text-xl shadow-lg"
-              style={{
-                background: "linear-gradient(135deg, var(--accent), var(--accent-2))",
-                color: "var(--accent-fg)",
-              }}
-            >
-              {charName.slice(0, 1).toUpperCase()}
-            </div>
-            <div className="min-w-0 space-y-1.5">
+            <CharacterBadge badge={charBadge} name={charName} size="lg" />
+            <div className="min-w-0 space-y-2">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-lg font-bold tracking-tight text-main">{charName}</h2>
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold accent-pill">
-                  心情 · {emotionText}
+                <h2 className="text-xl font-bold tracking-tight text-main">{charName}</h2>
+                {currentCostume && (
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium soft-panel text-sub">
+                    {currentCostume}
+                  </span>
+                )}
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold accent-pill">
+                  此刻 · {emotionText}
                 </span>
-                <span className="px-2 py-0.5 rounded-full text-[11px] border badge-ok">
-                  运行 {fmtUptime(system.uptime_sec)}
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] border badge-ok">
+                  相伴 {fmtUptime(system.uptime_sec)}
                 </span>
                 {companion.dnd_mode && (
-                  <span className="px-2 py-0.5 rounded-full text-[11px] border badge-warn">
-                    🔕 免打扰中
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] border badge-warn">
+                    🔕 安静免打扰
                   </span>
                 )}
               </div>
-              <p className="text-xs text-sub leading-relaxed max-w-2xl">
-                {mind.inner_note
-                  ? `「${mind.inner_note}」`
-                  : `正在陪伴 ${userAddress} · 今日主动陪伴 ${hb.proactive_count_today}/${hb.daily_cap} 次，当前 ${pluginEnabled}/${pluginTotal} 个能力插件就绪。`}
-              </p>
+              <div className="text-xs text-sub leading-relaxed max-w-2xl">
+                {mind.daily_scene ? (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl soft-panel text-main">
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    <span>今日小日常：「{mind.daily_scene}」</span>
+                  </span>
+                ) : mind.inner_note ? (
+                  `「${mind.inner_note}」`
+                ) : (
+                  `正静静陪在 ${userAddress} 身边 · 今日已主动问候 ${hb.proactive_count_today}/${hb.daily_cap} 次，${pluginEnabled}/${pluginTotal} 项能力就绪。`
+                )}
+              </div>
 
               {/* Affective mini bars */}
               <div className="flex flex-wrap items-center gap-5 pt-1">

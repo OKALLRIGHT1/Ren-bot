@@ -21,6 +21,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Literal, Opti
 
 from core.llm.types import ToolCallRequest
 from services.action_gate import ActionGate, ActionRisk
+from modules.plugin_contract import PluginAccessDenied, call_plugin_hook
 from services.security.actor import resolve_actor_context
 from services.chat_support.tool_schema import (
     MODEL_DISCOVERY_DENY_TRIGGERS,
@@ -79,6 +80,18 @@ class ToolSpec:
         default_factory=lambda: {"desktop", "qq_private", "qq_group"}
     )
 
+    available: Optional[Callable[[str, Dict[str, Any]], bool]] = None
+    directory_label: str = ""
+
+    def is_available(self, ctx):
+        if self.available is None:
+            return True
+        try:
+            return self.available(self.name, ctx or {})
+        except Exception:
+            # A broken optional plugin must not interrupt discovery for the whole turn.
+            return False
+
     def to_openai_tool(self) -> Dict[str, Any]:
         params = (
             dict(self.parameters)
@@ -113,7 +126,7 @@ class SubAgentSpec:
     agent_id: str
     name: str
     description: str
-    submit_fn: Callable[[str, Dict[str, Any], Dict[str, Any]], Awaitable[SubAgentReceipt]]
+    submit_fn: Callable[[str, Dict[str, Any], Dict[str, Any]], Awaitable[SubAgentReceipt | ToolExecutionOutput]]
     status_fn: Optional[Callable[[str, Dict[str, Any]], Awaitable[str]]] = None
     cancel_fn: Optional[Callable[[str, Dict[str, Any]], Awaitable[bool]]] = None
     gated_action: str = ""
@@ -123,15 +136,10 @@ class SubAgentSpec:
 
 
 def resolve_channel_kind(ctx: Optional[Dict[str, Any]]) -> str:
-    if not isinstance(ctx, dict):
+    actor = resolve_actor_context(ctx)
+    if not actor.is_remote_qq:
         return "desktop"
-    source = str(ctx.get("source") or "").strip().lower()
-    meta = ctx.get("channel_meta") if isinstance(ctx.get("channel_meta"), dict) else {}
-    adapter = str((meta or {}).get("adapter") or "").strip().lower()
-    if source in {"qq_gateway", "napcat_qq"} or adapter == "napcat_qq":
-        msg_type = str((meta or {}).get("message_type") or "private").strip().lower()
-        return "qq_group" if msg_type == "group" else "qq_private"
-    return "desktop"
+    return "qq_group" if actor.channel.value == "group" else "qq_private"
 
 
 class ExtensionBus:
@@ -156,6 +164,8 @@ class ExtensionBus:
         self._context_providers: List[Tuple[str, Callable[[Dict[str, Any]], Optional[str]]]] = []
         self._subagents: Dict[str, SubAgentSpec] = {}
 
+        self._plugin_context_providers = {}
+        self._plugin_subagents = {}
         self._register_meta_tools()
         if plugin_manager is not None:
             self.sync_from_plugin_manager()
@@ -182,7 +192,7 @@ class ExtensionBus:
         channel = resolve_channel_kind(ctx)
         return [
             spec
-            for spec in self._subagents.values()
+            for spec in {**self._plugin_subagents, **self._subagents}.values()
             if channel in spec.allowed_channels
         ]
 
@@ -190,10 +200,14 @@ class ExtensionBus:
 
     def sync_from_plugin_manager(self) -> None:
         """Build unified ToolSpecs, ContextProviders, and SubAgents from loaded plugins."""
+        context_providers = {}
+        subagents = {}
         self._plugin_tools.clear()
         self._mcp_tools.clear()
         pm = self.plugin_manager
         if pm is None:
+            self._plugin_context_providers = {}
+            self._plugin_subagents = {}
             return
 
         seen_plugins: set[int] = set()
@@ -214,8 +228,10 @@ class ExtensionBus:
                 if trigger in getattr(pm, "disabled_plugins", set()):
                     continue
 
-                self._discover_plugin_context_hooks(trigger, plugin)
-                self._discover_plugin_subagent(trigger, plugin)
+                context_providers.update(self._discover_plugin_context_hooks(trigger, plugin))
+                agent = self._discover_plugin_subagent(trigger, plugin)
+                if agent is not None:
+                    subagents[agent.agent_id] = agent
 
                 if trigger == "mcp_tools":
                     self._project_mcp_plugin_tools(plugin)
@@ -224,14 +240,14 @@ class ExtensionBus:
                 for spec in self._adapt_plugin_to_tool_specs(trigger, plugin):
                     self._plugin_tools[spec.name] = spec
 
-    def _discover_plugin_context_hooks(self, trigger: str, plugin: Any) -> None:
+        self._plugin_context_providers = context_providers
+        self._plugin_subagents = subagents
+
+    def _discover_plugin_context_hooks(self, trigger: str, plugin: Any):
         # 1. Explicit protocol method on plugin instance
         hook = getattr(plugin, "get_context_snippet", None)
         if callable(hook):
-            self.register_context_provider(
-                f"plugin:{trigger}",
-                lambda ctx, _fn=hook: str(_fn(ctx) or "").strip() or None,
-            )
+            yield f"plugin:{trigger}", lambda ctx, _fn=hook: str(_fn(ctx) or "").strip() or None
             return
 
         # 2. Auto-bridge legacy module-level *_context_block() functions without hardcoding plugin names
@@ -243,33 +259,27 @@ class ExtensionBus:
             if attr_name.startswith("latest_") and attr_name.endswith("_context_block"):
                 fn = getattr(mod, attr_name, None)
                 if callable(fn):
-                    self.register_context_provider(
-                        f"module:{trigger}:{attr_name}",
-                        lambda _ctx, _fn=fn: str(_fn() or "").strip() or None,
-                    )
+                    yield f"module:{trigger}:{attr_name}", lambda _ctx, _fn=fn: str(_fn() or "").strip() or None
 
-    def _discover_plugin_subagent(self, trigger: str, plugin: Any) -> None:
+    def _discover_plugin_subagent(self, trigger: str, plugin: Any) -> Optional[SubAgentSpec]:
         # Explicit SubAgent protocol on plugin
         submit_fn = getattr(plugin, "submit_subagent", None)
         if callable(submit_fn):
-            self.register_subagent(
-                SubAgentSpec(
-                    agent_id=trigger,
-                    name=str(getattr(plugin, "name", trigger) or trigger),
-                    description=str(getattr(plugin, "description", "") or ""),
-                    submit_fn=submit_fn,
-                    status_fn=getattr(plugin, "status_subagent", None),
-                    cancel_fn=getattr(plugin, "cancel_subagent", None),
-                    gated_action=str(getattr(plugin, "gated_action", "") or ""),
-                )
+            return SubAgentSpec(
+                agent_id=trigger,
+                name=str(getattr(plugin, "name", trigger) or trigger),
+                description=str(getattr(plugin, "description", "") or ""),
+                submit_fn=submit_fn,
+                status_fn=getattr(plugin, "status_subagent", None),
+                cancel_fn=getattr(plugin, "cancel_subagent", None),
+                gated_action=str(getattr(plugin, "gated_action", "") or ""),
             )
-            return
 
         # Built-in bridge for code_agent background TaskManager
         if trigger == "code_agent" and hasattr(plugin, "_submit"):
             async def _submit_code_agent(
                 goal: str, extra: Dict[str, Any], ctx: Dict[str, Any], _p=plugin
-            ) -> SubAgentReceipt:
+            ) -> SubAgentReceipt | ToolExecutionOutput:
                 action = str(extra.get("action") or "analyze").strip().lower()
                 if action not in {"analyze", "modify"}:
                     action = "analyze"
@@ -283,7 +293,13 @@ class ExtensionBus:
                         "prompt": goal,
                     }
                 )
-                reply_text = await _p.run(formatted, ctx)
+                run_ctx = dict(ctx, invoked_tool="code_agent", gated_action="system.code_agent")
+                output = await self._execute_formatted_plugin(
+                    _p, trigger, DELEGATE_SUBAGENT_SPEC_NAME, formatted, run_ctx
+                )
+                if not output.triggered or output.requires_confirmation:
+                    return output
+                reply_text = output.content
                 m = re.search(r"任务\s+([A-Za-z0-9_-]+)", str(reply_text or ""))
                 task_id = m.group(1) if m else uuid.uuid4().hex[:8]
                 return SubAgentReceipt(
@@ -293,15 +309,12 @@ class ExtensionBus:
                     message=str(reply_text or "已提交代码代理后台任务。"),
                 )
 
-            self.register_subagent(
-                SubAgentSpec(
-                    agent_id="code_agent",
-                    name="代码代理副脑",
-                    description="将代码库分析、排查或修改委托给后台 Codex / Claude Code / DSH 执行，不阻塞当前对话。",
-                    submit_fn=_submit_code_agent,
-                    gated_action="system.code_agent",
-                    allowed_channels={"desktop", "qq_private"},
-                )
+            return SubAgentSpec(
+                agent_id="code_agent",
+                name="代码代理副脑",
+                description="将代码库分析、排查或修改委托给后台 Codex / Claude Code / DSH 执行，不阻塞当前对话。",
+                submit_fn=_submit_code_agent,
+                allowed_channels={"desktop", "qq_private"},
             )
 
     def _project_mcp_plugin_tools(self, mcp_plugin: Any) -> None:
@@ -342,15 +355,10 @@ class ExtensionBus:
                     f"call_tool ||| {_orig} ||| "
                     f"{json.dumps(arguments or {}, ensure_ascii=False)}"
                 )
-                out = await _plugin.run(arg_str, dict(ctx or {}))
-                return ToolExecutionOutput(
-                    call_id="",
-                    name=_safe,
-                    content=str(out or ""),
-                    triggered=True,
-                    plugin_trigger="mcp_tools",
-                    meta={"mcp_tool": _orig},
-                )
+                run_ctx = dict(ctx or {}, invoked_tool=_orig)
+                output = await self._execute_formatted_plugin(_plugin, "mcp_tools", _safe, arg_str, run_ctx)
+                output.meta["mcp_tool"] = _orig
+                return output
 
             self._mcp_tools[safe_name] = ToolSpec(
                 name=safe_name,
@@ -400,9 +408,7 @@ class ExtensionBus:
                 ch.add("desktop")
             if ac.get("allow_remote_qq", True):
                 if ac.get("allow_qq_owner", True) or ac.get("allow_qq_others", False):
-                    ch.add("qq_private")
-                if ac.get("allow_qq_others", False) or ac.get("allow_group_without_at", False):
-                    ch.add("qq_group")
+                    ch.update(("qq_private", "qq_group"))
             return ch
 
         base_access = getattr(plugin, "access_control", None) or {}
@@ -416,7 +422,7 @@ class ExtensionBus:
 
             # Per-schema exposure: memory_tools stays command_only (V2 core has memory_recall/note),
             # while diary_manager / owner_channel_bridge absorbed inside memory_tools remain on_demand.
-            if tool_lower == "memory_tools":
+            if tool_lower == "memory_tools" or raw_tool_name in getattr(plugin, "command_only_tools", ()):
                 exposure: ToolExposure = "command_only"
             elif is_search_tool:
                 exposure = "core"
@@ -430,7 +436,7 @@ class ExtensionBus:
             schema_access = base_access
             if callable(resolver):
                 try:
-                    resolved_ac = resolver(None, invoked_tool=raw_tool_name)
+                    resolved_ac = call_plugin_hook(resolver, None, invoked_tool=raw_tool_name)
                     if isinstance(resolved_ac, dict) and resolved_ac:
                         schema_access = resolved_ac
                 except Exception:
@@ -472,9 +478,12 @@ class ExtensionBus:
                     plugin_trigger=trigger,
                     source="plugin",
                     allowed_channels=set(allowed_channels),
+                    available=getattr(plugin, "is_tool_available", None),
+                    directory_label=getattr(plugin, "tool_directory_labels", {}).get(raw_name, ""),
                 )
             )
         return specs
+
 
     async def _invoke_adapted_plugin(
         self,
@@ -486,75 +495,52 @@ class ExtensionBus:
         arguments: Dict[str, Any],
         ctx: Dict[str, Any],
     ) -> ToolExecutionOutput:
-        pm = self.plugin_manager
-        # Check plugin-level access control via PluginManager if available
-        if pm is not None and hasattr(pm, "_check_plugin_access"):
-            allowed, deny_msg = pm._check_plugin_access(trigger, plugin, ctx)
-            if not allowed:
-                return ToolExecutionOutput(
-                    call_id="",
-                    name=safe_name,
-                    content=str(deny_msg or f"当前渠道无权调用 {trigger}"),
-                    triggered=False,
-                    plugin_trigger=trigger,
-                )
-
         from services.chat_support.tool_invocation import format_invocation
 
-        arg_str = format_invocation(plugin, tool_name, arguments or {})
-
-        # Resolve dynamic gated_action if plugin defines resolve_gated_action
-        gated_action = str(
-            getattr(plugin, "gated_action", "")
-            or ActionGate.PLUGIN_DEFAULT_ACTIONS.get(trigger, "")
-        ).strip()
-        resolver = getattr(plugin, "resolve_gated_action", None)
-        if callable(resolver):
-            try:
-                gated_action = str(resolver(arg_str, ctx) or "").strip()
-            except Exception:
-                pass
-
-        if gated_action:
-            decision = self.action_gate.evaluate(gated_action, ctx)
-            if not decision.allowed:
-                if decision.requires_confirmation:
-                    return await self._request_confirmation(
-                        trigger=trigger,
-                        tool_name=safe_name,
-                        arg_str=arg_str,
-                        gated_action=gated_action,
-                        ctx=ctx,
-                    )
-                return ToolExecutionOutput(
-                    call_id="",
-                    name=safe_name,
-                    content=decision.deny_message(),
-                    triggered=False,
-                    plugin_trigger=trigger,
-                )
-
         run_ctx = dict(ctx or {})
-        if getattr(plugin, "type", "") == "delegate":
-            run_ctx["delegate_mode"] = True
-            run_ctx.setdefault("allow_read", True)
+        run_ctx["invoked_tool"] = tool_name
+        arg_str = format_invocation(plugin, arguments or {}, tool_name=tool_name)
+        return await self._execute_formatted_plugin(plugin, trigger, safe_name, arg_str, run_ctx)
 
-        if pm is not None and hasattr(pm, "_run_with_timeout"):
-            raw_out = await pm._run_with_timeout(plugin, arg_str, run_ctx)
-        else:
-            res = plugin.run(arg_str, run_ctx)
-            raw_out = await res if inspect.isawaitable(res) else res
+    async def _execute_formatted_plugin(
+        self, plugin: Any, trigger: str, safe_name: str, arg_str: str, run_ctx: Dict[str, Any]
+    ) -> ToolExecutionOutput:
+        try:
+            raw_out = await self.plugin_manager.execute_plugin(
+                plugin, arg_str, run_ctx, gate=self.action_gate, caller_confirms=True
+            )
+        except PluginAccessDenied as exc:
+            return ToolExecutionOutput(call_id="", name=safe_name, content=str(exc),
+                                       triggered=False, plugin_trigger=trigger)
 
         if isinstance(raw_out, dict) and raw_out.get("__agent_result__") == "confirmation_required":
             summary = str(raw_out.get("summary") or f"确认执行 {trigger}").strip()
+            payload = raw_out.get("payload")
+            gated_action = payload.get("gated_action", "") if isinstance(payload, dict) else ""
             return await self._request_confirmation(
                 trigger=str(raw_out.get("trigger") or trigger),
                 tool_name=safe_name,
                 arg_str=arg_str,
                 gated_action=gated_action,
-                ctx=ctx,
-                custom_payload=raw_out.get("payload"),
+                ctx=run_ctx,
+                custom_payload=payload,
                 custom_summary=summary,
+            )
+
+        if isinstance(raw_out, dict) and raw_out.get("__type__") == "gateway_image" and raw_out.get("image_path"):
+            summary_txt = str(
+                raw_out.get("caption")
+                or raw_out.get("success_text")
+                or raw_out.get("summary")
+                or ""
+            ).strip()
+            return ToolExecutionOutput(
+                call_id="",
+                name=safe_name,
+                content=f"[图片已生成，尚未确认投递] {summary_txt}",
+                triggered=True,
+                plugin_trigger=trigger,
+                meta={"gateway_image": dict(raw_out)},
             )
 
         return ToolExecutionOutput(
@@ -721,6 +707,8 @@ class ExtensionBus:
                         triggered=False,
                     )
             receipt = await spec.submit_fn(goal, {"cwd": cwd} if cwd else {}, ctx)
+            if isinstance(receipt, ToolExecutionOutput):
+                return receipt
             return ToolExecutionOutput(
                 call_id="",
                 name=DELEGATE_SUBAGENT_SPEC_NAME,
@@ -800,13 +788,13 @@ class ExtensionBus:
                 continue
             if mode == "utility" and spec.source == "builtin" and spec.name.startswith("memory_"):
                 continue
-            if spec.exposure == "core":
+            if spec.exposure == "core" and spec.is_available(ctx):
                 selected.append(spec)
                 seen.add(spec.name)
 
         for extra_name in extra_admitted_names or ():
             spec = self.get_tool(extra_name)
-            if spec is not None and spec.name not in seen and channel in spec.allowed_channels:
+            if spec is not None and spec.name not in seen and channel in spec.allowed_channels and spec.is_available(ctx):
                 selected.append(spec)
                 seen.add(spec.name)
 
@@ -835,7 +823,7 @@ class ExtensionBus:
         for spec in self.all_tools().values():
             if spec.exposure != "on_demand":
                 continue
-            if channel not in spec.allowed_channels:
+            if channel not in spec.allowed_channels or not spec.is_available(ctx):
                 continue
             haystack = f"{spec.name} {spec.plugin_trigger} {spec.description}".lower()
             if not tokens:
@@ -858,17 +846,19 @@ class ExtensionBus:
     def build_on_demand_directory_hint(self, ctx: Optional[Dict[str, Any]] = None) -> str:
         """Short 1-line summary of on-demand domains so model knows tool_search exists."""
         channel = resolve_channel_kind(ctx)
-        triggers: list[str] = []
+        groups: dict[str, list[str]] = {}
         for spec in self.all_tools().values():
-            if spec.exposure == "on_demand" and channel in spec.allowed_channels:
-                label = spec.plugin_trigger or spec.name
-                if label not in triggers:
-                    triggers.append(label)
-        if not triggers:
+            if spec.exposure != "on_demand" or channel not in spec.allowed_channels or not spec.is_available(ctx):
+                continue
+            labels = groups.setdefault(spec.plugin_trigger or spec.name, [])
+            if spec.directory_label and spec.directory_label not in labels:
+                labels.append(spec.directory_label)
+        if not groups:
             return ""
-        preview = "、".join(triggers[:14])
-        suffix = f" 等 {len(triggers)} 项" if len(triggers) > 14 else ""
-        return f"按需扩展能力（需要时先调 tool_search 解锁）：{preview}{suffix}"
+        names = ["/".join(labels) for labels in groups.values() if labels]
+        names.extend(name for name, labels in groups.items() if not labels)
+        suffix = f" 等 {len(names)} 项" if len(names) > 14 else ""
+        return "按需扩展能力（需要时先调 tool_search 解锁）：" + "、".join(names[:14]) + suffix
 
     def collect_context_snippets(self, ctx: Optional[Dict[str, Any]] = None) -> List[str]:
         # Local desktop/hardware plugin context snippets belong exclusively to Master's synced channels
@@ -876,7 +866,8 @@ class ExtensionBus:
             return []
         snippets: List[str] = []
         safe_ctx = dict(ctx or {})
-        for _name, provider in list(self._context_providers):
+        providers = {**self._plugin_context_providers, **dict(self._context_providers)}
+        for provider in providers.values():
             try:
                 val = provider(safe_ctx)
                 if val and str(val).strip():
@@ -926,6 +917,8 @@ class ExtensionBus:
                     content=f"工具 `{call.name}` 不允许在当前渠道（{channel}）调用。",
                     triggered=False,
                 )
+            if not spec.is_available(ctx):
+                return ToolExecutionOutput(call_id=call.id, name=call.name, content=f"工具 {spec.name} 当前没有可用数据源。", triggered=False)
             try:
                 out = await spec.handler(dict(call.arguments or {}), dict(ctx or {}))
                 return ToolExecutionOutput(

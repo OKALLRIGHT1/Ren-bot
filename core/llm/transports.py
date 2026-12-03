@@ -355,7 +355,23 @@ def messages_to_responses_payload(
             )
             continue
         safe_role = role if role in {"user", "assistant"} else "user"
-        text = extract_text_content(msg.get("content", ""))
+        content = msg.get("content", "")
+        if safe_role == "user" and isinstance(content, list):
+            parts = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text" and part.get("text"):
+                    parts.append({"type": "input_text", "text": part["text"]})
+                elif part.get("type") == "image_url":
+                    image = part.get("image_url") or {}
+                    if isinstance(image, dict) and image.get("url"):
+                        parts.append({"type": "input_image", "image_url": image["url"],
+                                      **({"detail": image["detail"]} if image.get("detail") else {})})
+            if any(part["type"] == "input_image" for part in parts):
+                items.append({"role": safe_role, "content": parts})
+                continue
+        text = extract_text_content(content)
         if text:
             items.append({"role": safe_role, "content": text})
 

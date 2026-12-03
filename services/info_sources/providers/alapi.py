@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 try:
     import aiohttp
@@ -48,15 +49,17 @@ class AlapiProvider:
         token_param: str = "token",
         timeout_sec: float = 10.0,
         endpoint_configs: Optional[Iterable[Dict[str, Any]]] = None,
+        defaults: Iterable[Dict[str, Any]] = (),
     ):
         self.endpoint_dir = Path(endpoint_dir)
         self.token_getter = token_getter
         self.request_func = request_func
         self.name = str(name or "alapi").strip()
         self.base_url = base_url.rstrip("/")
-        self.token_param = str(token_param or "token").strip()
+        self.token_param = token_param.strip()
         self.timeout_sec = float(timeout_sec)
-        self._endpoints = self._load_endpoints()
+        self._endpoints = {row["id"]: row for row in defaults}
+        self._endpoints.update(self._load_endpoints())
         for endpoint in endpoint_configs or []:
             capability = str(endpoint.get("id") or "").strip()
             if capability:
@@ -64,6 +67,9 @@ class AlapiProvider:
 
     def list_capabilities(self) -> list[str]:
         return sorted(self._endpoints)
+
+    def is_available(self, capability: str) -> bool:
+        return self.has_capability(capability) and (not self.token_param or bool(self.token_getter()))
 
     async def fetch(self, capability: str, **params: Any) -> InfoSourceResult:
         endpoint = self._endpoints.get(str(capability or "").strip())
@@ -75,8 +81,9 @@ class AlapiProvider:
                 error=f"unknown alapi capability: {capability}",
             )
 
+        day = params.pop("day", None) if capability == "weather_7d" else None
         request_params = self._build_params(endpoint, params)
-        token = str(self.token_getter() or "").strip()
+        token = str(self.token_getter() or "").strip() if self.token_param else ""
         if token and self.token_param:
             request_params[self.token_param] = token
         request_params.update(
@@ -86,6 +93,8 @@ class AlapiProvider:
         method = str(endpoint.get("method") or "GET").strip().upper()
         path = str(endpoint.get("path") or "").strip()
         url = self._build_url(path)
+        if token and urlsplit(url)[:2] != urlsplit(self.base_url)[:2]:
+            return InfoSourceResult(False, capability, self.name, error="端点地址与配置凭据的数据源不匹配")
         try:
             raw = await self._request(method, url, request_params)
         except Exception as exc:
@@ -93,12 +102,30 @@ class AlapiProvider:
                 ok=False,
                 provider=self.name,
                 capability=capability,
-                error=str(exc),
+                error=f"HTTP {exc.status}" if getattr(exc, "status", None) else type(exc).__name__,
             )
 
         ok = self._is_success(raw)
         data = raw.get("data") if isinstance(raw, dict) else raw
+        meta = {}
+        if "cache_ttl_sec" in endpoint:
+            meta["cache_ttl_sec"] = max(0, int(endpoint["cache_ttl_sec"]))
+        if ok and capability == "weather_now" and not self._current_weather_summary(data):
+            return InfoSourceResult(False, capability, self.name, error="缺少当前天气数据")
+        if ok and capability == "weather_7d":
+            zone = str(data.get("timezone") or "Asia/Shanghai") if isinstance(data, dict) else "Asia/Shanghai"
+            meta["timezone"] = zone
+            days = self._find_forecast_items(data)
+            if day in ("today", "tomorrow", "day_after"):
+                offset = {"today": 0, "tomorrow": 1, "day_after": 2}[day]
+                stamp = (datetime.now(ZoneInfo(zone)).date() + timedelta(days=offset)).isoformat()
+                days = [row for row in days if isinstance(row, dict)
+                        and self._first_text(row, self._DATE_KEYS)[:10] == stamp]
+                data = {"city": params.get("city", ""), "daily": days}
+            if not days or (day == "week" and len(days) < 7):
+                return InfoSourceResult(False, capability, self.name, error="缺少所请求日期的预报")
         return InfoSourceResult(
+            meta=meta,
             ok=ok,
             provider=self.name,
             capability=capability,
@@ -167,10 +194,10 @@ class AlapiProvider:
         if not isinstance(payload, dict):
             return payload is not None
         code = payload.get("code")
-        if code in (200, "200", 0, "0"):
-            return True
-        if payload.get("success") is True:
-            return True
+        if code is not None:
+            return code in (200, "200", 0, "0")
+        if "success" in payload:
+            return payload["success"] is True
         return "data" in payload and not payload.get("error")
 
     def _error(self, payload: Any) -> str:
@@ -233,7 +260,7 @@ class AlapiProvider:
             return ""
         city = self._first_text(data, self._CITY_KEYS)
         days: list[str] = []
-        for item in items[:3]:
+        for item in items[:7]:
             if not isinstance(item, dict):
                 continue
             label = self._first_text(item, self._DATE_KEYS)

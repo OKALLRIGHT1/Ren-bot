@@ -253,6 +253,10 @@ class TTSRouter:
     def apply_role_tts_config(self, cfg: Optional[dict] = None):
         cfg = cfg if isinstance(cfg, dict) else {}
         self.role_tts_config = cfg
+        if not self.enabled:
+            self._last_probe_at = 0.0
+            self._switch_to("edge", "语音已关闭")
+            return
         if cfg.get("enabled"):
             self._ensure_gpt_instance()
         if self.gpt and hasattr(self.gpt, "apply_runtime_config"):
@@ -274,7 +278,7 @@ class TTSRouter:
 
     def probe_role_tts(self, *, force: bool = False) -> dict:
         cfg = self.role_tts_config if isinstance(self.role_tts_config, dict) else {}
-        if not cfg.get("enabled"):
+        if not self.enabled or not cfg.get("enabled"):
             return self.tts_status()
         now = time.time()
         if (

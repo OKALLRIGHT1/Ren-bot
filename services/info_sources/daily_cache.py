@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from tempfile import NamedTemporaryFile
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -32,7 +34,18 @@ class DailyInfoCache:
         path = self._path(capability, today)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"date": today.isoformat(), "data": data}
-        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            tmp = Path(file.name)
+            try:
+                json.dump(payload, file, ensure_ascii=False)
+            except BaseException:
+                file.close()
+                tmp.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def cleanup(self, capability: str, today: date | None = None) -> None:
         today = today or date.today()

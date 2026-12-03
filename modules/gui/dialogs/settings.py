@@ -70,19 +70,6 @@ try:
         CUSTOM_MODELS_PATH,
         LLM_ROUTER,
         MODELS,
-        NAPCAT_ACCESS_TOKEN,
-        NAPCAT_ALLOW_GROUP,
-        NAPCAT_ALLOW_PRIVATE,
-        NAPCAT_API_BASE,
-        NAPCAT_API_TOKEN,
-        NAPCAT_ENABLED,
-        NAPCAT_GROUP_REQUIRE_AT,
-        NAPCAT_REPLY_ENABLED,
-        NAPCAT_VOICE_REPLY_ENABLED,
-        NAPCAT_VOICE_REPLY_PROBABILITY,
-        NAPCAT_WEBHOOK_HOST,
-        NAPCAT_WEBHOOK_PATH,
-        NAPCAT_WEBHOOK_PORT,
         PROVIDERS,
         REMOTE_CHAT_UI_APPEND,
     )
@@ -97,32 +84,6 @@ except ImportError:
     PROVIDERS = {}
 
     CUSTOM_MODELS_PATH = "data/custom_models.json"
-
-    NAPCAT_ENABLED = False
-
-    NAPCAT_WEBHOOK_HOST = "127.0.0.1"
-
-    NAPCAT_WEBHOOK_PORT = 8095
-
-    NAPCAT_WEBHOOK_PATH = "/chat/napcat"
-
-    NAPCAT_ACCESS_TOKEN = ""
-
-    NAPCAT_API_BASE = "http://127.0.0.1:3000"
-
-    NAPCAT_API_TOKEN = ""
-
-    NAPCAT_REPLY_ENABLED = True
-
-    NAPCAT_ALLOW_PRIVATE = True
-
-    NAPCAT_ALLOW_GROUP = False
-
-    NAPCAT_GROUP_REQUIRE_AT = True
-
-    NAPCAT_VOICE_REPLY_ENABLED = False
-
-    NAPCAT_VOICE_REPLY_PROBABILITY = 25
 
     REMOTE_CHAT_UI_APPEND = True
 
@@ -2519,101 +2480,10 @@ class SettingsDialog(QtWidgets.QDialog):
     def _load_gateway_settings(self):
         runtime = load_runtime_settings()
 
-        def _parse_id_list(value):
-            if isinstance(value, str):
-                return [
-                    item.strip()
-                    for item in re.split(r"[,，\n\s]+", value)
-                    if item.strip()
-                ]
-
-            if isinstance(value, list):
-                return [str(item).strip() for item in value if str(item).strip()]
-
-            return []
-
-        owner_ids_raw = runtime.get("napcat_owner_user_ids", [])
-
-        owner_ids = _parse_id_list(owner_ids_raw)
-
-        voice_probability_raw = runtime.get(
-            "napcat_voice_reply_probability", NAPCAT_VOICE_REPLY_PROBABILITY
-        )
-
-        try:
-            voice_probability = max(0, min(100, int(voice_probability_raw)))
-
-        except Exception:
-            voice_probability = int(NAPCAT_VOICE_REPLY_PROBABILITY)
+        from modules.external_settings import normalize_qq
 
         return {
-            "napcat_enabled": bool(runtime.get("napcat_enabled", NAPCAT_ENABLED)),
-            "napcat_webhook_host": str(
-                runtime.get("napcat_webhook_host", NAPCAT_WEBHOOK_HOST)
-                or NAPCAT_WEBHOOK_HOST
-            ),
-            "napcat_webhook_port": int(
-                runtime.get("napcat_webhook_port", NAPCAT_WEBHOOK_PORT)
-                or NAPCAT_WEBHOOK_PORT
-            ),
-            "napcat_webhook_path": str(
-                runtime.get("napcat_webhook_path", NAPCAT_WEBHOOK_PATH)
-                or NAPCAT_WEBHOOK_PATH
-            ),
-            "napcat_access_token": str(
-                runtime.get("napcat_access_token", NAPCAT_ACCESS_TOKEN) or ""
-            ),
-            "napcat_api_base": str(
-                runtime.get("napcat_api_base", NAPCAT_API_BASE) or NAPCAT_API_BASE
-            ),
-            "napcat_api_token": str(
-                runtime.get("napcat_api_token", NAPCAT_API_TOKEN) or ""
-            ),
-            "napcat_reply_enabled": bool(
-                runtime.get("napcat_reply_enabled", NAPCAT_REPLY_ENABLED)
-            ),
-            "napcat_allow_private": bool(
-                runtime.get("napcat_allow_private", NAPCAT_ALLOW_PRIVATE)
-            ),
-            "napcat_allow_group": bool(
-                runtime.get("napcat_allow_group", NAPCAT_ALLOW_GROUP)
-            ),
-            "napcat_group_require_at": bool(
-                runtime.get("napcat_group_require_at", NAPCAT_GROUP_REQUIRE_AT)
-            ),
-            "napcat_owner_user_ids": owner_ids,
-            "napcat_owner_label": str(
-                runtime.get("napcat_owner_label", "主人") or "主人"
-            ),
-            "napcat_image_vision_enabled": bool(
-                runtime.get("napcat_image_vision_enabled", True)
-            ),
-            "napcat_image_prompt": str(
-                runtime.get(
-                    "napcat_image_prompt",
-                    "请客观详细描述这张QQ图片的内容，并提取其中可用于回复的关键信息。",
-                )
-                or "请客观详细描述这张QQ图片的内容，并提取其中可用于回复的关键信息。"
-            ),
-            "napcat_voice_reply_enabled": bool(
-                runtime.get("napcat_voice_reply_enabled", NAPCAT_VOICE_REPLY_ENABLED)
-            ),
-            "napcat_voice_reply_probability": voice_probability,
-            "napcat_filter_mode": str(runtime.get("napcat_filter_mode", "off") or "off")
-            .strip()
-            .lower(),
-            "napcat_user_whitelist": _parse_id_list(
-                runtime.get("napcat_user_whitelist", [])
-            ),
-            "napcat_user_blacklist": _parse_id_list(
-                runtime.get("napcat_user_blacklist", [])
-            ),
-            "napcat_group_whitelist": _parse_id_list(
-                runtime.get("napcat_group_whitelist", [])
-            ),
-            "napcat_group_blacklist": _parse_id_list(
-                runtime.get("napcat_group_blacklist", [])
-            ),
+            **normalize_qq(runtime),
             "remote_chat_ui_append": bool(
                 runtime.get("remote_chat_ui_append", REMOTE_CHAT_UI_APPEND)
             ),
@@ -4101,30 +3971,9 @@ class SettingsDialog(QtWidgets.QDialog):
             except Exception as e:
                 apply_result = {"error": str(e)}
 
-        restart_sensitive_keys = {
-            "napcat_enabled",
-            "napcat_webhook_host",
-            "napcat_webhook_port",
-            "napcat_webhook_path",
-            "napcat_access_token",
-            "napcat_api_base",
-            "napcat_api_token",
-            "napcat_reply_enabled",
-            "napcat_allow_private",
-            "napcat_allow_group",
-            "napcat_group_require_at",
-            "napcat_owner_user_ids",
-            "napcat_owner_label",
-            "napcat_image_vision_enabled",
-            "napcat_image_prompt",
-            "napcat_voice_reply_enabled",
-            "napcat_voice_reply_probability",
-            "napcat_filter_mode",
-            "napcat_user_whitelist",
-            "napcat_user_blacklist",
-            "napcat_group_whitelist",
-            "napcat_group_blacklist",
-        }
+        from modules.external_settings import QQ_DEFAULTS
+
+        restart_sensitive_keys = QQ_DEFAULTS.keys()
 
         live_apply_ok = (
             bool(apply_result)

@@ -131,6 +131,8 @@ class ScreenSensor:
         self._sedentary_user_suppressed_until = 0.0
 
     def set_sedentary_popup_callback(self, callback):
+        import inspect
+        self._popup_accepts_message = callable(callback) and "role_message" in inspect.signature(callback).parameters
         self._sedentary_popup_callback = callback
 
     def set_sedentary_meme_selector(self, selector):
@@ -156,7 +158,7 @@ class ScreenSensor:
         self._sedentary_popup_in_flight = False
         self._sedentary_popup_shown_at = 0.0
 
-    def _show_sedentary_popup(self, app_name: str, active_minutes: int) -> None:
+    def _show_sedentary_popup(self, app_name: str, active_minutes: int, message: str = "") -> None:
         callback = self._sedentary_popup_callback
         if not callable(callback):
             return
@@ -183,6 +185,7 @@ class ScreenSensor:
                 active_minutes,
                 image_path,
                 self.acknowledge_sedentary_popup,
+                **({"role_message": message} if message and self._popup_accepts_message else {}),
             )
         except Exception as exc:
             self._sedentary_popup_in_flight = False
@@ -244,13 +247,26 @@ class ScreenSensor:
             reason="sedentary",
             source=source,
         )
-        self._show_sedentary_popup(alert_app_name, active_minutes)
         if self._loop:
             asyncio.run_coroutine_threadsafe(
-                self.chat_service.send_active_alert(alert_app_name, active_minutes),
+                self._deliver_sedentary_alert(alert_app_name, active_minutes),
                 self._loop,
             )
+        else:
+            self._show_sedentary_popup(alert_app_name, active_minutes)
         return True
+
+    async def _deliver_sedentary_alert(self, app_name: str, minutes: int):
+        alert = asyncio.create_task(self.chat_service.send_active_alert(app_name, minutes))
+        message = ""
+        try:
+            done, _ = await asyncio.wait({alert}, timeout=4.0)
+            if done:
+                message = await alert or ""
+            if not config.DND_MODE:
+                await asyncio.to_thread(self._show_sedentary_popup, app_name, minutes, message)
+        finally:
+            await alert
 
     def _debug_log(self, message: str):
         if self.debug_verbose:

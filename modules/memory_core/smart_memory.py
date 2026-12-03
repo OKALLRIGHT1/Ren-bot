@@ -135,6 +135,18 @@ class SmartMemoryManager:
                 return
             if not isinstance(raw, dict):
                 return
+            queue = raw.pop("_sleep_queue", {})
+            if isinstance(queue, dict):
+                pending = queue.get("turns")
+                if isinstance(pending, dict):
+                    for key, rows in pending.items():
+                        if "::" in key and isinstance(rows, list):
+                            self._dirty_turns[key] = [
+                                turn for turn in rows[-100:]
+                                if isinstance(turn, dict) and {"ts", "user", "assistant", "emotion"} <= turn.keys()
+                            ]
+                self._last_interaction_ts = float(queue.get("last_interaction") or self._last_interaction_ts)
+                self._last_consolidation_ts = float(queue.get("last_consolidation") or 0)
             for key, val in raw.items():
                 if not isinstance(val, dict):
                     continue
@@ -178,6 +190,10 @@ class SmartMemoryManager:
                 }
                 for k, b in self._blocks.items()
             }
+            pending = {k: v for k, v in self._dirty_turns.items() if v}
+            if pending:
+                payload["_sleep_queue"] = {"turns": pending, "last_interaction": self._last_interaction_ts,
+                                           "last_consolidation": self._last_consolidation_ts}
             tmp = self.storage_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.storage_path)
@@ -213,6 +229,8 @@ class SmartMemoryManager:
             )
             if seeded_profile and not block.identity_and_preferences:
                 block.identity_and_preferences = seeded_profile[:420]
+                self._blocks[key] = block
+                self._save()
             self._blocks[key] = block
             return block
 
@@ -245,6 +263,12 @@ class SmartMemoryManager:
             )
             if len(buf) > 100:
                 del buf[:-100]
+            try:
+                self._save()
+            except OSError as exc:
+                # Keep pending exchanges in memory for the next save attempt.
+                if self.logger:
+                    self.logger.warning("[SmartMemory] Cannot persist pending turns: %s", exc)
 
     # ------------------------------------------------------------------ Open Loops
 
@@ -453,13 +477,17 @@ class SmartMemoryManager:
 
     # ------------------------------------------------------------------ Sleep-Time Compute
 
+    def _ready_turns(self, turns, now):
+        return bool(turns) and (len(turns) >= self.min_dirty_turns_for_sleep or
+                                now - self._last_interaction_ts >= max(3600, self.idle_threshold_sec))
+
     def should_run_sleep_consolidation(self, now_ts: Optional[float] = None) -> bool:
         if self._consolidating:
             return False
         now_val = time.time() if now_ts is None else float(now_ts)
         with self._lock:
             has_enough_dirty = any(
-                len(turns) >= self.min_dirty_turns_for_sleep
+                self._ready_turns(turns, now_val)
                 for turns in self._dirty_turns.values()
             )
             if not has_enough_dirty:
@@ -492,7 +520,7 @@ class SmartMemoryManager:
                 pending_keys = [
                     k
                     for k, turns in self._dirty_turns.items()
-                    if force or len(turns) >= self.min_dirty_turns_for_sleep
+                    if force or self._ready_turns(turns, time.time())
                 ]
 
             for key in pending_keys:
@@ -549,7 +577,10 @@ class SmartMemoryManager:
                     timeout_sec=35.0,
                 )
                 parsed = _extract_json_dict(raw)
-                if not parsed:
+                if not parsed or not any(isinstance(parsed.get(k), kind) for k, kind in (
+                    ("identity_and_preferences", str), ("recent_life_arc", str), ("shared_bond", str),
+                    ("new_open_loops", list), ("resolved_loop_ids", list), ("superseded_topics", list),
+                )):
                     with self._lock:
                         self._last_consolidation_ts = time.time()
                     continue

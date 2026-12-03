@@ -14,9 +14,13 @@
 
 ## 当前接线（2026-08-18 之后）
 
-### 闲聊主路径
+### 当前默认对话路径
 
-一次桌面 / QQ 私聊大致是：
+桌面和 QQ 的正常实例在 `ChatService.process()` 完成入口处理后进入 `UnifiedAgentLoop`。角色提示、渠道、流式输出、模型回退和按需工具见 [V2 系统总览](V2_SYSTEM_OVERVIEW_AND_RESUME.md)。纯工具推理步耗尽后，允许一次禁用工具的结果总结。模型出错会通知用户，本轮跳过记忆和情感写入。
+
+### 兼容闲聊路径
+
+设置 `SUZU_USE_UNIFIED_LOOP=0` 时，桌面和 QQ 私聊的编排如下。传感器回合也保留兼容入口。
 
 1. `ChatService.process()` 装配 ctx、路由工具 / 日记 / 传感器
 2. 普通直聊：Character Thought（HTTP `timeout_sec` + `max_tokens`）→ 词法表情（默认 1 条）→ `AdvancedMemorySystem.build_prompt`（知识门控）→ 主回复 → 禁词守卫 → 展示
@@ -73,8 +77,8 @@
 | P4b | 已做 | 窄口齐；`process()` **不再**写入 `ctx["chat_service"]`。提示词技能层后来已整层删除 |
 | P5 | 已做 | 普通直聊 / Direct / 非流式工具 / 流式残留已有完整编排入口；Prompt 走 `PromptParts`；插件端口与 `AgentRuntime` 不再包整颗 `ChatService`。勾选表只留在本地，不再当进行中计划 |
 
-审查稿 7.5 的「按字面立刻删键会破发」是当时的风险；P4b 已经先补端口再撤键。`brain` 仍在。P5 已做：普通直聊走 `run_plain_chat()`；Direct 走 `run_direct_turn()`；非流式工具走 `run_non_stream_tool_turn()`；流式残留走 `run_stream_turn()`；闲聊与工具路径 Prompt 共用 `assemble_chat_context_messages()`；任务跟进 / 主动关心走 `FollowupService`；后台委托走 `run_background_delegate_task()`；屏幕/点歌走 `SensorEventService` / `run_music_event`；QQ 发送者/资料走 `GatewayContextService`；日记回填走 `DiaryService`；回复门控走 `reply_gatekeeper.should_reply`；插件端口不再保存整颗 `ChatService`；`AgentRuntime` 不再持有 `ChatService`。
+审查稿 7.5 的「按字面立刻删键会破发」是当时的风险；P4b 已经先补端口再撤键。`brain` 仍在。P5 的兼容编排已完成：兼容路径的普通直聊走 `run_plain_chat()`；Direct 走 `run_direct_turn()`；非流式工具走 `run_non_stream_tool_turn()`；流式残留走 `run_stream_turn()`；闲聊与工具路径 Prompt 共用 `assemble_chat_context_messages()`；任务跟进 / 主动关心走 `FollowupService`；后台委托走 `run_background_delegate_task()`；屏幕/点歌走 `SensorEventService` / `run_music_event`；QQ 发送者/资料走 `GatewayContextService`；日记回填走 `DiaryService`；回复门控走 `reply_gatekeeper.should_reply`；插件端口不再保存整颗 `ChatService`；`AgentRuntime` 不再持有 `ChatService`。
 
 **工具轮下一步（不是拆 ChatService）：** 第三波 schema 已在 `music_player` / `mode_preset` / `local_knowledge` / `diary_export`。direct（邮件、QQ 点歌、`user_files`）不改 type。HIGH（锁屏 / 执行代码 / 备份）没有确认测试不加 schema。计划：`docs/superpowers/plans/2026-08-21-tool-calling-function-call.md` §0.4 / PR8。
 
-仍进行中的大计划只留：`2026-07-16` 前后端分离、`2026-08-05` 连续性 Task 12、`2026-08-13` 知识/人设未做批次、`2026-08-21` 工具轮部分 function call（默认 `dual`，可回 `cmd`）、`2026-08-27` 本机 ASR 换 Qwen3-0.6B（代码已接，待下载模型）。做完的实施勾选表不要再加回 `superpowers/plans/`。
+仍进行中的大计划只留：`2026-07-16` 前后端分离、`2026-08-05` 连续性 Task 12、`2026-08-13` 知识/人设未做批次、`2026-08-21` 兼容工具轮部分 function call（默认 `dual`，可回 `cmd`）、`2026-08-27` 本机 ASR 换 Qwen3-0.6B（代码已接，每台机器独立检查 API 和模型）。做完的实施勾选表不要再加回 `superpowers/plans/`。

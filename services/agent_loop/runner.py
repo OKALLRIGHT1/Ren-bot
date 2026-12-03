@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from core.extension_bus import ExtensionBus, ToolExecutionOutput
 from core.llm.client import AsyncModelClient, get_async_model_client
@@ -16,6 +16,7 @@ from core.llm.types import ModelRequest, ToolCallRequest
 from core.prompt_composer import ComposedPrompt, PromptComposer
 from services.agent_loop.profiles import ChannelProfile, resolve_channel_profile
 from services.chat_support import output_coordinator
+from services.security.actor import resolve_actor_context
 
 _EMO_TAG_RE = re.compile(r"<\s*emo\s*=\s*([a-zA-Z_]+)\s*>", flags=re.IGNORECASE)
 _PURE_GREETING_SET = frozenset(
@@ -93,6 +94,8 @@ class AgentTurnOutcome:
     l0_hash: str = ""
     l1_hash: str = ""
     latency_ms: int = 0
+    model_failed: bool = False
+    gateway_images: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class UnifiedAgentLoop:
@@ -106,11 +109,15 @@ class UnifiedAgentLoop:
         smart_memory: Any = None,
         companion_mind: Any = None,
         event_bus: Any = None,
+        deliver_image_fn: Optional[Callable[..., Awaitable[bool]]] = None,
+        schedule_image_cleanup: Optional[Callable[[str], None]] = None,
         clean_text_fn: Optional[Callable[[str], str]] = None,
         apply_catchphrase_fn: Optional[Callable[[str], str]] = None,
         normalize_emo_fn: Optional[Callable[[str], Optional[str]]] = None,
         logger: Any = None,
     ) -> None:
+        self.deliver_image_fn = deliver_image_fn
+        self.schedule_image_cleanup = schedule_image_cleanup
         self.extension_bus = extension_bus
         self.model_client = model_client or get_async_model_client()
         self.smart_memory = smart_memory
@@ -168,8 +175,10 @@ class UnifiedAgentLoop:
             self.cancel_session_turn(turn_in.session_key)
             self._active_turns[turn_in.session_key] = (turn_id, cancel_event)
 
+        gateway_images: List[Dict[str, Any]] = []
         try:
             return await self._execute_turn_steps(
+                gateway_images=gateway_images,
                 turn_id=turn_id,
                 turn_in=turn_in,
                 prof=prof,
@@ -181,6 +190,34 @@ class UnifiedAgentLoop:
                 current = self._active_turns.get(turn_in.session_key)
                 if current and current[0] == turn_id:
                     self._active_turns.pop(turn_in.session_key, None)
+            if self.schedule_image_cleanup:
+                paths = dict.fromkeys(img["image_path"] for img in gateway_images if img.get("cleanup"))
+                for path in paths:
+                    try:
+                        self.schedule_image_cleanup(path)
+                    except Exception:
+                        if self.logger:
+                            self.logger.warning("Could not schedule image cleanup", exc_info=True)
+
+    async def _image_delivery_failures(
+        self, images: List[Dict[str, Any]], ctx: Dict[str, Any], cancel_event: asyncio.Event
+    ) -> List[str]:
+        failures = []
+        if not images or self.deliver_image_fn is None or not resolve_actor_context(ctx).is_remote_qq:
+            return failures
+        for image in images:
+            if cancel_event.is_set():
+                break
+            try:
+                sent = await self.deliver_image_fn(image["image_path"], ctx, caption="")
+            except Exception:
+                sent = False
+                if self.logger:
+                    self.logger.warning("QQ image delivery failed", exc_info=True)
+            if not sent:
+                fallback = str(image.get("fallback_text") or "").strip()
+                failures.append("图片发送失败。" + fallback)
+        return failures
 
     async def _execute_turn_steps(
         self,
@@ -190,6 +227,7 @@ class UnifiedAgentLoop:
         prof: ChannelProfile,
         cancel_event: asyncio.Event,
         t0: float,
+        gateway_images: List[Dict[str, Any]],
     ) -> AgentTurnOutcome:
         # 1. Assemble 4-layer byte-stable prompt
         core_mem_block = ""
@@ -201,7 +239,7 @@ class UnifiedAgentLoop:
         affective_summary = ""
         if prof.enable_affective_state and self.companion_mind is not None:
             affective_summary = self.companion_mind.render_state_for_prompt(
-                user_text=turn_in.user_text
+                user_text=turn_in.user_text, character_id=turn_in.character_id
             )
 
         ext_snippets = (
@@ -262,7 +300,9 @@ class UnifiedAgentLoop:
         final_reply = ""
         streamed_presenter = False
 
-        for step_idx in range(1, prof.max_steps + 1):
+        # A final answer-only request can summarize the last allowed tool batch.
+        for step_idx in range(1, prof.max_steps + 2):
+            answer_only = step_idx > prof.max_steps
             if cancel_event.is_set():
                 return AgentTurnOutcome(
                     reply="",
@@ -276,7 +316,7 @@ class UnifiedAgentLoop:
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                 )
 
-            if skip_tools_first_step and step_idx == 1:
+            if answer_only or (skip_tools_first_step and step_idx == 1):
                 step_specs = []
             else:
                 step_specs = self.extension_bus.get_core_tools_for_turn(
@@ -300,7 +340,7 @@ class UnifiedAgentLoop:
             )
 
             # Stream tokens incrementally while watching for tool calls
-            step_text, step_calls, curr_emo, step_streamed, was_cancelled = (
+            step_text, step_calls, curr_emo, step_streamed, stop_reason = (
                 await self._stream_single_step(
                     req=req,
                     turn_in=turn_in,
@@ -312,7 +352,9 @@ class UnifiedAgentLoop:
             )
             streamed_presenter = streamed_presenter or step_streamed
 
-            if was_cancelled:
+            if cancel_event.is_set():
+                stop_reason = "cancelled"
+            if stop_reason:
                 if step_streamed:
                     await self._emit(
                         "assistant.stream.end",
@@ -328,14 +370,25 @@ class UnifiedAgentLoop:
                     steps=step_idx,
                     streamed_to_presenter=streamed_presenter,
                     interrupted=True,
+                    model_failed=stop_reason == "error",
                     l0_hash=composed.l0_hash,
                     l1_hash=composed.l1_hash,
                     latency_ms=int((time.perf_counter() - t0) * 1000),
                 )
 
             # No tool calls -> final natural reply ready!
-            if not step_calls:
+            if answer_only or not step_calls:
                 final_reply = step_text.strip()
+                if answer_only and not final_reply:
+                    final_reply = "本轮工具调用次数已用完，暂时未能整理出最终答复。"
+                    if streamed_presenter:
+                        await self._emit(
+                            "assistant.stream.feed",
+                            chunk=final_reply,
+                            emotion=curr_emo,
+                            speak=turn_in.output_profile.get("speak", True),
+                            show_bubble=turn_in.output_profile.get("show_bubble", True),
+                        )
                 break
 
             # Prevent identical repeated tool call loop
@@ -361,6 +414,9 @@ class UnifiedAgentLoop:
                 if out.triggered:
                     triggered_any = True
                     used_tools.append(out.plugin_trigger or out.name)
+                gw_img = (out.meta or {}).get("gateway_image")
+                if isinstance(gw_img, dict) and gw_img.get("image_path"):
+                    gateway_images.append(dict(gw_img, image_path=str(gw_img["image_path"]).strip()))
                 admitted_from_search = (out.meta or {}).get("admitted_names") or []
                 for adm in admitted_from_search:
                     admitted_names.add(str(adm))
@@ -382,7 +438,10 @@ class UnifiedAgentLoop:
                         speak=turn_in.output_profile.get("speak", True),
                         show_bubble=turn_in.output_profile.get("show_bubble", True),
                     )
-                final_reply = confirm_hit.confirmation_prompt or confirm_hit.content
+                failures = await self._image_delivery_failures(gateway_images, turn_in.ctx, cancel_event)
+                if cancel_event.is_set():
+                    return AgentTurnOutcome(reply="", interrupted=True, steps=step_idx)
+                final_reply = "\n".join([*failures, confirm_hit.confirmation_prompt or confirm_hit.content])
                 return AgentTurnOutcome(
                     reply=final_reply,
                     emotion="neutral",
@@ -394,8 +453,18 @@ class UnifiedAgentLoop:
                     l0_hash=composed.l0_hash,
                     l1_hash=composed.l1_hash,
                     latency_ms=int((time.perf_counter() - t0) * 1000),
+                    gateway_images=gateway_images,
                 )
 
+        failures = await self._image_delivery_failures(gateway_images, turn_in.ctx, cancel_event)
+        if failures:
+            final_reply = "\n".join(failures)
+        if cancel_event.is_set():
+            if streamed_presenter:
+                await self._emit("assistant.stream.end", emotion=curr_emo,
+                                 speak=turn_in.output_profile.get("speak", True),
+                                 show_bubble=turn_in.output_profile.get("show_bubble", True))
+            return AgentTurnOutcome(reply="", interrupted=True, steps=step_idx)
         # Post-process reply (strip residual tags, apply character catchphrase)
         curr_emo, cleaned_reply, _seen = self._extract_leading_emo(final_reply, curr_emo)
         cleaned_reply = self.clean_text_fn(cleaned_reply).strip()
@@ -463,6 +532,7 @@ class UnifiedAgentLoop:
             l0_hash=composed.l0_hash,
             l1_hash=composed.l1_hash,
             latency_ms=latency_ms,
+            gateway_images=gateway_images,
         )
 
     async def _stream_single_step(
@@ -474,14 +544,14 @@ class UnifiedAgentLoop:
         curr_emo: str,
         can_stream_ui: bool,
         already_started: bool = False,
-    ) -> Tuple[str, Tuple[ToolCallRequest, ...], str, bool, bool]:
+    ) -> Tuple[str, Tuple[ToolCallRequest, ...], str, bool, str]:
         """Stream a single step; emit live text/TTS chunks on Desktop when no tool call is in progress."""
         raw_buffer = ""
         emitted_parts: List[str] = []
         calls: List[ToolCallRequest] = []
         stream_started = bool(already_started)
         emo_resolved = False
-        cancelled = False
+        stop_reason = ""
 
         async def _ensure_stream_started() -> None:
             nonlocal stream_started
@@ -528,10 +598,10 @@ class UnifiedAgentLoop:
                 continue
             if evt.kind == "finish":
                 if evt.finish_reason in {"cancelled", "error"}:
-                    cancelled = True
+                    stop_reason = evt.finish_reason
                 break
-            if evt.kind == "error" and evt.error and not raw_buffer and not calls:
-                raw_buffer = evt.error
+            if evt.kind == "error":
+                stop_reason = "error"
                 break
             if evt.kind != "text_delta" or not evt.text:
                 continue
@@ -578,9 +648,9 @@ class UnifiedAgentLoop:
         full_emitted = "".join(emitted_parts)
         if calls:
             # Tool step: return full raw text + tool calls without prematurely ending UI stream
-            return (full_emitted + raw_buffer).strip(), tuple(calls), curr_emo, stream_started, cancelled
+            return (full_emitted + raw_buffer).strip(), tuple(calls), curr_emo, stream_started, stop_reason
 
-        if can_stream_ui and raw_buffer.strip() and not cancelled:
+        if can_stream_ui and raw_buffer.strip() and not stop_reason:
             curr_emo, rem, found = self._extract_leading_emo(raw_buffer, curr_emo)
             if found and turn_in.live2d_enabled and not emo_resolved:
                 await self._emit(
@@ -591,6 +661,6 @@ class UnifiedAgentLoop:
                     reason="agent_loop_stream_emo",
                 )
             await _flush_chunk(rem)
-            return "".join(emitted_parts).strip(), (), curr_emo, stream_started, cancelled
+            return "".join(emitted_parts).strip(), (), curr_emo, stream_started, stop_reason
 
-        return (full_emitted + raw_buffer).strip(), (), curr_emo, stream_started, cancelled
+        return (full_emitted + raw_buffer).strip(), (), curr_emo, stream_started, stop_reason

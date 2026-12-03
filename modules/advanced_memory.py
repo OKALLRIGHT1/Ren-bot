@@ -2007,6 +2007,9 @@ Output ONLY "YES" or "NO".
                 short_ctx.pop()
                 continue
             break
+        if memory_intent in {"episode", "profile"}:
+            # A previous assistant guess is not evidence about the user.
+            short_ctx = [item for item in short_ctx if item.get("role") == "user"][-4:]
         messages += short_ctx[-self.max_short_term :]
         messages += [{"role": "user", "content": current_user_text}]
 

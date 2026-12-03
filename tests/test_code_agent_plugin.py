@@ -219,7 +219,7 @@ async def test_code_agent_natural_language_defaults_to_analyze(tmp_path):
     await asyncio.gather(*list(plugin._manager.tasks.values()))
     assert next(iter(plugin._manager.jobs.values()))["result"] == "analysis ok"
     assert runner.calls[0].provider == "codex_cli"
-    assert runner.calls[0].cwd == str(tmp_path)
+    assert Path(runner.calls[0].cwd) == tmp_path
 
 
 @pytest.mark.asyncio
@@ -236,4 +236,4 @@ async def test_code_agent_defaults_cwd_to_context_app_root(tmp_path):
     assert "已提交后台任务" in result
     await asyncio.gather(*list(plugin._manager.tasks.values()))
     assert next(iter(plugin._manager.jobs.values()))["result"] == "analysis ok"
-    assert runner.calls[0].cwd == str(tmp_path)
+    assert Path(runner.calls[0].cwd) == tmp_path

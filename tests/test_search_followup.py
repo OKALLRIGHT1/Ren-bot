@@ -83,9 +83,10 @@ def test_search_plugin_schema_defers_weather_and_stamps_today() -> None:
     from plugins.search.plugin import Plugin as SearchPlugin
 
     plugin = SearchPlugin()
-    description = plugin.get_tool_schema()["description"]
+    from services.chat_support.tool_schema import schema_for_tool
+    description = schema_for_tool(plugin, "search")["description"]
     assert "天气" in description
-    assert "info_gateway" in description
+    assert "get_weather" in description
     resolved = plugin._resolve_search_query("今天有什么新闻", {})
     year = str(datetime.now().year)
     assert resolved.startswith(f"{year}年 ")

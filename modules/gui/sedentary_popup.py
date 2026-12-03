@@ -149,6 +149,7 @@ def build_sedentary_popup_options(
     app_name: str,
     active_minutes: int,
     image_path_override: Any = None,
+    role_message: str = "",
 ) -> SedentaryPopupOptions:
     message_template = str(
         getattr(cfg, "SEDENTARY_POPUP_MESSAGE", DEFAULT_SEDENTARY_POPUP_MESSAGE)
@@ -162,6 +163,9 @@ def build_sedentary_popup_options(
         message = message_template.format_map(format_values)
     except Exception:
         message = message_template
+
+    if role_message and message_template == DEFAULT_SEDENTARY_POPUP_MESSAGE:
+        message = role_message
 
     return SedentaryPopupOptions(
         enabled=bool(getattr(cfg, "SEDENTARY_POPUP_ENABLED", True)),

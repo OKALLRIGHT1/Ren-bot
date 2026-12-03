@@ -360,6 +360,7 @@ def chat_env(monkeypatch):
             event_bus=event_bus or _EventBus(),
             logger=_Logger(),
             chat_gateway=gateway,
+            use_unified_loop=False,
         )
         service.personality = _Personality()
         service.learning = None
@@ -972,14 +973,18 @@ async def test_info_gateway_missing_city_does_not_force_execute(chat_env, monkey
     assert service.brain.short_term_memory[-1]["content"] == "请告诉我城市"
 
 
+@pytest.mark.parametrize(("user_text", "capability", "day"), [
+    ("帮我看一下长春今天的天气", "weather_now", ""),
+    ("帮我看一下长春明天要带伞吗", "weather_7d", "tomorrow"),
+])
 @pytest.mark.asyncio
 async def test_info_gateway_capability_gatekeeper_refines_weather_args(
-    chat_env, monkeypatch
+    chat_env, monkeypatch, user_text, capability, day
 ):
     replies = iter(
         [
             "我帮你查一下",
-            '{"capability_id":"info.weather_now","args":{"city":"长春"},"confidence":0.92}',
+            '{"capability_id":"info.%s","args":{"city":"长春"},"confidence":0.92}' % capability,
             "长春天气：晴",
         ]
     )
@@ -996,17 +1001,16 @@ async def test_info_gateway_capability_gatekeeper_refines_weather_args(
         tool_router=_ToolRouter(
             need_tools=True,
             triggers=["info_gateway"],
-            reason="capability:info.weather_now",
-            capability_id="info.weather_now",
-            capability_args={"city": "看一下长春"},
+            reason=f"capability:info.{capability}",
+            capability_id=f"info.{capability}",
+            capability_args={"city": "看一下长春", **({"day": day} if day else {})},
         ),
     )
 
-    await service.process("帮我看一下长春今天的天气", ctx={"source": "desktop"})
+    await service.process(user_text, ctx={"source": "desktop"})
 
-    assert plugin_manager.command_calls[0]["text"] == (
-        "[CMD: info_gateway | weather_now city=长春]"
-    )
+    suffix = f" day={day}" if day else ""
+    assert plugin_manager.command_calls[0]["text"] == f"[CMD: info_gateway | {capability} city=长春{suffix}]"
     assert service.brain.short_term_memory[-1]["content"] == "长春天气：晴"
 
 

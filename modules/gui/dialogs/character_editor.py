@@ -1,3 +1,4 @@
+from modules.motion_names import normalize_motion_name, is_generic_motion_group, iter_motion_groups
 import json
 import os
 import re
@@ -1081,14 +1082,6 @@ class CharacterEditorWidget(QtWidgets.QWidget):
                     pass
         return None
 
-    def _normalize_motion_name(self, raw_motion_name: str):
-        name = str(raw_motion_name or "").strip()
-        if not name:
-            return ""
-        if ":" in name:
-            return name
-        return f"Motion:{name}"
-
     def _motion_name_from_file(self, file_name: str):
         raw = str(file_name or "").replace("\\", "/").strip()
         if not raw:
@@ -1098,19 +1091,6 @@ class CharacterEditorWidget(QtWidgets.QWidget):
         name = re.sub(r"\.mtn$", "", name, flags=re.IGNORECASE)
         name = re.sub(r"\.[a-z0-9]+$", "", name, flags=re.IGNORECASE)
         return name.strip()
-
-    def _is_generic_motion_group(self, group_name: str):
-        group = str(group_name or "").strip().lower()
-        return group in {"", "motion", "motions", "idle", "tapbody"}
-
-    def _iter_motion_groups(self, raw_motion_refs):
-        if isinstance(raw_motion_refs, dict):
-            for group_name, items in raw_motion_refs.items():
-                if isinstance(items, list):
-                    yield str(group_name), items
-            return
-        if isinstance(raw_motion_refs, list):
-            yield "Motion", raw_motion_refs
 
     def _parse_model_meta(self, model_path: str):
         motions, expressions = [], []
@@ -1126,7 +1106,7 @@ class CharacterEditorWidget(QtWidgets.QWidget):
             refs = data.get("FileReferences", {})
 
             motion_refs = refs.get("Motions", {}) if isinstance(refs, dict) else {}
-            for group_name, motion_items in self._iter_motion_groups(motion_refs):
+            for group_name, motion_items in iter_motion_groups(motion_refs):
                 for idx, item in enumerate(motion_items):
                     if not isinstance(item, dict):
                         continue
@@ -1140,7 +1120,7 @@ class CharacterEditorWidget(QtWidgets.QWidget):
                     motion_name = (
                         str(raw_name).strip() if raw_name else f"{group_name}:{idx}"
                     )
-                    motion_name = self._normalize_motion_name(motion_name)
+                    motion_name = normalize_motion_name(motion_name)
                     motions.append(
                         {
                             "name": motion_name,
@@ -1174,21 +1154,21 @@ class CharacterEditorWidget(QtWidgets.QWidget):
 
             if not motions:
                 legacy_motions = data.get("motions", {})
-                for group_name, motion_items in self._iter_motion_groups(
+                for group_name, motion_items in iter_motion_groups(
                     legacy_motions
                 ):
                     for idx, item in enumerate(motion_items):
                         if isinstance(item, dict):
                             file_name = str(item.get("file") or item.get("File") or "").strip()
                             raw_name = item.get("name") or item.get("Name") or item.get("mtn")
-                            if not raw_name and not self._is_generic_motion_group(group_name):
+                            if not raw_name and not is_generic_motion_group(group_name):
                                 raw_name = group_name
                             if not raw_name:
                                 raw_name = self._motion_name_from_file(file_name)
                         else:
                             raw_name = (
                                 group_name
-                                if not self._is_generic_motion_group(group_name)
+                                if not is_generic_motion_group(group_name)
                                 else self._motion_name_from_file(str(item)) or str(item)
                             )
                         motion_name = (

@@ -513,6 +513,7 @@ class SensorEventService:
                 from modules.model_catalog import (
                     attach_images_to_last_user_message,
                     chat_route_has_vision,
+                    multimodal_chat_chain,
                 )
             except Exception:
                 attach_images_to_last_user_message = None
@@ -536,6 +537,7 @@ class SensorEventService:
                     messages,
                     task_type="sensor_vision_talk",
                     caller="sensor_vision_talk",
+                    model_keys_override=multimodal_chat_chain(),
                 )
                 observation_event_id = (
                     context.record_observation("屏幕截图（聊天模型直看）", "vision")

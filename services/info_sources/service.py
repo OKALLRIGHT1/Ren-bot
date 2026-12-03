@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+from dataclasses import replace
 import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Optional
 
-from services.info_sources.models import InfoSourceResult
+from services.info_sources.cache import QueryCache
+from services.info_sources.config_manager import configured_sources
+from services.info_sources.providers.public import CHINA_TZ
+from services.info_sources.models import InfoSourceProvider, InfoSourceResult
 from services.info_sources.providers.alapi import AlapiProvider
 from services.info_sources.providers.anilist import AnilistAnimeProvider
 
@@ -22,10 +27,10 @@ DEFAULT_DAILY_FALLBACKS = {
     "it_news": [],
 }
 
-DAILY_CAPABILITY_ALIASES = {
-    "world_news": ("world_news", "zaobao"),
-    "moyu": ("moyu", "holiday"),
-}
+SOURCE_ALIASES = {"world_news": ("world_news", "zaobao"), "holiday": ("holiday", "moyu")}
+LIST_CAPABILITIES = {"today_anime", "world_news", "holiday", "bili_hot", "it_news"}
+DEFAULT_TTL = {"weather_now": 600, "weather_7d": 1800, "today_anime": 86400, "world_news": 1800,
+               "holiday": 86400, "bili_hot": 600, "it_news": 1800, "exchange_rate": 3600, "hitokoto": 3600}
 
 NUMBER_PREFIX_PATTERN = re.compile(r"^\d+[\.\、\s]*")
 
@@ -35,99 +40,124 @@ class InfoSourceService:
         self,
         token_getter: Callable[[], str],
         alapi_provider: Optional[AlapiProvider] = None,
-        providers: Optional[Iterable[AlapiProvider]] = None,
+        providers: Optional[Iterable[InfoSourceProvider]] = None,
         builtin_fetchers: Optional[Dict[str, Fetcher]] = None,
         endpoint_dir: str | Path | None = None,
         source_root: str | Path | None = None,
         daily_fallbacks: Optional[Dict[str, Any]] = None,
         include_default_providers: bool = True,
     ):
-        self.token_getter = token_getter
-        self.alapi_provider = alapi_provider
-        if self.alapi_provider is None and endpoint_dir is not None:
-            self.alapi_provider = AlapiProvider(endpoint_dir, token_getter)
         self.providers = list(providers or [])
-        if self.alapi_provider is not None and self.alapi_provider not in self.providers:
-            self.providers.insert(0, self.alapi_provider)
+        if alapi_provider is None and endpoint_dir is not None:
+            alapi_provider = AlapiProvider(endpoint_dir, token_getter)
+        if alapi_provider is not None and alapi_provider not in self.providers:
+            self.providers.insert(0, alapi_provider)
         if source_root is not None:
-            self.providers.extend(self._load_providers_from_root(source_root))
-        if include_default_providers and not any(
-            getattr(provider, "name", "") == "anilist" for provider in self.providers
+            self.providers[:0] = configured_sources(source_root, lambda name: token_getter() if name == "alapi" else "")
+        self.builtin_fetchers = dict(builtin_fetchers or {})
+        if include_default_providers and "today_anime" not in self.builtin_fetchers and not any(
+            p.name == "anilist" for p in self.providers
         ):
             self.providers.append(AnilistAnimeProvider())
-        if self.alapi_provider is None:
-            for provider in self.providers:
-                if getattr(provider, "name", "") == "alapi":
-                    self.alapi_provider = provider
-                    break
-        self.builtin_fetchers = dict(builtin_fetchers or {})
-        self.daily_fallbacks = {
-            **DEFAULT_DAILY_FALLBACKS,
-            **dict(daily_fallbacks or {}),
-        }
+        self.daily_fallbacks = {**DEFAULT_DAILY_FALLBACKS, **dict(daily_fallbacks or {})}
+        self.cache = QueryCache()
+        self.daily_cache = None
+        self.catalog_signature = ""
 
     def list_capabilities(self) -> list[str]:
         capabilities = set(self.builtin_fetchers)
         for provider in self.providers:
             capabilities.update(provider.list_capabilities())
+        capabilities.update(name for name, aliases in SOURCE_ALIASES.items() if capabilities.intersection(aliases))
         return sorted(capabilities)
 
-    async def fetch(self, capability: str, **params: Any) -> InfoSourceResult:
-        capability = str(capability or "").strip()
+    def _sources(self, capability):
         for provider in self.providers:
-            if provider.has_capability(capability):
-                return await provider.fetch(capability, **params)
+            available = getattr(provider, "is_available", None) or provider.has_capability
+            for name in SOURCE_ALIASES.get(capability, (capability,)):
+                if available(name):
+                    yield provider, name
+                    break
+
+    def is_available(self, capability):
+        return capability in self.builtin_fetchers or next(self._sources(capability), None) is not None
+
+    async def fetch(self, capability: str, **params: Any) -> InfoSourceResult:
+        capability = str(capability).strip()
+        if capability in ("weather_now", "weather_7d") and not has_weather_location(params):
+            return InfoSourceResult(False, capability, error="请告诉我要查询哪个城市的天气。")
+        limit = None
+        if capability in LIST_CAPABILITIES:
+            limit = self._param_limit(params, 5)
+            params.pop("limit", None)
+            params.pop("max_count", None)
+        if capability == "today_anime":
+            # Both consumers fetch the same page, then select their own display length.
+            params["limit"] = max(50, limit)
+        key = (capability, json.dumps(params, ensure_ascii=False, sort_keys=True))
+        result = await self.cache.read(key, lambda: self._fetch_source(capability, params))
+        if limit and isinstance(result.data, list):
+            return replace(result, data=result.data[:limit], summary="")
+        return result
+
+    async def _fetch_source(self, capability, params):
+        today = datetime.now(CHINA_TZ).date()
+        if self.daily_cache and capability == "today_anime" and params["limit"] == 50:
+            saved = self.daily_cache.read_today("today_anime_full", today)
+            if isinstance(saved, dict) and saved.get("signature") == self.catalog_signature and saved.get("data"):
+                return InfoSourceResult(True, capability, saved["provider"], saved["data"], cached=True,
+                                        meta={"timezone": "Asia/Shanghai"}), 86400
+        errors = []
+        for provider, source in self._sources(capability):
+            try:
+                result = await provider.fetch(source, **params)
+                if result.ok:
+                    data = result.data
+                    if capability == "holiday":
+                        data = self._holiday_rows(data, today)
+                    elif capability == "world_news":
+                        data = self._normalize_world_news(data, 200)
+                    elif capability == "hitokoto":
+                        data = self._normalize_hitokoto(data)
+                    if data is not None and (capability not in LIST_CAPABILITIES or data):
+                        result = replace(result, capability=capability, data=data)
+                        ttl = result.meta.get("cache_ttl_sec", DEFAULT_TTL.get(capability, 0))
+                        if capability in {"today_anime", "holiday", "world_news"}:
+                            result.meta["timezone"] = "Asia/Shanghai"
+                        if self.daily_cache and capability == "today_anime" and params["limit"] == 50 and ttl == 86400:
+                            try:
+                                self.daily_cache.write_today("today_anime_full", {"provider": result.provider, "data": data, "signature": self.catalog_signature}, today)
+                            except OSError:
+                                pass  # The query succeeded even if the disk cache is unavailable.
+                        return result, ttl
+                errors.append(f"{provider.name}: {result.error or '没有可用数据'}")
+            except Exception as exc:
+                errors.append(f"{provider.name}: {exc}")
         fetcher = self.builtin_fetchers.get(capability)
-        if fetcher is None:
-            return InfoSourceResult(
-                ok=False,
-                capability=capability,
-                error=f"unknown info source capability: {capability}",
-            )
-        try:
-            data = await self._call_fetcher(fetcher, **params)
-        except Exception as exc:
-            return InfoSourceResult(ok=False, capability=capability, error=str(exc))
-        return InfoSourceResult(
-            ok=data is not None,
-            capability=capability,
-            provider="builtin",
-            data=data,
-            summary=self._summarize_data(capability, data),
-        )
+        if fetcher is not None:
+            try:
+                data = await self._call_fetcher(fetcher, **params)
+                return InfoSourceResult(self._has_value(data), capability, "builtin", data), 0
+            except Exception as exc:
+                errors.append(str(exc))
+        return InfoSourceResult(False, capability, error=" / ".join(errors) or f"没有可用数据源：{capability}"), 0
 
-    def _load_providers_from_root(self, source_root: str | Path) -> list[AlapiProvider]:
-        root = Path(source_root)
-        providers: list[AlapiProvider] = []
-        if not root.exists():
-            return providers
-        for provider_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-            provider_id = provider_dir.name
-            base_url = "https://v3.alapi.cn" if provider_id == "alapi" else ""
-            token_param = "token"
-            provider_config = provider_dir / "provider.json"
-            if provider_config.exists():
-                try:
-                    import json
-
-                    data = json.loads(provider_config.read_text(encoding="utf-8-sig"))
-                except Exception:
-                    data = {}
-                if isinstance(data, dict):
-                    base_url = str(data.get("base_url") or base_url).strip()
-                    token_param = str(data.get("token_param") or token_param).strip()
-            if not base_url:
+    @staticmethod
+    def _holiday_rows(data, today):
+        if isinstance(data, dict):
+            data = data.get("days") or data.get("list")
+        rows = []
+        for entry in data or []:
+            if not isinstance(entry, dict) or entry.get("is_off_day") not in (0, 1, "0", "1"):
                 continue
-            providers.append(
-                AlapiProvider(
-                    endpoint_dir=provider_dir,
-                    token_getter=self.token_getter,
-                    base_url=base_url,
-                    name=provider_id,
-                    token_param=token_param,
-                )
-            )
-        return providers
+            try:
+                stamp = date.fromisoformat(entry.get("date", ""))
+            except (ValueError, TypeError):
+                continue
+            if stamp >= today and entry.get("name"):
+                rows.append({"name": entry["name"], "date": stamp.isoformat(),
+                             "is_off_day": int(entry["is_off_day"]), "days_left": (stamp - today).days})
+        return sorted(rows, key=lambda item: item["date"])
 
     async def fetch_daily_bundle(
         self,
@@ -202,47 +232,15 @@ class InfoSourceService:
         return final
 
     async def _fetch_daily_source(self, capability: str, params: Dict[str, Any]) -> Any:
-        for source_capability in self._daily_capability_candidates(capability):
-            if self.alapi_provider is None:
-                break
-            if source_capability not in self.alapi_provider.list_capabilities():
-                continue
-            result = await self.alapi_provider.fetch(
-                source_capability, **self._external_daily_params(params)
-            )
+        if capability == "moyu":
+            # The report shows one countdown per holiday. The query tool also exposes makeup workdays.
+            result = await self.fetch("holiday", limit=366)
             if result.ok:
-                return self._normalize_daily_source(capability, result.data, params)
-
-        fetcher = self.builtin_fetchers.get(capability)
-        if fetcher is not None:
-            try:
-                return await self._call_fetcher(fetcher, **params)
-            except Exception:
+                return self._normalize_holidays(result.data, self._param_limit(params, 3))
+            if "moyu" not in self.builtin_fetchers:
                 return None
         result = await self.fetch(capability, **params)
         return result.data if result.ok else None
-
-    def _daily_capability_candidates(self, capability: str) -> tuple[str, ...]:
-        capability = str(capability or "").strip()
-        return DAILY_CAPABILITY_ALIASES.get(capability, (capability,))
-
-    def _external_daily_params(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        return {
-            key: value
-            for key, value in params.items()
-            if key not in {"limit", "max_count"}
-        }
-
-    def _normalize_daily_source(
-        self, capability: str, data: Any, params: Dict[str, Any]
-    ) -> Any:
-        if capability == "world_news":
-            return self._normalize_world_news(data, self._param_limit(params, 5))
-        if capability == "moyu":
-            return self._normalize_holidays(data, self._param_limit(params, 3))
-        if capability == "hitokoto":
-            return self._normalize_hitokoto(data)
-        return data
 
     def _param_limit(self, params: Dict[str, Any], default: int) -> int:
         for key in ("limit", "max_count"):
@@ -284,42 +282,11 @@ class InfoSourceService:
     def _normalize_holidays(self, data: Any, max_count: int) -> list[Dict[str, Any]]:
         if not isinstance(data, list):
             return []
-        today = date.today()
-        processed: list[Dict[str, Any]] = []
-        seen: set[str] = set()
+        days = {}
         for item in data:
-            if not isinstance(item, dict):
-                continue
-            if item.get("is_off_day") != 1:
-                continue
-            date_str = str(item.get("date") or "").strip()
-            if not date_str:
-                continue
-            try:
-                holiday_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-            except ValueError:
-                continue
-            if holiday_date < today:
-                continue
-            name = str(item.get("name") or "未知").strip() or "未知"
-            days_left = (holiday_date - today).days
-            if name in seen:
-                for idx, existing in enumerate(processed):
-                    if existing["name"] == name and days_left < existing["days_left"]:
-                        processed[idx] = {
-                            "name": name,
-                            "days_left": days_left,
-                            "date": date_str,
-                        }
-                        break
-            else:
-                seen.add(name)
-                processed.append({"name": name, "days_left": days_left, "date": date_str})
-        processed.sort(key=lambda item: item["days_left"])
-        return [
-            {"name": item["name"], "days_left": item["days_left"]}
-            for item in processed[:max_count]
-        ]
+            if item["is_off_day"]:
+                days.setdefault(item["name"], item["days_left"])
+        return [{"name": name, "days_left": count} for name, count in list(days.items())[:max_count]]
 
     async def _call_fetcher(self, fetcher: Fetcher, **params: Any) -> Any:
         kwargs = self._filter_kwargs(fetcher, params)
@@ -357,9 +324,9 @@ class InfoSourceService:
             return value[:limit]
         return value
 
-    def _summarize_data(self, capability: str, data: Any) -> str:
-        if isinstance(data, list):
-            return f"{capability}: {len(data)} items"
-        if isinstance(data, dict):
-            return f"{capability}: {len(data)} fields"
-        return str(data or "")
+
+
+def has_weather_location(params):
+    return any(str(params.get(key) or "").strip() for key in ("city", "city_id", "ip")) or all(
+        params.get(key) is not None and str(params[key]).strip() for key in ("lat", "lon")
+    )

@@ -1,4 +1,4 @@
-export type ThemeId = "midnight" | "sakura" | "velvet" | "emerald";
+export type ThemeId = "tomori" | "sakura" | "midnight" | "velvet" | "emerald";
 
 export interface ThemeSpec {
   id: ThemeId;
@@ -23,6 +23,54 @@ export interface ThemeSpec {
 }
 
 export const THEMES: Record<ThemeId, ThemeSpec> = {
+  tomori: {
+    id: "tomori",
+    name: "晴空水波",
+    subtitle: "高松灯 · 水族馆晴昼",
+    mode: "light",
+    swatch: ["#eff6fb", "#77bbdd", "#5bb9b2"],
+    vars: {
+      "--bg-canvas": "#eef5fa",
+      "--bg-sidebar": "rgba(255, 255, 255, 0.82)",
+      "--bg-header": "rgba(250, 253, 255, 0.78)",
+      "--bg-card-top": "rgba(255, 255, 255, 0.90)",
+      "--bg-card-bottom": "rgba(247, 251, 255, 0.86)",
+      "--bg-soft": "rgba(232, 243, 251, 0.72)",
+      "--bg-input": "rgba(255, 255, 255, 0.94)",
+      "--bg-hover": "rgba(119, 187, 221, 0.14)",
+      "--border-color": "rgba(176, 208, 230, 0.65)",
+      "--border-subtle": "rgba(197, 221, 238, 0.68)",
+      "--text-primary": "#1c2e3f",
+      "--text-secondary": "#466075",
+      "--text-muted": "#748da3",
+      "--accent": "#4699ce",
+      "--accent-2": "#5bb9b2",
+      "--accent-soft": "rgba(119, 187, 221, 0.18)",
+      "--accent-border": "rgba(104, 178, 216, 0.48)",
+      "--accent-fg": "#ffffff",
+      "--glow-1": "rgba(119, 187, 221, 0.28)",
+      "--glow-2": "rgba(122, 210, 198, 0.20)",
+      "--glow-3": "rgba(254, 243, 218, 0.42)",
+      "--shadow-card": "0 8px 26px rgba(59, 114, 154, 0.08)",
+      "--cell-empty": "rgba(223, 237, 247, 0.90)",
+      "--cell-empty-border": "rgba(184, 212, 232, 0.78)",
+      "--cell-future": "rgba(240, 247, 252, 0.92)",
+      "--cell-future-border": "rgba(205, 225, 240, 0.72)",
+    },
+    chart: {
+      barStart: "#5bb9b2",
+      barEnd: "rgba(91, 185, 178, 0.18)",
+      line: "#4699ce",
+      areaStart: "rgba(119, 187, 221, 0.30)",
+      areaEnd: "rgba(119, 187, 221, 0.0)",
+      axisLine: "#cfe2f0",
+      axisText: "#748da3",
+      splitLine: "rgba(197, 221, 238, 0.60)",
+      tooltipBg: "rgba(255, 255, 255, 0.96)",
+      tooltipBorder: "rgba(119, 187, 221, 0.50)",
+      tooltipText: "#1c2e3f",
+    },
+  },
   midnight: {
     id: "midnight",
     name: "午夜极光",
@@ -214,13 +262,14 @@ export const THEMES: Record<ThemeId, ThemeSpec> = {
 };
 
 export const THEME_LIST: ThemeSpec[] = [
-  THEMES.midnight,
+  THEMES.tomori,
   THEMES.sakura,
+  THEMES.midnight,
   THEMES.velvet,
   THEMES.emerald,
 ];
 
-const STORAGE_KEY = "suzu_webui_theme";
+const STORAGE_KEY = "suzu_webui_theme_v2";
 
 export function loadSavedTheme(): ThemeId {
   try {
@@ -229,11 +278,11 @@ export function loadSavedTheme(): ThemeId {
   } catch {
     // ignore storage errors
   }
-  return "midnight";
+  return "tomori";
 }
 
 export function applyTheme(themeId: ThemeId): ThemeSpec {
-  const spec = THEMES[themeId] || THEMES.midnight;
+  const spec = THEMES[themeId] || THEMES.tomori;
   const root = document.documentElement;
   root.setAttribute("data-theme", spec.id);
   root.setAttribute("data-mode", spec.mode);

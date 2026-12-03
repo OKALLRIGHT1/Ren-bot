@@ -127,10 +127,9 @@ def format_inner_invocation(inner: Any, arguments: Optional[Dict[str, Any]], too
     if not callable(formatter):
         return None
     payload = dict(arguments or {})
-    try:
-        formatted = formatter(payload, tool_name=tool_name)
-    except TypeError:
-        formatted = formatter(payload)
+    from modules.plugin_contract import call_plugin_hook
+
+    formatted = call_plugin_hook(formatter, payload, tool_name=tool_name)
     if formatted is None:
         return None
     return str(formatted).strip()

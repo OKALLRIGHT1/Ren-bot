@@ -40,6 +40,7 @@ async def test_send_active_alert_prompt_uses_work_duration(monkeypatch):
     await service.send_active_alert("电脑", 45)
 
     prompt = captured["messages"][1]["content"]
-    assert "连续工作了 45 分钟" in prompt
+    assert "连续使用电脑 45 分钟" in prompt
+    assert "当前应用为 电脑" in prompt
     assert "坐了" not in prompt
     assert captured["reply"] == "起来走动一下"

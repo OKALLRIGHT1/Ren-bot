@@ -99,6 +99,14 @@ def measure(mode, start, delay, idle_only):
         return ChatCompletionResult(text=REPLY)
 
     chat.chat_with_ai = plain_reply
+    from core.llm.client import AsyncModelClient
+    from core.llm.types import ModelStreamEvent
+
+    async def streamed_reply(self, request):
+        yield ModelStreamEvent(kind="text_delta", text=REPLY)
+        yield ModelStreamEvent(kind="finish", finish_reason="stop")
+
+    AsyncModelClient.astream = streamed_reply
     chat.chat_complete = completion
     chat.chat_with_ai_stream = None
 
@@ -167,7 +175,7 @@ def measure(mode, start, delay, idle_only):
                 mark("reply", begin)
 
         ui._append_history_message = observe
-        ui._input.setPlainText("你好呀")
+        ui._input.setPlainText("还记得我之前提过的笔记本吗？")
         ui._input.sendRequested.emit()
         while "reply" not in results:
             ui._app.processEvents()

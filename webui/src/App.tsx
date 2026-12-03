@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   BookOpen,
+  Compass,
   Cpu,
   FileText,
   HeartPulse,
@@ -12,16 +13,26 @@ import {
   Puzzle,
   RefreshCw,
   Shield,
+  Sparkles,
   Users,
   Wifi,
   Check,
 } from "lucide-react";
-import { api, UnauthorizedError, type AuthStatus, type MonitorOverview } from "./api";
+import {
+  api,
+  UnauthorizedError,
+  type AuthStatus,
+  type CharacterBadgeData,
+  type MonitorOverview,
+} from "./api";
 import { applyTheme, loadSavedTheme, THEME_LIST, THEMES, type ThemeId } from "./themes";
+import { CharacterBadge } from "./components/CharacterBadge";
 import { LoginView } from "./components/LoginView";
 import { DashboardTab } from "./components/DashboardTab";
 import { HeartbeatTab } from "./components/HeartbeatTab";
 import { DiaryTab } from "./components/DiaryTab";
+import { GachaHubTab } from "./components/GachaHubTab";
+import { InfoCenterTab } from "./components/InfoCenterTab";
 import { PluginsTab } from "./components/PluginsTab";
 import { ModelsTab } from "./components/ModelsTab";
 import { CharactersServicesTab } from "./components/CharactersServicesTab";
@@ -34,6 +45,8 @@ type TabId =
   | "dashboard"
   | "heartbeat"
   | "diary"
+  | "gacha_hub"
+  | "info_center"
   | "plugins"
   | "models"
   | "characters"
@@ -58,16 +71,18 @@ const NAV_GROUPS: Array<{
   }>;
 }> = [
   {
-    title: "纸质手账本",
+    title: "手账与日常",
     items: [
       { id: "diary", label: "角色日记本", icon: BookOpen, badge: "纸本" },
     ],
   },
   {
-    title: "电子中控台",
+    title: "陪伴空间",
     items: [
-      { id: "dashboard", label: "总控首页", icon: Home },
+      { id: "dashboard", label: "陪伴首页", icon: Home },
       { id: "heartbeat", label: "主动陪伴与心跳", icon: HeartPulse },
+      { id: "gacha_hub", label: "抽卡分析中心", icon: Sparkles },
+      { id: "info_center", label: "信息查询中心", icon: Compass },
       { id: "plugins", label: "插件与能力", icon: Puzzle },
     ],
   },
@@ -79,7 +94,7 @@ const NAV_GROUPS: Array<{
     ],
   },
   {
-    title: "可观测与安全",
+    title: "运行观测",
     items: [
       { id: "usage", label: "用量与成本", icon: BarChart3 },
       { id: "requests", label: "请求与日志", icon: Activity },
@@ -105,9 +120,10 @@ export const App: React.FC = () => {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [overview, setOverview] = useState<MonitorOverview | null>(null);
+  const [charBadge, setCharBadge] = useState<CharacterBadgeData | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const theme = THEMES[themeId] || THEMES.midnight;
+  const theme = THEMES[themeId] || THEMES.tomori;
 
   useEffect(() => {
     applyTheme(themeId);
@@ -160,6 +176,9 @@ export const App: React.FC = () => {
     try {
       const data = await api.overview({ days, model: modelFilter, task_type: taskFilter });
       setOverview(data);
+      if (!(data.capabilities?.gacha_hub || data.capabilities?.hsr_gacha)) {
+        setTab((current) => (current === "gacha_hub" ? "dashboard" : current));
+      }
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         setAuth((prev) => (prev ? { ...prev, authenticated: false, requires_login: true } : prev));
@@ -172,6 +191,27 @@ export const App: React.FC = () => {
   useEffect(() => {
     fetchOverview();
   }, [fetchOverview, refreshSeq]);
+
+  const activeCharId = overview?.companion.active_character?.id || "";
+  const activeCostume = overview?.companion.active_character?.current_costume || "";
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    let cancelled = false;
+    api
+      .getCurrentCharacterBadge()
+      .then((res) => {
+        if (!cancelled && res.ok && res.data) {
+          setCharBadge(res.data);
+        }
+      })
+      .catch(() => {
+        // fallback gracefully to monogram
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [auth?.authenticated, activeCharId, activeCostume, refreshSeq]);
 
   useEffect(() => {
     if (!autoRefresh || !auth?.authenticated) return;
@@ -211,21 +251,22 @@ export const App: React.FC = () => {
       <aside className="w-60 shrink-0 border-r app-sidebar flex flex-col justify-between p-3.5">
         <div className="space-y-5">
           {/* Brand */}
-          <div className="flex items-center gap-2.5 px-2.5 py-1.5">
-            <div
-              className="w-9 h-9 rounded-xl flex items-center justify-center font-black text-sm shadow-md"
-              style={{
-                background: "linear-gradient(135deg, var(--accent), var(--accent-2))",
-                color: "var(--accent-fg)",
-              }}
-            >
-              {(overview?.companion.active_character?.name || "S").slice(0, 1).toUpperCase()}
-            </div>
-            <div className="min-w-0">
+          <div className="flex items-center gap-3 px-2 py-2 rounded-2xl soft-panel">
+            <CharacterBadge
+              badge={charBadge}
+              name={overview?.companion.active_character?.name || "Suzu"}
+              size="md"
+            />
+            <div className="min-w-0 flex-1">
               <div className="text-sm font-bold tracking-tight text-main truncate">
-                {overview?.companion.active_character?.name || "SUZU"} V2
+                {overview?.companion.active_character?.name || "Suzu"}
               </div>
-              <div className="text-[10px] text-muted">Companion Control Center</div>
+              <div className="text-[11px] text-muted flex items-center gap-1.5 truncate mt-0.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                <span className="truncate">
+                  {activeCostume ? `${activeCostume} · 陪伴中` : "静静陪伴中"}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -237,6 +278,7 @@ export const App: React.FC = () => {
                   {group.title}
                 </div>
                 {group.items.map((item) => {
+                  if (item.id === "gacha_hub" && !(overview?.capabilities?.gacha_hub || overview?.capabilities?.hsr_gacha)) return null;
                   const Icon = item.icon;
                   const active = tab === item.id;
                   return (
@@ -250,7 +292,7 @@ export const App: React.FC = () => {
                       <Icon className="w-4 h-4 shrink-0" />
                       <span className="truncate flex-1 text-left">{item.label}</span>
                       {item.badge && (
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-500/15 text-amber-400 border border-amber-400/30 shrink-0">
+                        <span className="px-1.5 py-0.5 rounded-full text-[9px] font-semibold border badge-warn shrink-0">
                           {item.badge}
                         </span>
                       )}
@@ -446,6 +488,7 @@ export const App: React.FC = () => {
               {tab === "dashboard" && (
                 <DashboardTab
                   overview={overview}
+                  charBadge={charBadge}
                   rangeLabel={rangeLabel}
                   theme={theme}
                   onRefresh={() => setRefreshSeq((s) => s + 1)}
@@ -460,6 +503,10 @@ export const App: React.FC = () => {
                   characterName={overview.companion.active_character?.name || "Suzu"}
                   themeId={themeId}
                 />
+              )}
+              {tab === "gacha_hub" && (overview.capabilities?.gacha_hub || overview.capabilities?.hsr_gacha) && <GachaHubTab />}
+              {tab === "info_center" && (
+                <InfoCenterTab onOverviewRefresh={() => setRefreshSeq((s) => s + 1)} />
               )}
               {tab === "plugins" && (
                 <PluginsTab onOverviewRefresh={() => setRefreshSeq((s) => s + 1)} />

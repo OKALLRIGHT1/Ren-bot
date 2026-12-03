@@ -176,11 +176,32 @@ class MonitorService:
             dnd = False
 
         hb_cfg = load_companion_settings()
+        rt_settings = load_runtime_settings()
+        napcat_owners = rt_settings.get("napcat_owner_user_ids")
+        canonical_qq = ""
+        if isinstance(napcat_owners, list) and napcat_owners:
+            canonical_qq = str(napcat_owners[0] or "").strip()
+        elif isinstance(napcat_owners, str) and napcat_owners.strip():
+            canonical_qq = napcat_owners.replace(";", ",").split(",")[0].strip()
+        if not canonical_qq:
+            try:
+                from config import NAPCAT_OWNER_USER_IDS
+
+                if NAPCAT_OWNER_USER_IDS:
+                    canonical_qq = str(NAPCAT_OWNER_USER_IDS[0] or "").strip()
+            except Exception:
+                pass
+        resolved_qq_owner = canonical_qq or hb_cfg.heartbeat_qq_owner_id
         mind_state: Dict[str, Any] = {}
         open_loops: List[Dict[str, Any]] = []
         proactive_today = 0
 
-        active_char = {"id": "default", "name": "Suzu", "user_address": "Master"}
+        active_char = {
+            "id": "default",
+            "name": "Suzu",
+            "user_address": "Master",
+            "current_costume": "",
+        }
         try:
             from modules.character_manager import character_manager
 
@@ -190,6 +211,7 @@ class MonitorService:
                     "id": str(ch.get("id") or "default"),
                     "name": str(ch.get("name") or "Suzu"),
                     "user_address": str(ch.get("user_address") or "Master"),
+                    "current_costume": str(ch.get("current_costume") or ""),
                 }
         except Exception:
             pass
@@ -208,14 +230,20 @@ class MonitorService:
             mind = getattr(chat_svc, "companion_mind", None)
             if mind is not None and hasattr(mind, "refresh_natural_drift"):
                 try:
-                    snap = mind.refresh_natural_drift()
+                    now_dt = datetime.now()
+                    snap = mind.refresh_natural_drift(now_dt)
+                    daily_scene = ""
+                    if hasattr(mind, "scenes_for") and hasattr(mind, "_period_bucket"):
+                        scenes = mind.scenes_for(active_char["id"] or "default", now_dt)
+                        daily_scene = str(scenes.get(mind._period_bucket(now_dt), "") or "")
                     mind_state = {
                         "valence": round(float(snap.valence), 3),
                         "arousal": round(float(snap.arousal), 3),
                         "energy": round(float(snap.energy), 3),
                         "closeness": round(float(snap.closeness), 3),
                         "emotion": str(snap.emotion or "neutral"),
-                        "inner_note": str(snap.inner_note or ""),
+                        "inner_note": str(daily_scene or snap.inner_note or ""),
+                        "daily_scene": daily_scene,
                     }
                 except Exception:
                     pass
@@ -249,7 +277,7 @@ class MonitorService:
                 "enabled": hb_cfg.heartbeat_enabled,
                 "desktop_enabled": hb_cfg.heartbeat_desktop_enabled,
                 "qq_fallback_enabled": hb_cfg.heartbeat_qq_fallback_enabled,
-                "qq_owner_id": hb_cfg.heartbeat_qq_owner_id,
+                "qq_owner_id": resolved_qq_owner,
                 "away_minutes": hb_cfg.heartbeat_away_minutes,
                 "interval_minutes": hb_cfg.heartbeat_interval_minutes,
                 "daily_cap": hb_cfg.heartbeat_daily_cap,

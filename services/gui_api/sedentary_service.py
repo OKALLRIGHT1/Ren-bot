@@ -2,21 +2,10 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional
 
+from modules.external_settings import SEDENTARY_DEFAULTS as DEFAULT_SEDENTARY, normalize_sedentary
+from services.gui_api.settings_apply import settings_apply_response
 
-DEFAULT_SEDENTARY = {
-    "sedentary_reminder_minutes": 60,
-    "sedentary_break_minutes": 5,
-    "sedentary_cooldown_minutes": 30,
-    "sedentary_popup_enabled": True,
-    "sedentary_status_visible": True,
-    "sedentary_popup_title": "该起来活动一下了",
-    "sedentary_popup_message": "你已经连续使用 {app_name} {active_minutes} 分钟。",
-    "sedentary_popup_image_path": "",
-    "sedentary_popup_snooze_minutes": 10,
-    "sedentary_popup_auto_close_seconds": 20,
-}
-
-SEDENTARY_KEYS = tuple(DEFAULT_SEDENTARY.keys())
+SEDENTARY_KEYS = tuple(DEFAULT_SEDENTARY)
 
 
 def _as_dict(value: Any) -> Dict[str, Any]:
@@ -31,16 +20,6 @@ def _int_value(value: Any, default: int, *, minimum: int = 0) -> int:
     return max(minimum, number)
 
 
-def _bool_value(value: Any, default: bool) -> bool:
-    if value is None:
-        return bool(default)
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"1", "true", "yes", "on"}:
-            return True
-        if lowered in {"0", "false", "no", "off"}:
-            return False
-    return bool(value)
 
 
 def _str_value(value: Any, default: str = "") -> str:
@@ -86,57 +65,8 @@ class SedentaryGuiService:
             return {}
         return _as_dict(data)
 
-    def _normalize(self, raw: Dict[str, Any] | None = None) -> Dict[str, Any]:
-        source = {**self.defaults, **_as_dict(raw)}
-        return {
-            "sedentary_reminder_minutes": _int_value(
-                source.get("sedentary_reminder_minutes"),
-                int(self.defaults["sedentary_reminder_minutes"]),
-                minimum=1,
-            ),
-            "sedentary_break_minutes": _int_value(
-                source.get("sedentary_break_minutes"),
-                int(self.defaults["sedentary_break_minutes"]),
-                minimum=1,
-            ),
-            "sedentary_cooldown_minutes": _int_value(
-                source.get("sedentary_cooldown_minutes"),
-                int(self.defaults["sedentary_cooldown_minutes"]),
-                minimum=1,
-            ),
-            "sedentary_popup_enabled": _bool_value(
-                source.get("sedentary_popup_enabled"),
-                bool(self.defaults["sedentary_popup_enabled"]),
-            ),
-            "sedentary_status_visible": _bool_value(
-                source.get("sedentary_status_visible"),
-                bool(self.defaults["sedentary_status_visible"]),
-            ),
-            "sedentary_popup_title": _str_value(
-                source.get("sedentary_popup_title"),
-                str(self.defaults["sedentary_popup_title"]),
-            )
-            or str(self.defaults["sedentary_popup_title"]),
-            "sedentary_popup_message": _str_value(
-                source.get("sedentary_popup_message"),
-                str(self.defaults["sedentary_popup_message"]),
-            )
-            or str(self.defaults["sedentary_popup_message"]),
-            "sedentary_popup_image_path": _str_value(
-                source.get("sedentary_popup_image_path"),
-                str(self.defaults["sedentary_popup_image_path"]),
-            ),
-            "sedentary_popup_snooze_minutes": _int_value(
-                source.get("sedentary_popup_snooze_minutes"),
-                int(self.defaults["sedentary_popup_snooze_minutes"]),
-                minimum=1,
-            ),
-            "sedentary_popup_auto_close_seconds": _int_value(
-                source.get("sedentary_popup_auto_close_seconds"),
-                int(self.defaults["sedentary_popup_auto_close_seconds"]),
-                minimum=0,
-            ),
-        }
+    def _normalize(self, raw=None):
+        return normalize_sedentary(raw or {}, self.defaults)
 
     def _client_payload(self, settings: Dict[str, Any]) -> Dict[str, Any]:
         data = dict(settings)
@@ -172,22 +102,7 @@ class SedentaryGuiService:
             settings = self._normalize(self._update_runtime(patch))
         except Exception as exc:
             return {"ok": False, "error": str(exc) or "save_failed"}
-        apply_result: Dict[str, Any] = {}
-        if self._apply_settings is not None:
-            try:
-                raw = self._apply_settings(patch)
-                apply_result = _as_dict(raw)
-            except Exception as exc:
-                apply_result = {"error": str(exc)}
-        if apply_result.get("error"):
-            return {
-                "ok": False,
-                "error": f"apply_failed: {apply_result.get('error')}",
-                "data": self._client_payload(settings),
-            }
-        data = self._client_payload(settings)
-        data["applied"] = True
-        return {"ok": True, "data": data}
+        return settings_apply_response(self._client_payload(settings), patch, self._apply_settings, "sedentary_live_applied")
 
     def preview(self, payload: Dict[str, Any] | None = None) -> Dict[str, Any]:
         body = _as_dict(payload)

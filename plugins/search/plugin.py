@@ -154,7 +154,7 @@ class Plugin:
     def get_tool_schema(self):
         search_schema = {
             "name": "search",
-            "description": "联网搜索当前事实、新闻或需要出处的问题。不要用本工具查天气、气温、温度或几度，那些请走 info_gateway。",
+            "description": "联网搜索任何你不确定、记不清或没有十足把握的事实、人物、作品、攻略、版本、价格、时间、最新新闻或需要出处的问题；拿不准时不要猜测，主动调用本工具查证。不要用本工具查天气、气温、温度或几度，天气请用 get_weather。",
             "parameters": {
                 "type": "object",
                 "properties": {

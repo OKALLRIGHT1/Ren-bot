@@ -25,7 +25,7 @@ from modules.model_catalog import (
     chat_fallback_task,
     resolve_router_model_ids,
     router_chain,
-    vision_capable_chat_model_ids,
+    multimodal_chat_chain,
     vision_router_chain,
 )
 from modules.security_redaction import redact_sensitive_text
@@ -461,20 +461,6 @@ def _parse_message_tool_calls(message) -> tuple[ToolCallRequest, ...]:
     return tuple(parsed)
 
 
-def _messages_to_responses_input(messages_context) -> list:
-    output = []
-    for msg in messages_context or []:
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role", "user")).strip().lower() or "user"
-        if role not in {"system", "user", "assistant"}:
-            role = "user"
-        text = _extract_text_content(msg.get("content", ""))
-        if text:
-            output.append({"role": role, "content": text})
-    return output or [{"role": "user", "content": "你好"}]
-
-
 def _messages_to_text_block(messages_context) -> str:
     lines = []
     for msg in messages_context or []:
@@ -675,7 +661,7 @@ def _optional_positive_int(value) -> int | None:
 
 def _chat_with_openai_responses(
     messages_context, config: dict, timeout: int = 30, max_tokens=None
-) -> str:
+) -> tuple[str, dict]:
     model_name = str((config or {}).get("model", "")).strip()
     api_key = str((config or {}).get("api_key", "")).strip()
     base_url = str((config or {}).get("base_url", "")).strip()
@@ -686,15 +672,19 @@ def _chat_with_openai_responses(
 
     url = _build_openai_compat_url(base_url, "responses")
     headers = _compat_request_headers(api_key)
-    payload = {
-        "model": model_name,
-        "input": _messages_to_responses_input(messages_context),
-    }
+    from core.llm.transports import messages_to_responses_payload
+
+    instructions, items = messages_to_responses_payload(messages_context)
+    payload = {"model": model_name, "input": items}
+    if instructions:
+        payload["instructions"] = instructions
     token_budget = _optional_positive_int(max_tokens)
     if token_budget:
         payload["max_output_tokens"] = token_budget
     resp = requests.post(url, headers=headers, json=payload, timeout=timeout, proxies={"http": None, "https": None})
     if resp.status_code >= 400:
+        if any(isinstance(item.get("content"), list) for item in items):
+            raise RuntimeError(f"openai_responses HTTP {resp.status_code}: image request rejected")
         fallback_payload = {
             "model": model_name,
             "input": _messages_to_text_block(messages_context),
@@ -712,7 +702,7 @@ def _chat_with_openai_responses(
     data = resp.json()
     text = _extract_responses_text(data)
     if text:
-        return text
+        return text, data
     raise RuntimeError("openai_responses returned empty content")
 
 
@@ -731,44 +721,6 @@ def _build_gemini_native_url(
     if api_key and api_key.startswith("AIza"):
         url = f"{url}?{urlencode({'key': api_key})}"
     return url, headers
-
-
-def _messages_to_gemini_contents(messages_context) -> list:
-    contents = []
-    system_chunks = []
-    for msg in messages_context or []:
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role", "user")).strip().lower()
-        text = _extract_text_content(msg.get("content", ""))
-        if not text:
-            continue
-        if role == "system":
-            system_chunks.append(text)
-            continue
-        g_role = "model" if role == "assistant" else "user"
-        contents.append({"role": g_role, "parts": [{"text": text}]})
-
-    if system_chunks:
-        sys_text = "\n\n".join(system_chunks)
-        if contents:
-            first = contents[0]
-            first_text = ""
-            parts = first.get("parts", [])
-            if isinstance(parts, list) and parts and isinstance(parts[0], dict):
-                first_text = str(parts[0].get("text", ""))
-            first["parts"] = [
-                {"text": f"[System Instruction]\n{sys_text}\n\n{first_text}"}
-            ]
-        else:
-            contents.append(
-                {
-                    "role": "user",
-                    "parts": [{"text": f"[System Instruction]\n{sys_text}"}],
-                }
-            )
-
-    return contents or [{"role": "user", "parts": [{"text": "你好"}]}]
 
 
 def _extract_gemini_text(data: dict) -> str:
@@ -791,28 +743,23 @@ def _extract_gemini_text(data: dict) -> str:
 
 def _chat_with_gemini_native(
     messages_context, config: dict, timeout: int = 30, max_tokens=None
-) -> str:
+) -> tuple[str, dict]:
     model_name = str((config or {}).get("model", "")).strip()
     api_key = str((config or {}).get("api_key", "")).strip()
     base_url = str((config or {}).get("base_url", "")).strip()
     if not model_name:
         raise ValueError("gemini native call missing model")
     url, headers = _build_gemini_native_url(base_url, model_name, api_key)
-    generation_config = {"temperature": 0.7}
-    token_budget = _optional_positive_int(max_tokens)
-    if token_budget:
-        generation_config["maxOutputTokens"] = token_budget
-    payload = {
-        "contents": _messages_to_gemini_contents(messages_context),
-        "generationConfig": generation_config,
-    }
+    from core.llm.transports import messages_to_gemini_payload
+
+    payload = messages_to_gemini_payload(messages_context, max_tokens=_optional_positive_int(max_tokens))
     resp = requests.post(url, headers=headers, json=payload, timeout=timeout, proxies={"http": None, "https": None})
     if resp.status_code >= 400:
         raise RuntimeError(f"gemini_native HTTP {resp.status_code}: {resp.text[:280]}")
     data = resp.json()
     text = _extract_gemini_text(data)
     if text:
-        return text
+        return text, data
     raise RuntimeError("gemini_native returned empty content")
 
 
@@ -891,7 +838,7 @@ def _task_model_keys(task_type: str, model_keys_override=None) -> list[str]:
 def _vision_model_keys(model_name: str | None = None) -> list[str]:
     if model_name:
         return [str(model_name).strip()] if str(model_name).strip() else []
-    chat_vision = vision_capable_chat_model_ids(catalog=MODELS, router=LLM_ROUTER)
+    chat_vision = multimodal_chat_chain(catalog=MODELS, router=LLM_ROUTER)
     if chat_vision:
         return chat_vision
     vision_chain = router_chain(LLM_ROUTER, "vision")
@@ -1050,6 +997,7 @@ def chat_complete(
     max_tokens=None,
     tools=None,
     tool_choice="auto",
+    total_timeout_sec=None,
 ) -> ChatCompletionResult:
     request_id = request_id or uuid.uuid4().hex[:8]
     caller = caller or "unknown"
@@ -1085,6 +1033,7 @@ def chat_complete(
     if preferred_model and preferred_model in model_keys:
         model_keys = [preferred_model] + [m for m in model_keys if m != preferred_model]
 
+    deadline = time.monotonic() + total_timeout_sec if total_timeout_sec is not None else None
     busy = ChatCompletionResult(text="❌ 系统繁忙，无法连接 AI。")
 
     for key_idx, key in enumerate(model_keys, 1):
@@ -1108,6 +1057,11 @@ def chat_complete(
         )
 
         for method_idx, method in enumerate(attempts):
+            attempt_timeout = float(timeout_sec)
+            if deadline is not None:
+                attempt_timeout = min(attempt_timeout, deadline - time.monotonic())
+                if attempt_timeout <= 0:
+                    return busy
             use_tools = bool(tools_payload) and method == "openai"
             attempt_skipped = ""
             if tools_payload and method != "openai":
@@ -1118,13 +1072,14 @@ def chat_complete(
                     client = _build_openai_client(
                         api_key=config["api_key"],
                         base_url=config["base_url"],
-                        timeout_sec=float(timeout_sec),
+                        timeout_sec=attempt_timeout,
                     )
                     try:
+                        request_client = client.with_options(max_retries=0) if deadline is not None else client
                         create_kwargs = {
                             "model": config["model"],
                             "messages": messages_context,
-                            "timeout": float(timeout_sec),
+                            "timeout": attempt_timeout,
                         }
                         token_budget = _optional_positive_int(max_tokens)
                         if token_budget:
@@ -1134,7 +1089,7 @@ def chat_complete(
                             if tool_choice:
                                 create_kwargs["tool_choice"] = tool_choice
                         try:
-                            response = _openai_chat_create(client, create_kwargs)
+                            response = _openai_chat_create(request_client, create_kwargs)
                         except Exception as tools_exc:
                             if use_tools and _is_tools_client_error(tools_exc):
                                 fallback_kwargs = dict(create_kwargs)
@@ -1143,7 +1098,7 @@ def chat_complete(
                                 _trace_log(
                                     f"[LLM Sync] tools unsupported, retry without tools ({trace})"
                                 )
-                                response = _openai_chat_create(client, fallback_kwargs)
+                                response = _openai_chat_create(request_client, fallback_kwargs)
                                 attempt_skipped = "tools_unsupported"
                                 use_tools = False
                             else:
@@ -1160,20 +1115,20 @@ def chat_complete(
                         getattr(response.choices[0], "finish_reason", "") or ""
                     )
                 elif method == "openai_responses":
-                    content = _chat_with_openai_responses(
+                    content, response = _chat_with_openai_responses(
                         messages_context,
                         config,
-                        timeout=float(timeout_sec),
+                        timeout=attempt_timeout,
                         max_tokens=max_tokens,
                     )
                     finish_reason = ""
                     if not content:
                         raise RuntimeError(f"empty content from transport={method}")
                 elif method == "gemini_native":
-                    content = _chat_with_gemini_native(
+                    content, response = _chat_with_gemini_native(
                         messages_context,
                         config,
-                        timeout=float(timeout_sec),
+                        timeout=attempt_timeout,
                         max_tokens=max_tokens,
                     )
                     finish_reason = ""
@@ -1191,7 +1146,7 @@ def chat_complete(
                 record_success(key, method)
                 record_task_model_success(task_type, key)
                 # --- snapshot: extract usage and persist with metric ---
-                usage = extract_usage(response, method)
+                usage = extract_usage(response, method, raw_json=response if method == "gemini_native" else None)
                 _record_metric(
                     {
                         "ts": time.time(),
@@ -1277,6 +1232,7 @@ def chat_with_ai(
     model_keys_override=None,
     call_metadata=None,
     max_tokens=None,
+    total_timeout_sec=None,
 ):
     result = chat_complete(
         messages_context,
@@ -1287,6 +1243,7 @@ def chat_with_ai(
         model_keys_override=model_keys_override,
         call_metadata=call_metadata,
         max_tokens=max_tokens,
+        total_timeout_sec=total_timeout_sec,
     )
     return result.text
 

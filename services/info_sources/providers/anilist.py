@@ -34,6 +34,8 @@ class AnilistAnimeProvider:
     def has_capability(self, capability: str) -> bool:
         return str(capability or "").strip() == "today_anime"
 
+    is_available = has_capability
+
     async def fetch(self, capability: str, **params: Any) -> InfoSourceResult:
         if not self.has_capability(capability):
             return InfoSourceResult(

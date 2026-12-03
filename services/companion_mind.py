@@ -8,7 +8,7 @@ import random
 import re
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -127,6 +127,8 @@ class AffectiveSnapshot:
     emotion: str = "neutral"
     inner_note: str = ""
     inner_note_period: str = ""
+    scene_date: str = ""
+    daily_scenes: Dict[str, Dict[str, str]] = field(default_factory=dict)
     updated_ts: float = 0.0
 
 
@@ -153,6 +155,8 @@ class CompanionMind:
                         closeness=max(0.20, min(1.0, float(raw.get("closeness", 0.55)))),
                         emotion=str(raw.get("emotion") or "neutral"),
                         inner_note=str(raw.get("inner_note") or ""),
+                        scene_date=str(raw.get("scene_date") or ""),
+                        daily_scenes=raw["daily_scenes"] if isinstance(raw.get("daily_scenes"), dict) else {},
                         inner_note_period=str(raw.get("inner_note_period") or ""),
                         updated_ts=float(raw.get("updated_ts") or time.time()),
                     )
@@ -229,9 +233,33 @@ class CompanionMind:
             self._save()
             return self.state
 
-    def render_state_for_prompt(self, *, user_text: str = "") -> str:
+    def scenes_for(self, character_id: str, now: datetime) -> Dict[str, str]:
+        with self._lock:
+            if self.state.scene_date != now.date().isoformat():
+                return {}
+            return dict(self.state.daily_scenes.get(character_id or "default") or {})
+
+    def remember_scenes(self, character_id: str, now: datetime, scenes: Any) -> None:
+        if not isinstance(scenes, dict):
+            return
+        cleaned = {k: scenes[k].strip()[:100] for k in _INNER_LIFE_POOL
+                   if isinstance(scenes.get(k), str) and scenes[k].strip()}
+        if len(cleaned) != len(_INNER_LIFE_POOL):
+            return
+        with self._lock:
+            day = now.date().isoformat()
+            if self.state.scene_date != day:
+                self.state.daily_scenes.clear()
+                self.state.scene_date = day
+            self.state.daily_scenes[character_id or "default"] = cleaned
+            self._save()
+
+    def render_state_for_prompt(self, *, user_text: str = "", character_id: str = "default",
+                                now: Optional[datetime] = None) -> str:
         del user_text
-        snap = self.refresh_natural_drift()
+        dt = now or datetime.now()
+        snap = self.refresh_natural_drift(dt)
+        scene = self.scenes_for(character_id, dt).get(self._period_bucket(dt), snap.inner_note)
         if snap.valence >= 0.45:
             mood_desc = "心情偏愉悦温和"
         elif snap.valence <= -0.25:
@@ -246,7 +274,7 @@ class CompanionMind:
         else:
             energy_desc = "节奏舒缓"
 
-        return f"你的当下状态：{mood_desc}，{energy_desc}（{snap.inner_note}）。"
+        return f"你的当下状态：{mood_desc}，{energy_desc}（{scene}）。"
 
 
 @dataclass
@@ -271,6 +299,7 @@ class HeartbeatEngine:
         is_desktop_online_fn: Callable[[], bool],
         last_user_active_ts_getter: Callable[[], float],
         last_desktop_active_ts_getter: Optional[Callable[[], float]] = None,
+        weather_getter: Optional[Callable[[], Awaitable[str]]] = None,
         recent_screen_summary_getter: Optional[Callable[[], str]] = None,
         recent_group_summary_getter: Optional[Callable[[], Any]] = None,
         deliver_desktop_fn: Optional[Callable[[str, str], Awaitable[bool]]] = None,
@@ -286,6 +315,7 @@ class HeartbeatEngine:
         self.is_desktop_online_fn = is_desktop_online_fn
         self.last_user_active_ts_getter = last_user_active_ts_getter
         self.last_desktop_active_ts_getter = last_desktop_active_ts_getter or last_user_active_ts_getter
+        self.weather_getter = weather_getter
         self.recent_screen_summary_getter = recent_screen_summary_getter
         self.recent_group_summary_getter = recent_group_summary_getter
         self.deliver_desktop_fn = deliver_desktop_fn
@@ -301,6 +331,8 @@ class HeartbeatEngine:
         self._stopping = False
         self._last_evaluated_group_ts: float = 0.0
 
+        self.last_evaluation_ts = 0.0
+        self.last_decision_reason = ""
         self.last_proactive_ts: float = 0.0
         self.proactive_day: str = ""
         self.proactive_count_today: int = 0
@@ -312,6 +344,8 @@ class HeartbeatEngine:
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                self.last_evaluation_ts = float(raw.get("last_evaluation_ts") or 0.0)
+                self.last_decision_reason = str(raw.get("last_decision_reason") or "")
                 self.last_proactive_ts = float(raw.get("last_proactive_ts") or 0.0)
                 self.proactive_day = str(raw.get("proactive_day") or "")
                 self.proactive_count_today = int(raw.get("proactive_count_today") or 0)
@@ -325,6 +359,8 @@ class HeartbeatEngine:
             tmp.write_text(
                 json.dumps(
                     {
+                        "last_evaluation_ts": self.last_evaluation_ts,
+                        "last_decision_reason": self.last_decision_reason,
                         "last_proactive_ts": self.last_proactive_ts,
                         "proactive_day": self.proactive_day,
                         "proactive_count_today": self.proactive_count_today,
@@ -430,10 +466,15 @@ class HeartbeatEngine:
                 continue
             last_evaluation = now
             try:
-                await self.evaluate_and_maybe_speak()
+                decision = await self.evaluate_and_maybe_speak()
+                self.last_decision_reason = decision.reason
             except Exception as exc:
+                self.last_decision_reason = "evaluation_error"
                 if self.logger:
                     self.logger.warning(f"[Heartbeat] tick error: {exc}")
+            finally:
+                self.last_evaluation_ts = time.time()
+                self._save_state()
 
     async def evaluate_and_maybe_speak(
         self,
@@ -509,12 +550,15 @@ class HeartbeatEngine:
         last_chat = float(self.last_user_active_ts_getter() or 0.0)
         hours_since_chat = (now_ts - last_chat) / 3600.0 if last_chat > 0 else 6.0
 
+        first_check_in = self.proactive_count_today == 0 and last_chat > 0 and hours_since_chat >= 3.5
+
         # Fast local gate: don't even call LLM if there's no due open loop, no notable screen/new group state, and <4h since last chat
         if (
             not force
             and not due_loops
             and not screen_summary
             and not has_new_group_activity
+            and not first_check_in
             and hours_since_chat < 4.0
         ):
             return HeartbeatDecision(False, channel=target_channel, reason="nothing_notable")
@@ -533,7 +577,22 @@ class HeartbeatEngine:
             if self.smart_memory is not None
             else ""
         )
-        affect_line = self.mind.render_state_for_prompt()
+        affect_line = self.mind.render_state_for_prompt(character_id=char_id, now=dt)
+        scenes_request = ""
+        if not self.mind.scenes_for(char_id, dt):
+            weather = ""
+            if self.weather_getter is not None:
+                try:
+                    weather = await asyncio.wait_for(self.weather_getter(), timeout=2.0)
+                except Exception as exc:
+                    if self.logger:
+                        self.logger.debug("[Heartbeat] Weather unavailable: %s", exc)
+            scenes_request = (
+                f"星期{'一二三四五六日'[dt.weekday()]}。在 JSON 中增加 day_scenes 对象，键为 morning、"
+                "daytime、evening、late_night，各写一句符合角色人设的日常小事。它们属于角色，"
+                "不要编造用户的经历。即使选择 SILENT 也请提供。"
+                + (f"实况天气供参考：{weather[:120]}。" if weather else "当天没有实况天气资料。")
+            )
         due_desc = (
             "\n".join(f"- [id={lp.id}] {lp.topic}" for lp in due_loops[:3])
             if due_loops
@@ -545,6 +604,12 @@ class HeartbeatEngine:
             else "Master 当前不在电脑前（将通过 QQ 私聊发给 Master）"
         )
 
+        if target_channel == "qq_private":
+            last_desktop = float(self.last_desktop_active_ts_getter() or 0.0)
+            away_minutes = int((now_ts - last_desktop) / 60) if last_desktop else 0
+            if 0 < away_minutes <= 240:
+                channel_hint += f"，桌面上次活跃约在 {away_minutes} 分钟前"
+
         eval_prompt = (
             f"你是角色「{char_name or '怜'}」的自主心跳决策器。请判断是否要在此时主动跟 Master 搭一句话（直接叫 Master，不要翻译成中文）。\n"
             "原则：宁缺毋滥！如果没有自然的由头（如到期的挂念事项、深夜还在忙、或好几个小时没动静想自然问候），请选择 SILENT。\n"
@@ -553,7 +618,9 @@ class HeartbeatEngine:
             f"【角色人设摘录】\n{str(char_prompt or '')[:350]}\n\n"
             f"【当前时间与投递渠道】{dt.strftime('%Y-%m-%d %H:%M')} · {channel_hint} · 距上次聊天约 {hours_since_chat:.1f} 小时\n"
             f"【{affect_line}】\n"
-            f"【到期挂念清单】\n{due_desc}\n"
+            + (scenes_request + "\n" if scenes_request else "")
+            + ("今天还没有主动搭话，可以用当前时段的小事或一件到期挂念轻轻问候。\n" if first_check_in else "")
+            + f"【到期挂念清单】\n{due_desc}\n"
             + (f"【桌面近期画面线索】\n{screen_summary[:240]}\n" if screen_summary else "")
             + (
                 f"【近期群聊旁听动态（仅供参考；回复仍只发给 Master 桌面或私聊，绝不发到群里）】\n{group_summary[:480]}\n"
@@ -577,6 +644,8 @@ class HeartbeatEngine:
         except Exception:
             return HeartbeatDecision(False, channel=target_channel, reason="invalid_json")
 
+        if scenes_request:
+            self.mind.remember_scenes(char_id, dt, data.get("day_scenes"))
         action = str(data.get("action") or "SILENT").strip().upper()
         message = str(data.get("message") or "").strip()
         emotion = str(data.get("emotion") or "gentle").strip().lower() or "gentle"
@@ -594,6 +663,9 @@ class HeartbeatEngine:
             check_dt = datetime.now() if now is None else now
             if is_in_quiet_hours(check_dt.hour, fresh_cfg):
                 return HeartbeatDecision(False, channel=target_channel, reason="quiet_hours")
+            if self.resolve_target_channel(fresh_cfg, now_ts=check_dt.timestamp()) != target_channel:
+                return HeartbeatDecision(False, reason="channel_changed")
+            cfg = fresh_cfg
             fresh_last_chat = float(self.last_user_active_ts_getter() or 0.0)
             if fresh_last_chat > 0 and (check_dt.timestamp() - fresh_last_chat) < 12 * 60.0:
                 return HeartbeatDecision(False, channel=target_channel, reason="recently_chatting")
@@ -613,7 +685,7 @@ class HeartbeatEngine:
         self.proactive_count_today += 1
         self._save_state()
 
-        if loop_id and self.smart_memory is not None:
+        if loop_id and any(lp.id == loop_id for lp in due_loops):
             self.smart_memory.mark_open_loop_notified(
                 loop_id, person_id="owner", character_id=char_id or "default"
             )

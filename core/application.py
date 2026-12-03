@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional, Any, Dict, List
+from functools import cached_property
 from datetime import datetime
 from datetime import timedelta
 from urllib.parse import unquote, urlparse
@@ -345,7 +346,13 @@ except ImportError:
     print("[App] modules.screen_sensor not found; screen sensing disabled")
     ScreenSensor = None
 
-from core.container import ServiceContainer
+from modules.external_settings import (
+    QQ_DEFAULTS, SEDENTARY_DEFAULTS, activity_values, activity_client_config, as_int,
+    normalize_qq, normalize_sedentary,
+)
+from modules.runtime_settings import load_runtime_settings_strict
+
+_EXTERNAL_APPLY_LOCK = threading.RLock()
 from core.event_bus import EventBus, Events
 from core.message_source import build_output_profile
 from modules.event_logger import EventLogger
@@ -421,7 +428,6 @@ class Live2DApplication:
         from services.runtime_health import get_runtime_health
 
         # 核心组件
-        self.container = ServiceContainer()
         self.event_bus = EventBus()
         self.state_machine = AgentStateMachine()
         self.runtime_health = get_runtime_health()
@@ -484,6 +490,18 @@ class Live2DApplication:
 
         # 音乐配置
         self.music_sensor = None
+
+    @cached_property
+    def container(self):
+        """Legacy plugin entry point. The application uses explicit dependencies."""
+        from core.container import ServiceContainer
+
+        registry = ServiceContainer()
+        for name in ("event_bus", "state_machine", "chat_service", "tts", "plugin_manager",
+                     "brain", "emotion_controller", "screen_sensor"):
+            if name != "screen_sensor" or getattr(self, name, None) is not None:
+                registry.register(name, lambda _, key=name: getattr(self, key))
+        return registry
 
     def _load_runtime_settings(self) -> Dict[str, Any]:
         path = self.runtime_settings_path
@@ -712,44 +730,13 @@ class Live2DApplication:
     ) -> Dict[str, Any]:
         settings = settings if isinstance(settings, dict) else {}
 
-        def _parse_id_list(value):
-            if isinstance(value, str):
-                return [
-                    item.strip()
-                    for item in re.split(r"[,锛孿n\s]+", value)
-                    if item.strip()
-                ]
-            if isinstance(value, list):
-                return [str(item).strip() for item in value if str(item).strip()]
-            return []
-
-        owner_ids_raw = settings.get("napcat_owner_user_ids", [])
-        owner_ids = _parse_id_list(owner_ids_raw)
-        user_whitelist = _parse_id_list(settings.get("napcat_user_whitelist", []))
-        user_blacklist = _parse_id_list(settings.get("napcat_user_blacklist", []))
-        group_whitelist = _parse_id_list(settings.get("napcat_group_whitelist", []))
-        group_blacklist = _parse_id_list(settings.get("napcat_group_blacklist", []))
-        image_prompt = str(settings.get("napcat_image_prompt", "") or "").strip()
-        voice_probability_raw = settings.get(
-            "napcat_voice_reply_probability", NAPCAT_VOICE_REPLY_PROBABILITY
-        )
-        try:
-            voice_probability = max(0, min(100, int(voice_probability_raw)))
-        except Exception:
-            voice_probability = int(NAPCAT_VOICE_REPLY_PROBABILITY)
+        qq = normalize_qq(settings)
         try:
             expression_max_prompt_items = int(
                 settings.get("expression_library_max_prompt_items", 4) or 4
             )
         except Exception:
             expression_max_prompt_items = 4
-
-        def _int_setting(key: str, default: int, minimum: int) -> int:
-            try:
-                value = int(settings.get(key, default) or default)
-            except Exception:
-                value = int(default)
-            return max(int(minimum), value)
 
         gui_http_host = str(settings.get("gui_http_host", GUI_HTTP_HOST) or GUI_HTTP_HOST)
         gui_http_port = int(settings.get("gui_http_port", GUI_HTTP_PORT) or GUI_HTTP_PORT)
@@ -762,9 +749,7 @@ class Live2DApplication:
                 gui_http_host, gui_http_port, gui_http_prefix
             )
 
-        napcat_access_token = str(
-            settings.get("napcat_access_token", NAPCAT_ACCESS_TOKEN) or ""
-        ).strip()
+        napcat_access_token = qq["napcat_access_token"].strip()
         if not napcat_access_token:
             napcat_access_token = _read_existing_napcat_token()
         if not napcat_access_token:
@@ -781,60 +766,8 @@ class Live2DApplication:
             napcat_access_token = str(saved["napcat_access_token"]).strip()
             settings["napcat_access_token"] = napcat_access_token
         return {
-            "napcat_enabled": bool(settings.get("napcat_enabled", NAPCAT_ENABLED)),
-            "napcat_webhook_host": str(
-                settings.get("napcat_webhook_host", NAPCAT_WEBHOOK_HOST)
-                or NAPCAT_WEBHOOK_HOST
-            ),
-            "napcat_webhook_port": int(
-                settings.get("napcat_webhook_port", NAPCAT_WEBHOOK_PORT)
-                or NAPCAT_WEBHOOK_PORT
-            ),
-            "napcat_webhook_path": str(
-                settings.get("napcat_webhook_path", NAPCAT_WEBHOOK_PATH)
-                or NAPCAT_WEBHOOK_PATH
-            ),
+            **qq,
             "napcat_access_token": napcat_access_token,
-            "napcat_api_base": str(
-                settings.get("napcat_api_base", NAPCAT_API_BASE) or NAPCAT_API_BASE
-            ),
-            "napcat_api_token": str(
-                settings.get("napcat_api_token", NAPCAT_API_TOKEN) or ""
-            ),
-            "napcat_reply_enabled": bool(
-                settings.get("napcat_reply_enabled", NAPCAT_REPLY_ENABLED)
-            ),
-            "napcat_allow_private": bool(
-                settings.get("napcat_allow_private", NAPCAT_ALLOW_PRIVATE)
-            ),
-            "napcat_allow_group": bool(
-                settings.get("napcat_allow_group", NAPCAT_ALLOW_GROUP)
-            ),
-            "napcat_group_require_at": bool(
-                settings.get("napcat_group_require_at", NAPCAT_GROUP_REQUIRE_AT)
-            ),
-            "napcat_owner_user_ids": owner_ids,
-            "napcat_owner_label": str(
-                settings.get("napcat_owner_label", "主人") or "主人"
-            ),
-            "napcat_image_vision_enabled": bool(
-                settings.get("napcat_image_vision_enabled", True)
-            ),
-            "napcat_image_prompt": image_prompt
-            or "请客观详细描述这张 QQ 图片的内容，并提取可用于回复的关键信息。",
-            "napcat_voice_reply_enabled": bool(
-                settings.get("napcat_voice_reply_enabled", NAPCAT_VOICE_REPLY_ENABLED)
-            ),
-            "napcat_voice_reply_probability": voice_probability,
-            "napcat_filter_mode": str(
-                settings.get("napcat_filter_mode", "off") or "off"
-            )
-            .strip()
-            .lower(),
-            "napcat_user_whitelist": user_whitelist,
-            "napcat_user_blacklist": user_blacklist,
-            "napcat_group_whitelist": group_whitelist,
-            "napcat_group_blacklist": group_blacklist,
             "gui_ws_host": str(settings.get("gui_ws_host", GUI_WS_HOST) or GUI_WS_HOST),
             "gui_ws_port": int(settings.get("gui_ws_port", GUI_WS_PORT) or GUI_WS_PORT),
             "gui_ws_path": str(settings.get("gui_ws_path", GUI_WS_PATH) or GUI_WS_PATH),
@@ -855,61 +788,9 @@ class Live2DApplication:
                 1,
                 min(8, expression_max_prompt_items),
             ),
-            "activity_monitor_enabled": bool(
-                settings.get("activity_monitor_enabled", True)
-            ),
-            "activity_include_process_path": bool(
-                settings.get("activity_include_process_path", False)
-            ),
-            "activity_include_window_title": bool(
-                settings.get("activity_include_window_title", True)
-            ),
-            "activity_include_browser_context": bool(
-                settings.get("activity_include_browser_context", True)
-            ),
-            "activity_config_revision": max(
-                0,
-                _int_setting("activity_config_revision", 0, 0),
-            ),
-            "sedentary_reminder_minutes": _int_setting(
-                "sedentary_reminder_minutes", SEDENTARY_REMINDER_MINUTES, 1
-            ),
-            "sedentary_break_minutes": _int_setting(
-                "sedentary_break_minutes",
-                int(getattr(config, "SEDENTARY_BREAK_MINUTES", 5)),
-                1,
-            ),
-            "sedentary_cooldown_minutes": _int_setting(
-                "sedentary_cooldown_minutes",
-                SEDENTARY_REMINDER_COOLDOWN_MINUTES,
-                1,
-            ),
-            "sedentary_popup_enabled": bool(
-                settings.get("sedentary_popup_enabled", SEDENTARY_POPUP_ENABLED)
-            ),
-            "sedentary_status_visible": bool(
-                settings.get("sedentary_status_visible", True)
-            ),
-            "sedentary_popup_title": str(
-                settings.get("sedentary_popup_title", SEDENTARY_POPUP_TITLE)
-                or SEDENTARY_POPUP_TITLE
-            ),
-            "sedentary_popup_message": str(
-                settings.get("sedentary_popup_message", SEDENTARY_POPUP_MESSAGE)
-                or SEDENTARY_POPUP_MESSAGE
-            ),
-            "sedentary_popup_image_path": str(
-                settings.get("sedentary_popup_image_path", SEDENTARY_POPUP_IMAGE_PATH)
-                or ""
-            ),
-            "sedentary_popup_snooze_minutes": _int_setting(
-                "sedentary_popup_snooze_minutes", SEDENTARY_POPUP_SNOOZE_MINUTES, 1
-            ),
-            "sedentary_popup_auto_close_seconds": _int_setting(
-                "sedentary_popup_auto_close_seconds",
-                SEDENTARY_POPUP_AUTO_CLOSE_SECONDS,
-                0,
-            ),
+            **normalize_sedentary(settings),
+            **activity_values(settings),
+            "activity_config_revision": as_int(settings.get("activity_config_revision"), 0),
         }
 
     async def render_gateway_voice_reply(
@@ -1083,6 +964,7 @@ class Live2DApplication:
         active_minutes: int,
         image_path: str = "",
         on_result=None,
+        role_message: str = "",
     ):
         from modules.gui.sedentary_popup import (
             build_sedentary_popup_options,
@@ -1094,6 +976,7 @@ class Live2DApplication:
             app_name=app_name,
             active_minutes=active_minutes,
             image_path_override=image_path,
+            role_message=role_message,
         )
         gui_ws = getattr(self, "gui_ws_server", None)
         has_client = bool(
@@ -1110,7 +993,8 @@ class Live2DApplication:
         def _show_qt():
             if qt_ui is not None and hasattr(qt_ui, "show_sedentary_popup"):
                 qt_ui.show_sedentary_popup(
-                    app_name, active_minutes, image_path, on_result
+                    app_name, active_minutes, image_path, on_result,
+                    **({"role_message": role_message} if role_message else {}),
                 )
             elif callable(on_result):
                 on_result("dismiss")
@@ -1135,44 +1019,7 @@ class Live2DApplication:
 
 
     def get_activity_client_config(self) -> Dict[str, Any]:
-        settings = self._load_runtime_settings()
-        try:
-            revision = int(settings.get("activity_config_revision") or 0)
-        except Exception:
-            revision = 0
-
-        def _int(key: str, default: int) -> int:
-            try:
-                value = int(settings.get(key, default) or default)
-            except Exception:
-                value = int(default)
-            return max(1, value)
-
-        return {
-            "revision": max(0, revision),
-            "monitor_enabled": bool(settings.get("activity_monitor_enabled", True)),
-            "sedentary_reminder_minutes": _int(
-                "sedentary_reminder_minutes",
-                int(getattr(config, "SEDENTARY_REMINDER_MINUTES", 60) or 60),
-            ),
-            "sedentary_break_minutes": _int(
-                "sedentary_break_minutes",
-                int(getattr(config, "SEDENTARY_BREAK_MINUTES", 5) or 5),
-            ),
-            "sedentary_cooldown_minutes": _int(
-                "sedentary_cooldown_minutes",
-                int(getattr(config, "SEDENTARY_REMINDER_COOLDOWN_MINUTES", 60) or 60),
-            ),
-            "include_process_path": bool(
-                settings.get("activity_include_process_path", False)
-            ),
-            "include_window_title": bool(
-                settings.get("activity_include_window_title", True)
-            ),
-            "include_browser_context": bool(
-                settings.get("activity_include_browser_context", True)
-            ),
-        }
+        return activity_client_config(self._load_runtime_settings())
 
     def notify_activity_config_changed(self, revision: int) -> None:
         payload = {
@@ -1194,99 +1041,47 @@ class Live2DApplication:
             except Exception:
                 pass
 
-    def _activity_client_fingerprint(self, settings: Dict[str, Any]) -> tuple:
-        def _int(key: str, default: int) -> int:
-            try:
-                value = int(settings.get(key, default) or default)
-            except Exception:
-                value = int(default)
-            return max(1, value)
+    def apply_external_settings(self, settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Commit a direct patch; no argument forces a reload for startup or recovery."""
+        if settings:
+            self._save_runtime_settings(settings)
+        return self.apply_saved_external_settings(settings)
 
-        return (
-            bool(settings.get("activity_monitor_enabled", True)),
-            _int(
-                "sedentary_reminder_minutes",
-                int(getattr(config, "SEDENTARY_REMINDER_MINUTES", 60) or 60),
-            ),
-            _int(
-                "sedentary_break_minutes",
-                int(getattr(config, "SEDENTARY_BREAK_MINUTES", 5) or 5),
-            ),
-            _int(
-                "sedentary_cooldown_minutes",
-                int(getattr(config, "SEDENTARY_REMINDER_COOLDOWN_MINUTES", 60) or 60),
-            ),
-            bool(settings.get("activity_include_process_path", False)),
-            bool(settings.get("activity_include_window_title", True)),
-            bool(settings.get("activity_include_browser_context", True)),
-        )
+    def apply_saved_external_settings(self, changed=None) -> Dict[str, Any]:
+        # Callbacks from concurrent saves can arrive out of order. Always apply
+        # the latest disk state after acquiring the in-process lock.
+        with _EXTERNAL_APPLY_LOCK:
+            saved = load_runtime_settings_strict(path=self.runtime_settings_path)
+            full = changed is None
+            keys = set(changed or ())
+            result = {}
+            activity_keys = SEDENTARY_DEFAULTS.keys() | set(LIVE2D_ACTIVITY_SETTING_KEYS)
+            apply_activity = full or bool(keys & activity_keys)
+            apply_qq = full or bool(keys.intersection(QQ_DEFAULTS))
+            if not (apply_activity or apply_qq):
+                return result
+            external = self._normalize_external_runtime_settings(saved)
+            if apply_activity:
+                self._apply_sedentary_settings(external)
+                self._sync_live2d_activity_settings({**saved, **external})
+                revision = as_int(saved.get("activity_config_revision"), 0)
+                if revision > getattr(self, "_last_activity_notification", 0):
+                    self.notify_activity_config_changed(revision)
+                    self._last_activity_notification = revision
+                result["sedentary_live_applied"] = True
+            if apply_qq:
+                qq = {key: external[key] for key in QQ_DEFAULTS}
+                if full or qq != getattr(self, "_applied_qq_settings", None):
+                    self._applied_qq_settings = None
+                    result.update(self._apply_qq_settings(qq))
+                    if result["napcat_live_applied"]:
+                        self._applied_qq_settings = qq
+                else:
+                    result.update(napcat_live_applied=True, napcat_enabled=self._napcat_enabled,
+                                  napcat_server_running=self._napcat_server_running)
+            return result
 
-    def _bump_activity_config_revision_if_needed(
-        self, before: Dict[str, Any], after: Dict[str, Any]
-    ) -> int:
-        if self._activity_client_fingerprint(before) == self._activity_client_fingerprint(
-            after
-        ):
-            try:
-                return max(0, int(after.get("activity_config_revision") or 0))
-            except Exception:
-                return 0
-        from modules.runtime_settings import edit_runtime_settings
-
-        patch = {key: value for key, value in after.items() if before.get(key) != value}
-
-        def increment(current):
-            try:
-                revision = max(0, int(current.get("activity_config_revision") or 0))
-            except (TypeError, ValueError):
-                revision = 0
-            return {**current, **patch, "activity_config_revision": revision + 1}
-
-        saved = edit_runtime_settings(increment, path=self.runtime_settings_path)
-        after["activity_config_revision"] = saved["activity_config_revision"]
-        return saved["activity_config_revision"]
-
-    def apply_external_settings(
-        self, settings: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
-        if isinstance(settings, dict):
-            merged_settings = self._load_runtime_settings()
-            before_settings = dict(merged_settings)
-            merged_settings.update(settings)
-        else:
-            merged_settings = self._load_runtime_settings()
-            before_settings = dict(merged_settings)
-        external_settings = self._normalize_external_runtime_settings(merged_settings)
-        activity_before_fp = self._activity_client_fingerprint(before_settings)
-        activity_after_fp = self._activity_client_fingerprint(merged_settings)
-        activity_revision = self._bump_activity_config_revision_if_needed(
-            before_settings, merged_settings
-        )
-        self._sync_live2d_activity_settings(
-            {
-                **merged_settings,
-                "gui_activity_endpoint": external_settings["gui_activity_endpoint"],
-                "sedentary_reminder_minutes": external_settings[
-                    "sedentary_reminder_minutes"
-                ],
-                "sedentary_break_minutes": external_settings["sedentary_break_minutes"],
-                "sedentary_cooldown_minutes": external_settings[
-                    "sedentary_cooldown_minutes"
-                ],
-            }
-        )
-        # live2d-only file sync remains compatibility-only; enhanced uses /activity-config.
-        if activity_before_fp != activity_after_fp:
-            self.notify_activity_config_changed(activity_revision)
-        result = {
-            "napcat_enabled": bool(external_settings["napcat_enabled"]),
-            "napcat_live_applied": False,
-            "napcat_server_running": False,
-            "sedentary_live_applied": False,
-        }
-        self._napcat_enabled = bool(external_settings["napcat_enabled"])
-        self._napcat_server_running = False
-
+    def _apply_sedentary_settings(self, external_settings):
         config.SEDENTARY_REMINDER_MINUTES = int(
             external_settings["sedentary_reminder_minutes"]
         )
@@ -1329,8 +1124,13 @@ class Live2DApplication:
                 if old_next_alert > 0
                 else new_next_alert
             )
-        result["sedentary_live_applied"] = True
 
+
+    def _apply_qq_settings(self, external_settings):
+        self._napcat_enabled = external_settings["napcat_enabled"]
+        self._napcat_server_running = False
+        result = {"napcat_enabled": self._napcat_enabled, "napcat_live_applied": not self._napcat_enabled,
+                  "napcat_server_running": False}
         napcat_adapter = None
         group_no_at_keywords = []
         if self.plugin_manager is not None:
@@ -1361,7 +1161,6 @@ class Live2DApplication:
                 ),
             )
             self.chat_gateway.register_adapter(napcat_adapter)
-            result["napcat_live_applied"] = True
 
         if self.chat_gateway_server:
             try:
@@ -1369,8 +1168,11 @@ class Live2DApplication:
             except Exception as e:
                 if self.logger:
                     self.logger.warning(f"NapCat gateway stop failed: {e}")
-            finally:
-                self.chat_gateway_server = None
+                self._napcat_server_running = self._napcat_gateway_is_listening()
+                result.update(error=str(e) or "NapCat gateway stop failed",
+                              napcat_live_applied=False, napcat_server_running=self._napcat_server_running)
+                return result
+            self.chat_gateway_server = None
 
         if external_settings["napcat_enabled"] and self.chat_gateway and self.loop:
             try:
@@ -1417,10 +1219,11 @@ class Live2DApplication:
                     napcat_adapter.set_ws_action_sender(
                         self.chat_gateway_server.call_action
                     )
-                result["napcat_server_running"] = True
+                result.update(napcat_live_applied=True, napcat_server_running=True)
                 self._napcat_server_running = True
             except Exception as e:
                 result["napcat_live_applied"] = False
+                result["error"] = str(e) or "NapCat gateway start failed"
                 if self.logger:
                     self.logger.error(f"NapCat gateway start failed: {e}")
 
@@ -1580,6 +1383,7 @@ class Live2DApplication:
             rhubarb_path=RHUBARB_PATH,
             lip_sync_smooth_window=LIP_SYNC_SMOOTH_WINDOW,
         )
+        self.tts.enabled = self.tts_enabled
         try:
             from modules.character_manager import character_manager
 
@@ -1600,7 +1404,7 @@ class Live2DApplication:
         self.chat_gateway.on_message(self._handle_external_chat_message)
         self.chat_gateway.on_notice(self._handle_external_chat_notice)
         initial_external_settings = self._load_external_runtime_settings()
-        self.apply_external_settings(initial_external_settings)
+        self.apply_saved_external_settings()
 
         self.chat_service = ChatService(
             brain=self.brain,
@@ -1716,7 +1520,6 @@ class Live2DApplication:
         self._wire_events()
 
         # 10. 注册到容器
-        self._register_services()
 
         self.logger.info("Application initialized")
 
@@ -2913,19 +2716,6 @@ class Live2DApplication:
         except Exception:
             pass
 
-    def _register_services(self):
-        # Optional registry only: main code uses self.* attributes, not container.get().
-        # Kept so dispose() can discover long-lived components if needed later.
-        self.container.register("event_bus", lambda c: self.event_bus)
-        self.container.register("state_machine", lambda c: self.state_machine)
-        self.container.register("chat_service", lambda c: self.chat_service)
-        self.container.register("tts", lambda c: self.tts)
-        self.container.register("plugin_manager", lambda c: self.plugin_manager)
-        self.container.register("brain", lambda c: self.brain)
-        self.container.register("emotion_controller", lambda c: self.emotion_controller)
-
-        if self.screen_sensor:
-            self.container.register("screen_sensor", lambda c: self.screen_sensor)
 
     # 定时任务调度器（处理自动日记 + 补录）
     async def _scheduler_loop(self):
@@ -4364,7 +4154,7 @@ class Live2DApplication:
             on_preview_expression_callback=self.on_gui_preview_expression,
             plugin_manager=self.plugin_manager,
             on_restart_callback=self.restart_app,
-            on_apply_external_settings_callback=self.apply_external_settings,
+            on_apply_external_settings_callback=self.apply_saved_external_settings,
             on_display_state_callback=self.publish_display_state,
             runtime_health=self.runtime_health,
             cfg=QtGuiConfig(

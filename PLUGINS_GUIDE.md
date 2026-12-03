@@ -94,7 +94,10 @@ def _match_weather_now(self, text, ctx):
 ### 3.1 合并后的常用卡片
 
 - `life_hub`（生活提醒）：记账、提醒、待办、番茄钟、QQ 周期提醒
-- `magic_daily`（日报）：图片日报 + 天气，需填写 ALAPI Token
+- `magic_daily` 生成文字或图片日报并按设置推送。日报和信息查询中心可以分别启用。
+- `info_gateway` 提供按需工具 `get_weather`、`get_holiday`、`get_today_anime`、`get_news_brief`、`get_exchange_rate`。旧的 `/api weather_now city=上海`、`/info weather_7d city=上海` 和 `/信息源` 继续可用。`/api hitokoto` 可查询每日一言。
+- 天气优先使用已配置且可用的数据源，免密回退使用 [Open-Meteo](https://open-meteo.com/en/terms) 的非商业公共服务，天气数据按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名。节假日包含中国大陆放假和调休补班，汇率使用 [Frankfurter](https://frankfurter.dev/) 的参考汇率和发布日。默认城市可在查询插件设置中填写。
+- 配置页的端点测试直接请求选中的源。运行时按 Provider 的 `priority` 从小到大选源，以秒为单位的 `cache_ttl_sec` 为 0 时关闭该端点的结果缓存。显式设置 `token_param` 为空字符串即可省略认证参数。
 - `owner_console`（主人控制台）：`/帮助`、`/重启`（仅主人）。Agent 自检、副脑任务、模型监控要打开「显示开发者选项」
 - `vision`（屏幕）：看屏幕/摄像头分析；QQ 里「截图发我」发回主人
 - `desktop_hub`（桌面）：打开信任列表里的软件，以及 CPU/内存/音量/亮度/锁屏

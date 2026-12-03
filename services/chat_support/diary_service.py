@@ -594,6 +594,8 @@ class DiaryService:
                 ],
                 task_type="summary",
                 caller="daily_summary",
+                timeout_sec=20.0,
+                total_timeout_sec=55.0,
             )
             diary_content = (diary_content or "").strip()
 

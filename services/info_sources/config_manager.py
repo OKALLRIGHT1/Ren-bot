@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
+from services.info_sources.defaults import ALAPI_ENDPOINTS, SOURCE_ROOT
 from services.info_sources.models import InfoSourceResult
 from services.info_sources.providers.alapi import AlapiProvider, RequestFunc
 
@@ -26,7 +28,7 @@ class InfoSourceConfigManager:
     ):
         self.endpoint_dir = Path(endpoint_dir)
         self.source_root = Path(source_root) if source_root is not None else self.endpoint_dir.parent
-        self.provider_id = provider_id or self.endpoint_dir.name
+        self.provider_id = provider_id or (self.endpoint_dir.name if (self.endpoint_dir / "provider.json").exists() else "alapi")
 
     @classmethod
     def for_root(
@@ -51,16 +53,16 @@ class InfoSourceConfigManager:
         providers: list[Dict[str, Any]] = []
         if self.source_root.exists():
             for path in sorted(self.source_root.iterdir()):
-                if not path.is_dir():
+                if not path.is_dir() or path.name == "cache":
                     continue
                 provider = self.load_provider_config(path.name)
                 provider["file"] = str(path / "provider.json")
                 providers.append(provider)
-        if providers:
+        if providers and (self.source_root.resolve() != SOURCE_ROOT or any(p["id"] == "alapi" for p in providers)):
             return providers
         fallback = dict(self.DEFAULT_PROVIDER)
         fallback["file"] = str(self.source_root / "alapi" / "provider.json")
-        return [fallback]
+        return [fallback, *providers]
 
     def load_provider_config(self, provider_id: str | None = None) -> Dict[str, Any]:
         safe_provider = self._normalize_id(provider_id or self.provider_id, "provider id")
@@ -89,8 +91,14 @@ class InfoSourceConfigManager:
             "id": safe_provider,
             "name": str(provider.get("name") or safe_provider).strip(),
             "base_url": str(provider.get("base_url") or "").strip(),
-            "token_param": str(provider.get("token_param") or "token").strip(),
+            "token_param": str(provider.get("token_param", "token")).strip(),
         }
+        if "priority" in provider:
+            data["priority"] = int(provider["priority"])
+        if "enabled" in provider:
+            if not isinstance(provider["enabled"], bool):
+                raise ValueError("enabled must be a boolean")
+            data["enabled"] = provider["enabled"]
         self.set_provider(safe_provider)
         self.endpoint_dir.mkdir(parents=True, exist_ok=True)
         path = self.endpoint_dir / "provider.json"
@@ -100,34 +108,34 @@ class InfoSourceConfigManager:
         )
         return path
 
+    def _defaults(self):
+        if self.provider_id == "alapi" and self.source_root.resolve() == SOURCE_ROOT:
+            return ALAPI_ENDPOINTS
+        return {}
+
     def list_endpoints(self) -> list[Dict[str, Any]]:
-        items = []
-        if not self.endpoint_dir.exists():
-            return items
+        entries = dict(self._defaults())
+        paths = {}
         for path in sorted(self.endpoint_dir.glob("*.json")):
             if path.name == "provider.json":
                 continue
             try:
                 data = self._read_json(path)
-            except Exception:
+            except (ValueError, OSError):
                 continue
-            endpoint_id = str(data.get("id") or path.stem).strip()
-            if not endpoint_id:
-                continue
-            items.append(
-                {
-                    "id": endpoint_id,
-                    "name": str(data.get("name") or endpoint_id),
-                    "method": str(data.get("method") or "GET").upper(),
-                    "path": str(data.get("path") or ""),
-                    "file": str(path),
-                }
-            )
-        return items
+            if isinstance(data, dict):
+                name = str(data.get("id") or path.stem).strip()
+                entries[name] = data
+                paths[name] = path
+        return [{"id": name, "name": str(data.get("name") or name), "method": str(data.get("method") or "GET").upper(),
+                 "path": str(data.get("path") or ""), "file": str(paths.get(name, self._endpoint_path(name)))}
+                for name, data in sorted(entries.items())]
 
     def load_endpoint(self, endpoint_id: str) -> Dict[str, Any]:
         endpoint_id = self._normalize_endpoint_id(endpoint_id)
         path = self._endpoint_path(endpoint_id)
+        if not path.is_file() and endpoint_id in self._defaults():
+            return deepcopy(self._defaults()[endpoint_id])
         data = self._read_json(path)
         if not isinstance(data, dict):
             raise ValueError(f"endpoint config must be object: {path}")
@@ -167,6 +175,11 @@ class InfoSourceConfigManager:
         data["method"] = method
         data["path"] = path
         data["params"] = params
+        if "cache_ttl_sec" in data:
+            ttl = int(data["cache_ttl_sec"])
+            if ttl < 0:
+                raise ValueError("cache_ttl_sec must be non-negative")
+            data["cache_ttl_sec"] = ttl
         return data
 
     def build_alapi_draft_from_text(self, text: str) -> Dict[str, Any]:
@@ -188,6 +201,20 @@ class InfoSourceConfigManager:
             "cache_ttl_sec": 600,
         }
 
+    def build_provider(self, token_getter, *, request_func=None, endpoint_configs=(), config=None):
+        if config is None:
+            config = self.load_provider_config()
+        return AlapiProvider(
+            endpoint_dir=self.endpoint_dir,
+            name=self.provider_id,
+            base_url=config["base_url"],
+            token_param=config["token_param"],
+            token_getter=token_getter,
+            request_func=request_func,
+            endpoint_configs=endpoint_configs,
+            defaults=self._defaults().values(),
+        )
+
     async def test_endpoint(
         self,
         endpoint_id: str,
@@ -196,11 +223,7 @@ class InfoSourceConfigManager:
         params: Optional[Dict[str, Any]] = None,
         request_func: Optional[RequestFunc] = None,
     ) -> InfoSourceResult:
-        provider = AlapiProvider(
-            endpoint_dir=self.endpoint_dir,
-            token_getter=lambda: token,
-            request_func=request_func,
-        )
+        provider = self.build_provider(lambda: token, request_func=request_func)
         return await provider.fetch(endpoint_id, **dict(params or {}))
 
     async def test_endpoint_config(
@@ -212,12 +235,7 @@ class InfoSourceConfigManager:
         request_func: Optional[RequestFunc] = None,
     ) -> InfoSourceResult:
         data = self.validate_endpoint(endpoint)
-        provider = AlapiProvider(
-            endpoint_dir=self.endpoint_dir,
-            token_getter=lambda: token,
-            request_func=request_func,
-            endpoint_configs=[data],
-        )
+        provider = self.build_provider(lambda: token, request_func=request_func, endpoint_configs=[data])
         return await provider.fetch(data["id"], **dict(params or {}))
 
     def _endpoint_path(self, endpoint_id: str) -> Path:
@@ -289,3 +307,19 @@ class InfoSourceConfigManager:
     def _mentions_required(self, text: str, name: str) -> bool:
         pattern = rf"{re.escape(name)}[^。\n;；,，]{{0,12}}(?:必填|required)"
         return bool(re.search(pattern, text, re.IGNORECASE))
+
+def configured_sources(root, token_for, native=()):
+    """Resolve configured and built-in providers in a single priority order."""
+    manager = InfoSourceConfigManager.for_root(root)
+    settings = {row["id"]: row for row in manager.list_providers()}
+    ranked = []
+    for name, row in settings.items():
+        if row["base_url"] and row.get("enabled", True):
+            manager.set_provider(name)
+            provider = manager.build_provider(lambda key=name: token_for(key), config=row)
+            ranked.append((int(row.get("priority", 0)), provider))
+    for provider in native:
+        row = settings.get(provider.name, {})
+        if row.get("enabled", True) and not row.get("base_url"):
+            ranked.append((int(row.get("priority", 100)), provider))
+    return [provider for _, provider in sorted(ranked, key=lambda pair: pair[0])]

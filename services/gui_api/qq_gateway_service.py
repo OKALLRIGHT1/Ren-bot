@@ -2,77 +2,15 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional
 
+from services.gui_api.settings_apply import settings_apply_response
 from services.gui_api.models_service import SecretUpdate
 
 
-DEFAULTS = {
-    "napcat_enabled": False,
-    "napcat_webhook_host": "127.0.0.1",
-    "napcat_webhook_port": 6700,
-    "napcat_webhook_path": "/chat/napcat",
-    "napcat_access_token": "",
-    "napcat_api_base": "http://127.0.0.1:3000",
-    "napcat_api_token": "",
-    "napcat_reply_enabled": True,
-    "napcat_allow_private": True,
-    "napcat_allow_group": True,
-    "napcat_group_require_at": True,
-    "napcat_owner_user_ids": [],
-    "napcat_owner_label": "主人",
-    "napcat_image_vision_enabled": True,
-    "napcat_image_prompt": "",
-    "napcat_voice_reply_enabled": False,
-    "napcat_voice_reply_probability": 0.0,
-    "napcat_filter_mode": "off",
-    "napcat_user_whitelist": [],
-    "napcat_user_blacklist": [],
-    "napcat_group_whitelist": [],
-    "napcat_group_blacklist": [],
-}
+from modules.external_settings import QQ_DEFAULTS as DEFAULTS, normalize_qq
 
 
 def _as_dict(value: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
-
-
-def _parse_id_list(value: Any) -> List[str]:
-    if isinstance(value, list):
-        items = value
-    else:
-        text = str(value or "")
-        items = [part.strip() for part in text.replace("\n", ",").split(",")]
-    out: List[str] = []
-    for item in items:
-        text = str(item or "").strip()
-        if text and text not in out:
-            out.append(text)
-    return out
-
-
-def _bool(value: Any, default: bool) -> bool:
-    if value is None:
-        return bool(default)
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"1", "true", "yes", "on"}:
-            return True
-        if lowered in {"0", "false", "no", "off"}:
-            return False
-    return bool(value)
-
-
-def _int(value: Any, default: int) -> int:
-    try:
-        return int(value if value is not None else default)
-    except Exception:
-        return int(default)
-
-
-def _float(value: Any, default: float) -> float:
-    try:
-        return float(value if value is not None else default)
-    except Exception:
-        return float(default)
 
 
 class QqGatewayGuiService:
@@ -98,37 +36,11 @@ class QqGatewayGuiService:
             return {}
 
     def _normalize(self, raw: Dict[str, Any]) -> Dict[str, Any]:
-        source = {**self.defaults, **_as_dict(raw)}
-        return {
-            "napcat_enabled": _bool(source.get("napcat_enabled"), bool(self.defaults["napcat_enabled"])),
-            "napcat_webhook_host": str(source.get("napcat_webhook_host") or self.defaults["napcat_webhook_host"]).strip(),
-            "napcat_webhook_port": max(1, min(65535, _int(source.get("napcat_webhook_port"), int(self.defaults["napcat_webhook_port"])))),
-            "napcat_webhook_path": str(source.get("napcat_webhook_path") or self.defaults["napcat_webhook_path"]).strip() or "/chat/napcat",
-            "napcat_access_token": str(source.get("napcat_access_token") or ""),
-            "napcat_api_base": str(source.get("napcat_api_base") or self.defaults["napcat_api_base"]).strip(),
-            "napcat_api_token": str(source.get("napcat_api_token") or ""),
-            "napcat_reply_enabled": _bool(source.get("napcat_reply_enabled"), True),
-            "napcat_allow_private": _bool(source.get("napcat_allow_private"), True),
-            "napcat_allow_group": _bool(source.get("napcat_allow_group"), True),
-            "napcat_group_require_at": _bool(source.get("napcat_group_require_at"), True),
-            "napcat_owner_user_ids": _parse_id_list(source.get("napcat_owner_user_ids")),
-            "napcat_owner_label": str(source.get("napcat_owner_label") or "主人").strip() or "主人",
-            "napcat_image_vision_enabled": _bool(source.get("napcat_image_vision_enabled"), True),
-            "napcat_image_prompt": str(source.get("napcat_image_prompt") or ""),
-            "napcat_voice_reply_enabled": _bool(source.get("napcat_voice_reply_enabled"), False),
-            "napcat_voice_reply_probability": max(
-                0.0,
-                min(1.0, _float(source.get("napcat_voice_reply_probability"), 0.0)),
-            ),
-            "napcat_filter_mode": str(source.get("napcat_filter_mode") or "off").strip() or "off",
-            "napcat_user_whitelist": _parse_id_list(source.get("napcat_user_whitelist")),
-            "napcat_user_blacklist": _parse_id_list(source.get("napcat_user_blacklist")),
-            "napcat_group_whitelist": _parse_id_list(source.get("napcat_group_whitelist")),
-            "napcat_group_blacklist": _parse_id_list(source.get("napcat_group_blacklist")),
-        }
+        return normalize_qq(raw, self.defaults)
 
     def _client(self, settings: Dict[str, Any]) -> Dict[str, Any]:
         data = dict(settings)
+        data["napcat_voice_reply_probability"] /= 100
         access = str(data.pop("napcat_access_token") or "")
         api = str(data.pop("napcat_api_token") or "")
         data["has_access_token"] = bool(access.strip())
@@ -155,15 +67,17 @@ class QqGatewayGuiService:
                     del values[key]
                 else:
                     values[key] = secret.apply("")
+        # The HTTP contract represents probability as a fraction.
+        if "napcat_voice_reply_probability" in values:
+            try:
+                fraction = float(values["napcat_voice_reply_probability"])
+                values["napcat_voice_reply_probability"] = round(100 * max(0.0, min(1.0, fraction)))
+            except (TypeError, ValueError, OverflowError):
+                return {"ok": False, "error": "invalid_probability"}
         normalized = self._normalize(values)
         patch = {key: normalized[key] for key in values}
         try:
             settings = self._normalize(self._update_runtime(patch))
         except Exception as exc:
             return {"ok": False, "error": str(exc) or "save_failed"}
-        if self._apply_settings is not None:
-            try:
-                self._apply_settings(patch)
-            except Exception:
-                pass
-        return {"ok": True, "data": self._client(settings)}
+        return settings_apply_response(self._client(settings), patch, self._apply_settings, "napcat_live_applied")

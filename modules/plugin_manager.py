@@ -8,6 +8,7 @@ import sys
 import types
 from typing import Dict, Any, Tuple, List, Optional, Iterable
 from pathlib import Path
+from modules.plugin_contract import PluginAccessDenied, call_plugin_hook, prepare_plugin_hooks
 from modules.plugin_secret_store import PluginSecretStore
 from modules.plugin_model_gateway import get_plugin_model_gateway
 from modules.plugin_security_audit import (
@@ -15,6 +16,7 @@ from modules.plugin_security_audit import (
     summarize_plugin_security_matrix,
 )
 from modules.security_redaction import is_secret_setting
+from services.security.actor import ActorChannel, resolve_actor_context
 
 try:
     from modules.config_schema import build_plugin_config_schema
@@ -27,7 +29,7 @@ except Exception:
     CHAT_DEBUG_PRINTS = False
 
 
-QQ_REMOTE_SOURCES = {"qq_gateway", "napcat_qq"}
+QQ_REMOTE_SOURCES = {"qq_gateway", "napcat_qq", "qq_private", "qq_group"}
 DIRECT_COMMAND_PREFIXES = ("/", "!", "！")
 DEFAULT_ACCESS_CONTROL = {
     "allow_local": True,
@@ -188,7 +190,7 @@ class PluginManager:
             return False
         channel_meta = context.get("channel_meta") or {}
         adapter = str(channel_meta.get("adapter") or "").strip().lower()
-        return adapter == "napcat_qq"
+        return adapter == "napcat_qq" or resolve_actor_context(context).is_remote_qq
 
     def _is_secret_setting(self, setting_key: str, setting_info: Any) -> bool:
         return is_secret_setting(setting_key, setting_info)
@@ -293,7 +295,12 @@ class PluginManager:
             return False
         channel_meta = context.get("channel_meta") or {}
         message_type = str(channel_meta.get("message_type") or "").strip().lower()
-        return message_type == "group" or bool(channel_meta.get("group_id"))
+        return (
+            self._get_context_source(context) == "qq_group"
+            or message_type == "group"
+            or bool(channel_meta.get("group_id"))
+            or resolve_actor_context(context).channel == ActorChannel.GROUP
+        )
 
     def _is_group_mentioned_context(self, context: Optional[dict]) -> bool:
         if not isinstance(context, dict):
@@ -341,19 +348,11 @@ class PluginManager:
         resolver = getattr(plugin, "resolve_access_control", None)
         if callable(resolver):
             try:
-                resolved = resolver(
-                    context,
-                    invoked_tool=invoked_tool,
-                    invoked_alias=invoked_alias,
-                    args=args,
-                )
-            except TypeError:
-                try:
-                    resolved = resolver(context)
-                except Exception:
-                    resolved = None
-            except Exception:
-                resolved = None
+                resolved = call_plugin_hook(resolver, context, invoked_tool=invoked_tool,
+                                            invoked_alias=invoked_alias, args=args)
+            except Exception as exc:
+                self._dbg(f"插件权限检查失败: {exc}")
+                return False, "无法确认当前插件的访问权限"
             if resolved:
                 access_control = self._normalize_access_control(resolved)
 
@@ -492,6 +491,7 @@ class PluginManager:
     def load_plugins(self):
         self.plugins = {}
         self.react_map = {}
+        self.delegate_map = {}
         self.direct_map = {}
         self.plugin_configs = {}
         self.observe_map = {}  # ✅ 防止残留
@@ -504,6 +504,7 @@ class PluginManager:
         _safe_print("🔌 [系统] 正在扫描插件目录: " + ", ".join(scan_roots))
 
         if not scan_roots:
+            self._sync_extension_bus()
             return
 
         # 只扫描子文件夹，不再支持单文件插件。主程序目录优先，同名触发词不再装第二份。
@@ -577,6 +578,9 @@ class PluginManager:
                     _safe_print(f"   ⚠️ 插件触发词已存在，跳过 {item_name}: {trigger}")
                     continue
 
+                if config.get("split_from"):
+                    self._inherit_split_state(trigger, config["split_from"])
+
                 config["access_control"] = self._normalize_access_control(
                     config.get("access_control")
                 )
@@ -586,6 +590,8 @@ class PluginManager:
                     item_name  # ✅ 关键修复：记录 trigger 对应的真实文件夹名称
                 )
                 self.plugin_roots[trigger] = os.path.abspath(plugin_path)
+                if trigger in self.disabled_plugins:
+                    continue
 
                 # 尝试加载插件代码
                 module_path = os.path.join(plugin_path, "plugin.py")
@@ -602,6 +608,7 @@ class PluginManager:
 
                 # 创建插件实例
                 inst = module.Plugin()
+                prepare_plugin_hooks(inst)
 
                 # 获取LLM命令名称（如果配置中没有，使用trigger）
                 llm_command = config.get("llm_command", trigger)
@@ -671,11 +678,6 @@ class PluginManager:
                     self.llm_command_map[llm_command] = trigger
                     _safe_print(f"   📝 LLM命令映射: {llm_command} -> {trigger}")
 
-                # 检查插件是否被禁用
-                if trigger in self.disabled_plugins:
-                    _safe_print(f"   ⚠️ 插件已禁用: {trigger}")
-                    continue
-
                 self._map_plugin(trigger, inst)
 
             except json.JSONDecodeError as e:
@@ -717,24 +719,32 @@ class PluginManager:
             pass
 
     async def start_all_plugins(self, context: Optional[dict] = None):
+        self._plugin_loop = asyncio.get_running_loop()
+        self._start_context = context
         for name, plugin in self.plugins.items():
-            if hasattr(plugin, "start") and asyncio.iscoroutinefunction(plugin.start):
-                try:
-                    if context is not None:
-                        try:
-                            params = inspect.signature(plugin.start).parameters
-                        except Exception:
-                            params = {}
-                        if len(params) >= 1:
-                            await plugin.start(context)
-                        else:
-                            await plugin.start()
+            if name in self.disabled_plugins:
+                continue
+            await self._start_plugin(name, plugin, context)
+
+    async def _start_plugin(self, name, plugin, context):
+        if hasattr(plugin, "start") and asyncio.iscoroutinefunction(plugin.start):
+            try:
+                if context is not None:
+                    try:
+                        params = inspect.signature(plugin.start).parameters
+                    except Exception:
+                        params = {}
+                    if len(params) >= 1:
+                        await plugin.start(context)
                     else:
                         await plugin.start()
-                except Exception as e:
-                    _safe_print(f"❌ 启动插件 {name} 后台任务失败: {e}")
+                else:
+                    await plugin.start()
+            except Exception as e:
+                _safe_print(f"❌ 启动插件 {name} 后台任务失败: {e}")
 
     async def stop_all_plugins(self):
+        self._plugin_loop = None
         for name, plugin in self.plugins.items():
             stop = getattr(plugin, "stop", None)
             if not callable(stop):
@@ -778,7 +788,7 @@ class PluginManager:
 
     def save_plugin_config(self, trigger: str, config: dict) -> bool:
         """保存插件配置到文件"""
-        if trigger not in self.plugins:
+        if trigger not in self.plugin_configs and trigger not in self.plugins:
             return False
 
         config = dict(config or {})
@@ -820,7 +830,7 @@ class PluginManager:
         # ✅ 关键修复：从 self.plugin_dirs 获取真实的文件夹名称
         # 如果找不到映射（理论上不可能），则回退到使用 trigger
         dir_name = self.plugin_dirs.get(trigger, trigger)
-        plugin = self.plugins[trigger]
+        plugin = self.plugins.get(trigger)
         resolved_type = self._resolve_plugin_type(
             trigger,
             config,
@@ -842,6 +852,8 @@ class PluginManager:
 
             # 更新内存中的配置
             self.plugin_configs[trigger] = effective_config
+            if plugin is None or trigger in self.disabled_plugins:
+                return True
 
             # 更新插件实例的属性
             if hasattr(plugin, "name"):
@@ -903,7 +915,7 @@ class PluginManager:
 
     def get_plugin_icon_path(self, trigger: str) -> Optional[str]:
         """获取插件图标路径"""
-        if trigger not in self.plugins:
+        if trigger not in self.plugin_configs:
             return None
 
         config = self.plugin_configs.get(trigger, {})
@@ -918,7 +930,7 @@ class PluginManager:
 
     def get_plugin_readme_path(self, trigger: str) -> Optional[str]:
         """获取插件 README 路径"""
-        if trigger not in self.plugins:
+        if trigger not in self.plugin_configs:
             return None
 
         # ✅ 优化：使用正确的文件夹名称
@@ -1460,13 +1472,11 @@ class PluginManager:
         return bool(self._iter_command_matches(text or ""))
 
     # -------------------- Execute --------------------
-    def _apply_action_gate(self, plugin, args: str, runtime_context: dict) -> Optional[Any]:
+    def _apply_action_gate(self, plugin, args: str, runtime_context: dict, *, gate=None, caller_confirms=False) -> Optional[Any]:
         """Return deny text or confirmation_required dict if gated action cannot run; else None."""
-        try:
-            from services.action_gate import get_action_gate
-        except Exception:
-            return None
-        gate = get_action_gate()
+        from services.action_gate import get_action_gate
+
+        gate = gate or get_action_gate()
         action = gate.resolve_plugin_action(plugin, args, runtime_context)
         if not action:
             return None
@@ -1499,6 +1509,16 @@ class PluginManager:
             if preview:
                 summary = f"{summary}\n预览: {preview}"
 
+            payload = {
+                "mode": "gate_rerun", "args": args, "gated_action": action,
+                "invoked_tool": runtime_context.get("invoked_tool", ""),
+                "invoked_alias": runtime_context.get("invoked_alias", ""),
+            }
+            confirmation = {"__agent_result__": "confirmation_required", "trigger": trigger,
+                            "summary": summary, "payload": payload, "expires_in": 300}
+            if caller_confirms:
+                return confirmation
+
             # Local UI: modal popup can approve in-place (no chat “确认” needed)
             if self._try_local_popup_confirm(
                 title=f"确认：{plugin_name}",
@@ -1527,11 +1547,6 @@ class PluginManager:
             if self._local_confirm_was_cancelled(runtime_context):
                 return "已取消这次操作。"
 
-            payload = {
-                "mode": "gate_rerun",
-                "args": args,
-                "gated_action": action,
-            }
             # Register immediately so react tool-loop path can also reply “确认”
             try:
                 from services.security.pending_confirm import (
@@ -1551,13 +1566,9 @@ class PluginManager:
                     return confirm_prompt(_action.summary) + "\n还有一个操作在等确认，这次没有覆盖它。"
             except Exception:
                 pass
-            return {
-                "__agent_result__": "confirmation_required",
-                "trigger": trigger,
-                "summary": summary,
-                "payload": payload,
-                "expires_in": 300,
-            }
+            return confirmation
+        if caller_confirms:
+            raise PluginAccessDenied(decision.deny_message())
         return (
             f"⚠️ 插件“{plugin_name}”无法执行 {decision.action}："
             f"{decision.reason or '权限不足'}"
@@ -1617,18 +1628,32 @@ class PluginManager:
     def _local_confirm_was_cancelled(self, runtime_context: dict) -> bool:
         return bool((runtime_context or {}).get("_local_confirm_cancelled"))
 
-    async def _run_with_timeout(self, plugin, args: str, context: dict):
+    def _require_plugin_access(self, plugin, args, context):
+        allowed, reason = self._is_plugin_allowed(
+            plugin, context, invoked_tool=context.get("invoked_tool", ""),
+            invoked_alias=context.get("invoked_alias", ""), args=args,
+        )
+        if not allowed:
+            raise PluginAccessDenied(self._get_access_denied_message(plugin, context, reason))
+
+    async def execute_plugin(self, plugin, args, context, *, gate=None, caller_confirms=False):
+        """Check the caller, evaluate the action gate and run the plugin with its timeout."""
+        self._require_plugin_access(plugin, args, context)
+        return await self._run_with_timeout(plugin, args, context, gate=gate, caller_confirms=caller_confirms)
+
+    async def _run_with_timeout(self, plugin, args: str, context: dict, *, gate=None, caller_confirms=False):
         timeout = getattr(plugin, "timeout_sec", None) or self.default_timeout_sec
-        runtime_context = self._build_runtime_context(context)
         if getattr(plugin, "type", "react") == "delegate":
             runtime_context = self._build_delegate_runtime_context(context)
+        else:
+            runtime_context = self._build_runtime_context(context)
         # Local modal confirm blocks a worker thread; keep the asyncio loop free.
         if callable(self.local_confirm_handler) and self._is_local_context(runtime_context):
             gate_block = await asyncio.to_thread(
-                self._apply_action_gate, plugin, args, runtime_context
+                self._apply_action_gate, plugin, args, runtime_context, gate=gate, caller_confirms=caller_confirms
             )
         else:
-            gate_block = self._apply_action_gate(plugin, args, runtime_context)
+            gate_block = self._apply_action_gate(plugin, args, runtime_context, gate=gate, caller_confirms=caller_confirms)
         if gate_block:
             _safe_print(f"🔌 [ActionGate] blocked: {gate_block}")
             return gate_block
@@ -1738,31 +1763,17 @@ class PluginManager:
             outputs.append(f"【{name} 未执行】当前轮次不允许这个工具。")
             return outputs, used, False
 
-        plugin_name = getattr(plugin, "name", trigger)
         runtime_context = dict(context or {})
         runtime_context["invoked_tool"] = name
-        allowed, reason = self._is_plugin_allowed(
-            plugin,
-            runtime_context,
-            invoked_tool=name,
-            args=str(args or ""),
-        )
-        if not allowed:
-            denied_message = self._get_access_denied_message(plugin, runtime_context, reason)
-            outputs.append(f"【{trigger} 不可用】{denied_message}")
-            return outputs, used, False
-
-        plugin_type = getattr(plugin, "type", "react")
-        used.append(trigger)
-        self._record_deferred_tool_stat(trigger, "executed")
         try:
-            if plugin_type == "delegate":
-                runtime_context = self._build_delegate_runtime_context(runtime_context)
-                runtime_context["invoked_tool"] = name
-            result = await self._run_with_timeout(plugin, args, runtime_context)
+            result = await self.execute_plugin(plugin, args, runtime_context)
+            used.append(trigger)
+            self._record_deferred_tool_stat(trigger, "executed")
             rendered = self._plugin_result_text(trigger, result)
             if rendered is not None:
                 outputs.append(rendered)
+        except PluginAccessDenied as exc:
+            return [f"【{trigger} 不可用】{exc}"], used, False
         except Exception as e:
             self._dbg(f"🔌 [ReAct] 插件执行异常: {e}")
             import traceback
@@ -1924,33 +1935,17 @@ class PluginManager:
 
                 runtime_context = dict(context or {})
                 runtime_context["invoked_alias"] = key
-                allowed, reason = self._is_plugin_allowed(
-                    plugin,
-                    runtime_context,
-                    invoked_alias=key,
-                    args=str(args or ""),
-                )
-                if not allowed:
-                    denied_message = denied_message or self._get_access_denied_message(
-                        plugin, runtime_context, reason
-                    )
-                    _safe_print(f"🔌 [Direct] 插件无权触发: {plugin_name} -> {reason}")
-                    self._dbg(f"🔌 [Direct] 插件无权触发: {plugin_name} -> {reason}")
-                    continue
-
-                _safe_print(f"🔌 [Direct] 命中关键词 [{key}] -> 触发插件: {plugin_name}")
-                self._dbg(f"🔌 [Direct] 命中关键词 [{key}] -> 触发插件: {plugin_name}")
-                if dry_run:
-                    return True, None
-
-                # 将用户的原始整句话作为参数传给插件
-                # 这样 plugin.py 里的 if "camera" in args 逻辑依然有效
                 try:
-                    # 执行插件
-                    res = await self._run_with_timeout(plugin, args, runtime_context)
+                    if dry_run:
+                        self._require_plugin_access(plugin, args, runtime_context)
+                        return True, None
+                    res = await self.execute_plugin(plugin, args, runtime_context)
                     _safe_print(f"🔌 [Direct] 执行成功: {plugin_name}")
                     self._dbg("🔌 [Direct] 执行成功")
                     return True, res
+                except PluginAccessDenied as exc:
+                    denied_message = denied_message or str(exc)
+                    continue
                 except Exception as e:
                     _safe_print(f"🔌 [Direct] 执行失败: {plugin_name} -> {e}")
                     self._dbg(f"🔌 [Direct] 执行失败: {e}")
@@ -1983,6 +1978,24 @@ class PluginManager:
         except Exception as exc:
             _safe_print(f"⚠️ 插件禁用状态读取失败，本次按全量启用处理: {exc}")
 
+    def _inherit_split_state(self, trigger, previous):
+        from modules.runtime_settings import edit_runtime_settings
+
+        def migrate(settings):
+            done = settings.get("migrated_plugin_splits", [])
+            if trigger in done:
+                return None
+            disabled = list(settings.get("disabled_plugins") or [])
+            if previous in disabled and trigger not in disabled:
+                disabled.append(trigger)
+                settings["disabled_plugins"] = disabled
+            settings["migrated_plugin_splits"] = [*done, trigger]
+            return settings
+
+        settings = edit_runtime_settings(migrate)
+        if trigger in (settings.get("disabled_plugins") or []):
+            self.disabled_plugins.add(trigger)
+
     def _persist_disabled_plugins(self) -> None:
         try:
             from modules.runtime_settings import update_runtime_settings
@@ -1995,11 +2008,18 @@ class PluginManager:
 
     def enable_plugin(self, trigger: str) -> bool:
         """启用插件"""
+        plugin = self.plugins.get(trigger)
         if trigger in self.disabled_plugins:
             self.disabled_plugins.remove(trigger)
+            if plugin is None:
+                if not self.reload_plugin(trigger):
+                    self.disabled_plugins.add(trigger)
+                    return False
+                plugin = self.plugins[trigger]
+                loop = getattr(self, "_plugin_loop", None)
+                if loop and loop.is_running():
+                    asyncio.run_coroutine_threadsafe(self._start_plugin(trigger, plugin, self._start_context), loop)
             self._persist_disabled_plugins()
-
-        plugin = self.plugins.get(trigger)
         if not plugin:
             return False
 
@@ -2033,24 +2053,24 @@ class PluginManager:
     def get_all_plugins_info(self) -> List[Dict[str, Any]]:
         """获取所有插件的信息（包括启用/禁用状态）"""
         info = []
-        for trigger, plugin in self.plugins.items():
-            config = self.plugin_configs.get(trigger, {})
+        for trigger, config in self.plugin_configs.items():
+            plugin = self.plugins.get(trigger)
             access_control = self._normalize_access_control(
                 config.get("access_control")
             )
             info.append(
                 {
                     "trigger": trigger,
-                    "name": getattr(plugin, "name", trigger),
-                    "type": getattr(plugin, "type", "react"),
-                    "description": plugin_public_description(plugin),
+                    "name": config.get("name") or getattr(plugin, "name", trigger),
+                    "type": config.get("type") or getattr(plugin, "type", "react"),
+                    "description": plugin_public_description(plugin) if plugin else config.get("description", ""),
                     "card_summary": str(config.get("card_summary") or "").strip(),
                     "enabled": self.is_plugin_enabled(trigger),
                     "version": config.get("version", "1.0.0"),
                     "author": config.get("author", ""),
                     "access_control": access_control,
                     "access_summary": self._build_access_summary(access_control),
-                    "self_callable": bool(getattr(plugin, "self_callable", False)),
+                    "self_callable": coerce_config_bool(config.get("self_callable", getattr(plugin, "self_callable", False))),
                 }
             )
         return info
@@ -2081,21 +2101,12 @@ class PluginManager:
         for key in sorted_keys:
             if self._observe_key_matches(key, text):
                 plugin = self.observe_map[key]
-                allowed, reason = self._is_plugin_allowed(plugin, context)
-                if not allowed:
-                    self._dbg(
-                        f"🔌 [Observe] 插件无权触发: {getattr(plugin, 'name', key)} -> {reason}"
-                    )
-                    continue
-                self._dbg(
-                    f"🔌 [Observe] 命中关键词 [{key}] -> 触发观察: {getattr(plugin, 'name', key)}"
-                )
-
                 try:
-                    # 复用 run_with_timeout 逻辑
-                    # 传入全句 args，方便插件做逻辑判断
-                    res = await self._run_with_timeout(plugin, text, context)
+                    res = await self.execute_plugin(plugin, text, context or {})
                     return True, res
+                except PluginAccessDenied as exc:
+                    self._dbg(f"观察插件无权触发: {exc}")
+                    continue
                 except Exception as e:
                     self._dbg(f"🔌 [Observe] 执行失败: {e}")
                     return True, f"（数据获取失败: {e}）"
@@ -2200,13 +2211,15 @@ class PluginManager:
         Returns:
             是否重载成功
         """
-        if trigger not in self.plugins:
+        if trigger not in self.plugin_configs:
             _safe_print(f"❌ 插件 {trigger} 不存在")
             return False
+        if trigger in self.disabled_plugins:
+            return True
 
         try:
             # 1. 停止旧插件
-            old_plugin = self.plugins[trigger]
+            old_plugin = self.plugins.get(trigger)
             if hasattr(old_plugin, "stop") and callable(old_plugin.stop):
                 try:
                     import asyncio
@@ -2237,6 +2250,7 @@ class PluginManager:
 
             # 5. 创建新实例
             inst = module.Plugin()
+            prepare_plugin_hooks(inst)
 
             # 6. 设置元数据
             llm_command = config.get("llm_command", trigger)

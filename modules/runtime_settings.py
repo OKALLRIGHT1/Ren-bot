@@ -45,8 +45,8 @@ def load_runtime_settings() -> Dict[str, Any]:
     return _read_runtime_settings(strict=False)
 
 
-def load_runtime_settings_strict() -> Dict[str, Any]:
-    return _read_runtime_settings(strict=True)
+def load_runtime_settings_strict(*, path: Path | None = None) -> Dict[str, Any]:
+    return _read_runtime_settings(strict=True, path=path)
 
 
 def runtime_settings_revision() -> int:
@@ -91,12 +91,24 @@ def _write_settings(path: Path, settings: Dict[str, Any]) -> None:
             temp_path.unlink(missing_ok=True)
 
 
+def _with_activity_revision(before, after):
+    from modules.external_settings import activity_values, as_int
+
+    previous = as_int(before.get("activity_config_revision"), 0)
+    changed = activity_values(before) != activity_values(after)
+    if not changed and not previous:
+        return after
+    revision = max(previous + int(changed), as_int(after.get("activity_config_revision"), 0))
+    return {**after, "activity_config_revision": revision}
+
+
 def save_runtime_settings(settings: Dict[str, Any], *, path: Path | None = None) -> bool:
     """Explicit whole-file replacement for existing callers."""
     target = RUNTIME_SETTINGS_PATH if path is None else path
     try:
         with _writer_lock(target):
-            _write_settings(target, settings)
+            current = _read_runtime_settings(strict=False, path=target)
+            _write_settings(target, _with_activity_revision(current, settings))
     except (OSError, TypeError, ValueError):
         return False
     return True
@@ -109,9 +121,10 @@ def edit_runtime_settings(
     target = RUNTIME_SETTINGS_PATH if path is None else path
     with _writer_lock(target):
         current = _read_runtime_settings(strict=True, path=target)
-        updated = edit(current)
+        updated = edit(dict(current))
         if updated is None:
             return current
+        updated = _with_activity_revision(current, updated)
         _write_settings(target, updated)
         return updated
 

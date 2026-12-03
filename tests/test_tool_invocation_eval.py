@@ -80,9 +80,10 @@ def test_weather_umbrella_is_a_weather_route():
     plugin = InfoGateway()
     assert plugin._looks_like_weather_query("明天出门要不要带伞")
     assert not plugin._extract_city("明天出门要不要带伞")
-    match = plugin._match_weather_now("明天出门要不要带伞", {})
+    match = plugin._match_weather_7d("明天出门要不要带伞", {})
     assert match is not None
-    assert match.capability_id == "info.weather_now"
+    assert match.capability_id == "info.weather_7d"
+    assert match.args == {"day": "tomorrow"}
 
 
 def test_weather_mood_is_not_a_weather_query():
@@ -94,6 +95,6 @@ def test_weather_mood_is_not_a_weather_query():
     assert plugin._looks_like_weather_query("外面温度怎么样")
     assert plugin._match_weather_now("现在多少度", {}) is not None
     assert not plugin._extract_city("现在多少度")
-    schema = plugin.get_tool_schema()
+    schema = next(s for s in plugin.get_tool_schema() if s["name"] == "get_weather")
     assert "气温" in schema["description"]
     assert "不要改用搜索" in schema["description"]

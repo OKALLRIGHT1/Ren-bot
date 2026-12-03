@@ -52,7 +52,7 @@ async def test_alapi_provider_loads_endpoint_json_and_adds_shared_token(tmp_path
 
     async def fake_request(method, url, params, timeout_sec):
         calls.append((method, url, dict(params), timeout_sec))
-        return {"code": 200, "data": {"city": "上海", "weather": "多云"}}
+        return {"code": 200, "data": {"city": "上海", "daily": [{"date": "2026-12-01", "weather": "多云"}]}}
 
     from services.info_sources.providers.alapi import AlapiProvider
 
@@ -501,14 +501,14 @@ async def test_info_gateway_plugin_uses_runtime_secret_settings(monkeypatch):
     tokens = []
 
     class Service:
-        def __init__(self, token_getter, **_kwargs):
-            self._token_getter = token_getter
+        def __init__(self, *, alapi_token):
+            self.token = alapi_token
 
         def list_capabilities(self):
             return ["weather_now"]
 
         async def fetch(self, capability, **params):
-            tokens.append(self._token_getter())
+            tokens.append(self.token)
             assert capability == "weather_now"
             assert params == {"city": "上海"}
             return InfoSourceResult(
@@ -518,7 +518,7 @@ async def test_info_gateway_plugin_uses_runtime_secret_settings(monkeypatch):
                 summary="上海天气：多云",
             )
 
-    monkeypatch.setattr(info_gateway_plugin, "InfoSourceService", Service)
+    monkeypatch.setattr(info_gateway_plugin, "get_info_sources", Service)
     plugin = Plugin()
     plugin.settings = {"api_token": {"type": "secret", "default": "runtime-token"}}
 
@@ -543,14 +543,14 @@ async def test_info_gateway_plugin_uses_shared_alapi_secret_store(monkeypatch):
             return "shared-token"
 
     class Service:
-        def __init__(self, token_getter, **_kwargs):
-            self._token_getter = token_getter
+        def __init__(self, *, alapi_token):
+            self.token = alapi_token
 
         def list_capabilities(self):
             return ["weather_now"]
 
         async def fetch(self, capability, **params):
-            tokens.append(self._token_getter())
+            tokens.append(self.token)
             return InfoSourceResult(
                 ok=True,
                 capability=capability,
@@ -558,7 +558,7 @@ async def test_info_gateway_plugin_uses_shared_alapi_secret_store(monkeypatch):
                 summary="上海天气：多云",
             )
 
-    monkeypatch.setattr(info_gateway_plugin, "InfoSourceService", Service)
+    monkeypatch.setattr(info_gateway_plugin, "get_info_sources", Service)
     plugin = Plugin(alapi_secret_store=SecretStore())
 
     result = await plugin.run("上海天气怎么样", {"source": "text_input"})
@@ -692,43 +692,18 @@ def test_info_gateway_weather_city_extraction_strips_helper_phrase():
     assert plugin._extract_city("请帮我查询一下上海今天的天气") == "上海"
 
 
-def test_info_gateway_weather_capability_reports_missing_token(monkeypatch):
-    require_optional_plugins('info_gateway')
-    from pathlib import Path
-
+def test_info_gateway_weather_router_reports_unavailable_when_all_sources_are_disabled():
+    require_optional_plugins("info_gateway")
     from plugins.info_gateway.plugin import Plugin
-    from services.capability_manager import ToolCapabilityManager
-
-    plugin = Plugin()
-    monkeypatch.setattr(plugin, "_read_alapi_token", lambda root, ctx=None: "")
-    manager = ToolCapabilityManager.from_plugin_maps(react_map={"info_gateway": plugin})
-
-    result = manager.match("长春今天的天气怎么样", {})
-
-    assert result.selected is None
-    assert result.reason == "unavailable"
-    assert result.candidates[0].capability_id == "info.weather_now"
-    assert result.candidates[0].unavailable_reason == "missing_secret: alapi.api_token"
-
-
-def test_info_gateway_weather_router_reports_unavailable_token(monkeypatch):
-    require_optional_plugins('info_gateway')
     from modules.tool_router import ToolRouter
-    from plugins.info_gateway.plugin import Plugin
+    from services.info_sources import InfoSourceService
 
-    plugin = Plugin()
-    monkeypatch.setattr(plugin, "_read_alapi_token", lambda root, ctx=None: "")
-
-    route = ToolRouter(
-        react_map={"info_gateway": plugin},
-        direct_map={},
-        delegate_map={},
-    ).route("长春今天的天气怎么样")
-
-    assert route.need_tools is False
+    empty = InfoSourceService(token_getter=lambda: "", include_default_providers=False)
+    plugin = Plugin(service_getter=lambda ctx: empty)
+    route = ToolRouter(react_map={"info_gateway": plugin}, direct_map={}, delegate_map={}).route("长春今天的天气怎么样")
+    assert not route.need_tools
     assert route.reason == "capability_unavailable:info.weather_now"
-    assert route.capability_id == "info.weather_now"
-    assert route.capability_match_reason == "missing_secret: alapi.api_token"
+    assert route.capability_match_reason == "没有可用天气源"
 
 
 @pytest.mark.asyncio
@@ -808,3 +783,138 @@ async def test_info_gateway_direct_manager_keeps_api_command_alias():
     assert handled is True
     assert result == "上海天气：多云"
     assert calls == [("weather_now", {"city": "上海"})]
+
+
+@pytest.mark.asyncio
+async def test_info_sources_gui_service_provider_token_and_quick_query(tmp_path, monkeypatch):
+    from services.gui_api import info_sources_service as iss_mod
+    from services.gui_api.info_sources_service import InfoSourcesGuiService
+    from services.info_sources.models import InfoSourceResult
+
+    class _MemSecrets:
+        def __init__(self):
+            self.store = {}
+
+        def get_secret(self, owner, key):
+            return self.store.get((owner, key), "")
+
+        def set_secret(self, owner, key, value):
+            self.store[(owner, key)] = value
+
+    secrets = _MemSecrets()
+    svc = InfoSourcesGuiService(source_root=tmp_path, secret_store=secrets)
+
+    # Custom provider + per-provider token check
+    p_res = svc.save_provider(
+        {"id": "custom_api", "name": "Custom API", "base_url": "https://api.example.com", "token_param": "key"}
+    )
+    assert p_res["ok"] is True
+    assert svc.list_overview("custom_api")["data"]["has_token"] is False
+
+    tok_res = svc.update_token({"provider_id": "custom_api", "api_token": {"action": "replace", "value": "secret-123"}})
+    assert tok_res["ok"] is True
+    assert tok_res["data"]["has_token"] is True
+    assert tok_res["data"]["has_alapi_token"] is False
+    assert svc.list_overview("custom_api")["data"]["has_token"] is True
+
+    # Quick query auto-fills default_city for weather_now
+    seen = []
+
+    class _FakeInfoService:
+        async def fetch(self, capability, **params):
+            seen.append((capability, params))
+            if capability == "exchange_rate":
+                return InfoSourceResult(
+                    ok=True,
+                    capability=capability,
+                    provider="frankfurter",
+                    data={"base": params["base"], "target": params["target"], "rate": 7.25, "date": "2026-12-03"},
+                )
+            return InfoSourceResult(
+                ok=True,
+                capability=capability,
+                provider="alapi",
+                data={"city": params.get("city"), "temp": "18"},
+                summary=f"{params.get('city')} 晴 18℃",
+            )
+
+    monkeypatch.setattr(iss_mod, "get_info_sources", lambda *a, **kw: _FakeInfoService())
+    q_res = await svc.quick_query({"capability": "weather_now"}, default_city="杭州")
+    assert q_res["ok"] is True
+    assert q_res["data"]["ok"] is True
+    assert q_res["data"]["summary"] == "杭州 晴 18℃"
+    assert seen == [("weather_now", {"city": "杭州"})]
+
+    fx_res = await svc.quick_query(
+        {"capability": "exchange_rate", "base": "usd", "target": "cny", "amount": 100}
+    )
+    assert fx_res["ok"] is True
+    assert fx_res["data"]["ok"] is True
+    assert "725" in fx_res["data"]["summary"]
+    assert seen[-1] == ("exchange_rate", {"base": "USD", "target": "CNY"})
+
+
+@pytest.mark.asyncio
+async def test_gui_http_info_sources_endpoints_end_to_end(tmp_path, monkeypatch):
+    import aiohttp
+    from integrations.gui_http import GuiHttpServer
+    from services.gui_api import info_sources_service as iss_mod
+    from services.gui_api.info_sources_service import InfoSourcesGuiService
+    from services.info_sources.models import InfoSourceResult
+
+    class _DummyPlugin:
+        settings = {"default_city": {"type": "string", "default": "", "value": "上海"}}
+
+    class _DummyPM:
+        plugins = {"info_gateway": _DummyPlugin()}
+        plugin_configs = {}
+        disabled_plugins = set()
+
+    class _DummyApp:
+        plugin_manager = _DummyPM()
+
+    class _FakeInfoService:
+        def list_capabilities(self):
+            return ["weather_now", "holiday"]
+
+        def is_available(self, cap):
+            return True
+
+        async def fetch(self, capability, **params):
+            return InfoSourceResult(
+                ok=True,
+                capability=capability,
+                provider="alapi",
+                data={"city": params.get("city", "")},
+                summary=f"{params.get('city', '')} 晴 20℃",
+            )
+
+    monkeypatch.setattr(iss_mod, "get_info_sources", lambda *a, **kw: _FakeInfoService())
+
+    server = GuiHttpServer(app_ref=_DummyApp(), host="127.0.0.1", port=0, access_token="test-tok")
+    monkeypatch.setattr(
+        server,
+        "_info_sources_gui_service",
+        lambda: InfoSourcesGuiService(source_root=tmp_path, secret_store=None),
+    )
+    server.start()
+    try:
+        base = f"http://127.0.0.1:{server.port}/gui"
+        headers = {"X-GUI-Token": "test-tok"}
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(f"{base}/info-sources/overview") as r:
+                assert r.status == 200
+                body = await r.json()
+                assert body["ok"] is True
+                assert body["data"]["default_city"] == "上海"
+                assert body["data"]["plugin_enabled"] is True
+
+            async with session.post(f"{base}/info-sources/query", json={"capability": "weather_now"}) as r:
+                assert r.status == 200
+                body = await r.json()
+                assert body["ok"] is True
+                assert body["data"]["summary"] == "上海 晴 20℃"
+    finally:
+        server.stop()
+
+

@@ -248,8 +248,10 @@ class ActionGate:
                     return None
                 if value:
                     return str(value).strip()
-            except Exception:
-                pass
+            except Exception as exc:
+                from modules.plugin_contract import PluginAccessDenied
+
+                raise PluginAccessDenied("无法确认当前插件操作需要的权限。") from exc
         explicit = getattr(plugin, "gated_action", None)
         if explicit:
             return str(explicit).strip()

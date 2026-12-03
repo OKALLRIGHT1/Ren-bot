@@ -41,3 +41,12 @@ def resolve_app(ctx: Optional[Dict[str, Any]]) -> Optional[AppPort]:
     if chat_service is None:
         return None
     return AppPort.from_chat_service(chat_service)
+
+
+def resolve_runtime_component(ctx, name):
+    """Resolve a named plugin dependency, including legacy startup contexts."""
+    if name not in {"event_bus", "presenter", "plugin_manager", "process"}:
+        raise ValueError(f"Unknown plugin runtime component: {name}")
+    if name in ctx:
+        return ctx[name]
+    return getattr(ctx.get("chat_service"), name, None)

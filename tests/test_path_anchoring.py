@@ -28,7 +28,12 @@ def _reload_paths_with(monkeypatch, env: dict):
         "modules.runtime_settings",
         "modules.memory_sqlite",
     ):
-        sys.modules.pop(name, None)
+        monkeypatch.delitem(sys.modules, name, raising=False)
+        package, attr = name.split(".")
+        if package in sys.modules:
+            monkeypatch.delattr(sys.modules[package], attr, raising=False)
+    for key in ("SUZU_DATA_DIR", "SUZU_USER_DIR"):
+        monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     return importlib.import_module("modules.paths")
@@ -88,7 +93,7 @@ class TestDevMode:
         monkeypatch.delenv("SUZU_DATA_DIR", raising=False)
         monkeypatch.delenv("SUZU_USER_DIR", raising=False)
         for name in ("modules.paths", "config"):
-            sys.modules.pop(name, None)
+            monkeypatch.delitem(sys.modules, name, raising=False)
         config = importlib.import_module("config")
         assert config.MEMORY_DB_PATH == "memory_db"
         assert config.CUSTOM_MODELS_PATH in ("data/custom_models.json", r"data\custom_models.json")

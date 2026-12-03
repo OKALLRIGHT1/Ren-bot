@@ -297,6 +297,17 @@ class AgentRuntime:
         gated_action = str(payload.get("gated_action") or "").strip()
         if gated_action:
             ctx["gated_action"] = gated_action
+        for key in ("invoked_tool", "invoked_alias"):
+            if payload.get(key):
+                ctx[key] = payload[key]
+        execute = getattr(self.plugin_manager, "execute_plugin", None)
+        if callable(execute):
+            from modules.plugin_contract import PluginAccessDenied
+
+            try:
+                return await execute(plugin, args, ctx)
+            except PluginAccessDenied as exc:
+                return str(exc)
         runner = getattr(self.plugin_manager, "_run_with_timeout", None)
         if callable(runner):
             return await runner(plugin, args, ctx)

@@ -125,10 +125,15 @@ async def refine_capability_args(
     except Exception:
         confidence = 0.0
     approved = bool(data.get("approved", True)) and confidence >= 0.6
-    args = data.get("args") if isinstance(data.get("args"), dict) else {}
+    args = dict(initial_args or {})
+    if isinstance(data.get("args"), dict):
+        args.update(data["args"])
+    # An explicit forecast day comes from the user's text; refining the city must preserve it.
+    if capability_id == "info.weather_7d" and (initial_args or {}).get("day"):
+        args["day"] = initial_args["day"]
     return CapabilityGateDecision(
         capability_id=capability_id,
-        args=dict(args or {}),
+        args=args,
         confidence=confidence,
         approved=approved,
         reason=str(data.get("reason") or ""),

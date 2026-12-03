@@ -86,8 +86,8 @@ async def test_chat_confirm_reruns_gated_plugin():
                 return True, result
             return False, None
 
-        async def _run_with_timeout(self, plugin, args, context):
-            return await self._inner._run_with_timeout(plugin, args, context)
+        async def _run_with_timeout(self, plugin, args, context, **kwargs):
+            return await self._inner._run_with_timeout(plugin, args, context, **kwargs)
 
     runtime = AgentRuntime(plugin_manager=DirectShim(manager, plugin))
     first = await runtime.handle_direct_text("print(1)", _local_ctx())

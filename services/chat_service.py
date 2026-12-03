@@ -4,6 +4,7 @@
 """
 
 import json
+import os
 import re
 import asyncio
 import time
@@ -264,6 +265,8 @@ class ChatService:
         event_bus,
         logger,
         chat_gateway=None,
+        *,
+        use_unified_loop: Optional[bool] = None,
     ):
         self.brain = brain
         self.plugin_manager = plugin_manager
@@ -363,7 +366,7 @@ class ChatService:
             add_memory_safe=self._add_memory_safe,
             logger=self.logger,
         )
-        self.force_unified_agent_loop: Optional[bool] = None
+        self.force_unified_agent_loop = use_unified_loop
         self._init_v2_microkernel()
 
     def _init_v2_microkernel(self) -> None:
@@ -390,6 +393,8 @@ class ChatService:
         self.smart_memory.register_tools_on_bus(self.extension_bus)
         self.companion_mind = CompanionMind()
         self.agent_loop = UnifiedAgentLoop(
+            deliver_image_fn=self._send_gateway_image_reply,
+            schedule_image_cleanup=self.gateway_sender.schedule_image_cleanup,
             extension_bus=self.extension_bus,
             smart_memory=self.smart_memory,
             companion_mind=self.companion_mind,
@@ -404,6 +409,7 @@ class ChatService:
             logger=self.logger,
         )
         self._passive_group_buffers: Dict[str, deque] = {}
+        self._passive_expiry_timer = None
         self._last_passive_group_ts: float = 0.0
         self.heartbeat_engine = HeartbeatEngine(
             mind=self.companion_mind,
@@ -416,6 +422,7 @@ class ChatService:
             last_desktop_active_ts_getter=lambda: float(
                 getattr(self, "_last_desktop_active_time", 0.0) or 0.0
             ),
+            weather_getter=self._companion_weather,
             recent_screen_summary_getter=self._recent_screen_summary_for_heartbeat,
             recent_group_summary_getter=self._recent_group_summary_for_heartbeat,
             deliver_desktop_fn=self._deliver_heartbeat_desktop,
@@ -435,6 +442,11 @@ class ChatService:
             self.heartbeat_engine.start(loop)
 
     async def stop_background_engines(self) -> None:
+        timer = getattr(self, "_passive_expiry_timer", None)
+        if timer is not None:
+            timer.cancel()
+            self._passive_expiry_timer = None
+        self._passive_group_buffers.clear()
         if getattr(self, "heartbeat_engine", None) is not None:
             await self.heartbeat_engine.stop()
 
@@ -443,6 +455,34 @@ class ChatService:
         if app is None:
             return self.presenter is not None
         return bool(getattr(app, "presenter", None) is not None or getattr(app, "qt_gui", None) is not None)
+
+    _PASSIVE_GROUP_LIMIT = 256
+    _PASSIVE_GROUP_TTL = 2 * 3600
+
+    def _prune_passive_groups(self):
+        buffers = self._passive_group_buffers
+        now = time.monotonic()
+        while buffers:
+            oldest = next(iter(buffers))
+            remaining = buffers[oldest][-1]["seen_at"] + self._PASSIVE_GROUP_TTL - now
+            if remaining > 0:
+                return remaining
+            del buffers[oldest]
+        return None
+
+    def _schedule_passive_expiry(self):
+        remaining = self._prune_passive_groups()
+        if remaining is None or getattr(self, "_passive_expiry_timer", None) is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._passive_expiry_timer = loop.call_later(remaining, self._expire_passive_groups)
+
+    def _expire_passive_groups(self):
+        self._passive_expiry_timer = None
+        self._schedule_passive_expiry()
 
     def observe_passive_group_message(self, item: Dict[str, Any]) -> None:
         """Zero-token silent group chatter buffer for group context & Heartbeat awareness."""
@@ -459,19 +499,24 @@ class ChatService:
         if buffers is None:
             buffers = {}
             self._passive_group_buffers = buffers
-        buf = buffers.get(group_id)
+        self._prune_passive_groups()
+        buf = buffers.pop(group_id, None)
         if buf is None:
+            if len(buffers) >= self._PASSIVE_GROUP_LIMIT:
+                del buffers[next(iter(buffers))]
             buf = deque(maxlen=25)
-            buffers[group_id] = buf
+        buffers[group_id] = buf
         buf.append(
             {
                 "ts": ts,
                 "group_id": group_id,
+                "seen_at": time.monotonic(),
                 "sender_name": sender_name,
                 "is_owner": is_owner,
                 "text": text,
             }
         )
+        self._schedule_passive_expiry()
         self._last_passive_group_ts = max(
             float(getattr(self, "_last_passive_group_ts", 0.0) or 0.0), ts
         )
@@ -553,6 +598,20 @@ class ChatService:
         except Exception:
             return ""
 
+    async def _companion_weather(self) -> str:
+        from services.info_sources.factory import get_info_sources, setting_value
+
+        manager = self.plugin_manager
+        plugin = getattr(manager, "plugins", {}).get("info_gateway")
+        if plugin is None or "info_gateway" in getattr(manager, "disabled_plugins", ()):
+            return ""
+        city = setting_value(plugin.settings, "default_city")
+        if not city:
+            return ""
+        service = await asyncio.to_thread(get_info_sources)
+        result = await service.fetch("weather_now", city=city)
+        return result.summary if result.ok else ""
+
     async def _deliver_heartbeat_desktop(self, message: str, emotion: str) -> bool:
         if not message:
             return False
@@ -580,8 +639,13 @@ class ChatService:
                 "user_id": str(owner_qq),
             },
         }
-        res = await self._send_gateway_reply(message, qq_ctx, emotion=emotion)
-        return bool(res)
+        delivered = await self._send_gateway_reply(message, qq_ctx, emotion=emotion)
+        if delivered:
+            qq_ctx["gateway"] = getattr(self, "gateway_port", None) or ChatGatewayPort.from_chat_service(self)
+            await self._maybe_send_auto_meme_reply(
+                user_text="", reply_text=message, emotion=emotion, ctx=qq_ctx
+            )
+        return bool(delivered)
 
     async def _record_heartbeat_memory(self, channel: str, message: str, emotion: str) -> None:
         await self._add_memory_safe(
@@ -590,19 +654,12 @@ class ChatService:
             meta={"path": "heartbeat_proactive", "source": channel, "emotion": emotion},
         )
 
-    def _should_use_unified_loop(self) -> bool:
-        import os
-
-        if self.force_unified_agent_loop is not None:
-            return bool(self.force_unified_agent_loop)
-        if os.environ.get("SUZU_USE_UNIFIED_LOOP", "1").strip().lower() in {"0", "false", "off"}:
+    def _should_use_unified_loop(self, source: str, ctx: Dict[str, Any]) -> bool:
+        if source in {"screen_sensor", "music_sensor"} or ctx.get("sensor_category"):
             return False
-        # Synthetic unit test doubles (_Brain / _PluginManager) lack real memory_core and plugins dict
-        return bool(
-            hasattr(self.brain, "memory_core")
-            and hasattr(self.plugin_manager, "plugins")
-            and isinstance(getattr(self.plugin_manager, "plugins", None), dict)
-        )
+        if self.force_unified_agent_loop is not None:
+            return self.force_unified_agent_loop
+        return os.environ.get("SUZU_USE_UNIFIED_LOOP", "1").strip().lower() not in {"0", "false", "off"}
 
     async def _run_unified_agent_loop_turn(
         self,
@@ -725,6 +782,13 @@ class ChatService:
 
         outcome = await self.agent_loop.run_turn(turn_in)
         if outcome.interrupted:
+            if outcome.model_failed:
+                notice = "模型连接失败，本轮回复未完成。"
+                if actor.is_remote_qq:
+                    await self.gateway_sender.send_reply(notice, ctx, emotion="neutral")
+                else:
+                    await output_coordinator.emit_assistant_ui_parts(self.event_bus, notice)
+                await self._emit_idle_status(output_profile, reason="model_error")
             return
 
         if actor.is_owner:
@@ -1016,6 +1080,7 @@ class ChatService:
     ) -> active_alert_service.ActiveAlertService:
         return active_alert_service.ActiveAlertService(
             default_persona=DEFAULT_PERSONA,
+            mood_getter=lambda: self.companion_mind.render_state_for_prompt(character_id=self._get_active_character_context()[1]),
             event_bus=self.event_bus,
             presenter=self.presenter,
             extract_emo_tag=self._extract_emo_tag,
@@ -1053,7 +1118,7 @@ class ChatService:
             presenter=self.presenter,
             logger=self.logger,
             extract_emo_tag=self._extract_emo_tag,
-            strip_wrapping_quotes=self._strip_wrapping_quotes,
+            strip_wrapping_quotes=self.reply_style_service.strip_wrapping_quotes,
             polish_natural_reply=self._polish_natural_reply,
             apply_character_catchphrase=self._apply_character_catchphrase,
             prepare_reply_for_output=self._prepare_reply_for_output,
@@ -1358,7 +1423,7 @@ class ChatService:
     def _clean_forbidden_retry_text(self, text: str) -> str:
         return self._strip_model_catchphrase(
             self._clean_text_for_tts(
-                self._strip_wrapping_quotes(
+                self.reply_style_service.strip_wrapping_quotes(
                     self._strip_internal_tags(
                         self._strip_cmd_anywhere(
                             self._strip_emo_tags_anywhere(text or "")
@@ -2153,7 +2218,7 @@ class ChatService:
         scene: str = "chat",
     ) -> str:
         clean = self._clean_text_for_tts(str(draft_text or ""))
-        clean = self._strip_wrapping_quotes(
+        clean = self.reply_style_service.strip_wrapping_quotes(
             self._strip_internal_tags(
                 self._strip_cmd_anywhere(self._strip_emo_tags_anywhere(clean))
             )
@@ -2230,7 +2295,7 @@ class ChatService:
                 caller=f"natural_reply_polish_{scene}",
             )
             polished = self._clean_text_for_tts(
-                self._strip_wrapping_quotes(
+                self.reply_style_service.strip_wrapping_quotes(
                     self._strip_internal_tags(
                         self._strip_cmd_anywhere(
                             self._strip_emo_tags_anywhere(reply or "")
@@ -2638,9 +2703,6 @@ class ChatService:
     def _looks_like_question_or_recall(self, text: str) -> bool:
         return FollowupService.looks_like_question_or_recall(text)
 
-    def _extract_task_candidates(self, text: str) -> list[str]:
-        return self.followup_service.extract_task_candidates(text)
-
     async def _update_task_agent(self, user_text: str):
         return await self.followup_service.update_task_agent(user_text)
 
@@ -2663,15 +2725,6 @@ class ChatService:
     # 文本净化函数
     def _clean_text_for_tts(self, text: str) -> str:
         return self.reply_style_service.clean_text_for_tts(text)
-
-    def _strip_wrapping_quotes(self, text: str) -> str:
-        return self.reply_style_service.strip_wrapping_quotes(text)
-
-    def _get_character_catchphrase_config(self) -> Dict[str, Any]:
-        return self.reply_style_service.get_character_catchphrase_config()
-
-    def _catchphrase_variants(self, cfg: Optional[Dict[str, Any]] = None) -> List[str]:
-        return self.reply_style_service.catchphrase_variants(cfg)
 
     def _strip_model_catchphrase(self, text: str, cfg: Optional[Dict[str, Any]] = None) -> str:
         return self.reply_style_service.strip_model_catchphrase(text, cfg)
@@ -3582,11 +3635,7 @@ class ChatService:
         # --- 路由与 Prompt 构建 ---
         self._dbg(f"进入 LLM 对话/工具流程, Input: {user_text[:50]}...")
         session_key = self.gateway_context_service.conversation_session_key(ctx)
-        sensor_turn_check = (
-            input_ctx.source_key == "screen_sensor"
-            or bool((ctx or {}).get("sensor_category"))
-        )
-        if not sensor_turn_check and self._should_use_unified_loop():
+        if self._should_use_unified_loop(input_ctx.source_key, ctx or {}):
             await self._run_unified_agent_loop_turn(
                 user_text=user_text,
                 ctx=ctx,
@@ -3734,7 +3783,7 @@ class ChatService:
         # Direct chat keeps the plain-chat pass. Task-shaped lines discover
         # tools inside that pass. Sensor turns stay tool-free. This flag only
         # opens the catalog when the turn was never a plain chat candidate.
-        sensor_turn = source_key == "screen_sensor" or bool((ctx or {}).get("sensor_category"))
+        sensor_turn = source_key in {"screen_sensor", "music_sensor"} or bool((ctx or {}).get("sensor_category"))
         if not need_tools and not plain_direct_chat_candidate and not sensor_turn:
             try:
                 deferred_tool_flow = bool(
@@ -4048,7 +4097,7 @@ class ChatService:
     # 🟢 [新增] 主动关怀提醒
     async def send_active_alert(self, app_name: str, minutes: int):
         """处理久坐提醒"""
-        await self.active_alert_service.send_active_alert(app_name, minutes)
+        return await self.active_alert_service.send_active_alert(app_name, minutes)
 
     # ==================== 屏幕感知事件处理 (文本 + 视觉) ====================
 

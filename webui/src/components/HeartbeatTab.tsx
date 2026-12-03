@@ -25,7 +25,6 @@ export const HeartbeatTab: React.FC<Props> = ({ overview, onRefresh }) => {
     heartbeat_enabled: hb.enabled,
     heartbeat_desktop_enabled: hb.desktop_enabled,
     heartbeat_qq_fallback_enabled: hb.qq_fallback_enabled,
-    heartbeat_qq_owner_id: hb.qq_owner_id || "",
     heartbeat_away_minutes: hb.away_minutes,
     heartbeat_interval_minutes: hb.interval_minutes,
     heartbeat_daily_cap: hb.daily_cap,
@@ -45,7 +44,6 @@ export const HeartbeatTab: React.FC<Props> = ({ overview, onRefresh }) => {
       heartbeat_enabled: hb.enabled,
       heartbeat_desktop_enabled: hb.desktop_enabled,
       heartbeat_qq_fallback_enabled: hb.qq_fallback_enabled,
-      heartbeat_qq_owner_id: hb.qq_owner_id || "",
       heartbeat_away_minutes: hb.away_minutes,
       heartbeat_interval_minutes: hb.interval_minutes,
       heartbeat_daily_cap: hb.daily_cap,
@@ -62,7 +60,10 @@ export const HeartbeatTab: React.FC<Props> = ({ overview, onRefresh }) => {
     setSaving(true);
     setMsg("");
     try {
-      const res = await api.remoteControl("update_heartbeat", form);
+      const res = await api.remoteControl("update_heartbeat", {
+        ...form,
+        heartbeat_qq_owner_id: "",
+      });
       setMsg(res.ok ? "✅ 主动陪伴与心跳策略已保存并热生效" : `保存失败：${res.error || "未知错误"}`);
       onRefresh();
     } finally {
@@ -211,18 +212,24 @@ export const HeartbeatTab: React.FC<Props> = ({ overview, onRefresh }) => {
             </label>
           </div>
 
-          {/* QQ owner + Quiet Hours */}
+          {/* QQ owner (single source of truth from QQ settings) + Quiet Hours */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="space-y-1">
-              <span className="text-[11px] text-muted block">Master QQ 号（离席触达目标）</span>
-              <input
-                type="text"
-                value={form.heartbeat_qq_owner_id}
-                onChange={(e) => setForm((f) => ({ ...f, heartbeat_qq_owner_id: e.target.value }))}
-                placeholder="留空则沿用 QQ 模块的默认 Master QQ"
-                className="w-full themed-input rounded-xl px-3 py-2 text-xs font-mono"
-              />
-            </label>
+            <div className="soft-panel rounded-xl p-3 space-y-1.5 flex flex-col justify-between">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-muted">
+                  Master QQ 号（离席触达目标）
+                </span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full border badge-ok">
+                  自动同步自 QQ 配置
+                </span>
+              </div>
+              <div className="text-sm font-mono font-semibold text-main">
+                {hb.qq_owner_id || "未在 QQ 网关中配置"}
+              </div>
+              <div className="text-[10px] text-muted">
+                全局唯一 Master QQ，如需修改请前往桌面设置中的 QQ 网关页。
+              </div>
+            </div>
 
             <div className="soft-panel rounded-xl p-3 space-y-2">
               <label className="flex items-center justify-between text-xs font-medium text-main cursor-pointer">

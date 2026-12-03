@@ -830,6 +830,23 @@ async def test_chat_service_end_to_end_unified_agent_loop(tmp_path, monkeypatch,
         assert "assistant.stream.start" in ev_names
     assert "agent.turn.end" in ev_names
 
+    # Deliver a transport failure to the originating channel without recording a reply.
+    events.clear()
+    svc.agent_loop.model_client = _FakeModelClient([[ModelStreamEvent(kind="error", error="no model")]])
+    monkeypatch.setattr(svc.smart_memory, "record_turn_for_sleep", Mock())
+    monkeypatch.setattr(svc.companion_mind, "on_turn_completed", Mock())
+    monkeypatch.setattr(svc.gateway_sender, "send_reply", AsyncMock())
+    if source == "desktop" or meta.get("message_type") == "private":
+        await svc.process(text, ctx=dict(ctx))
+        notices = [event for name, event in events if name == "ui.append" and "模型连接失败" in event.get("text", "")]
+        if source == "desktop":
+            assert len(notices) == 1
+            svc.gateway_sender.send_reply.assert_not_awaited()
+        else:
+            assert not notices
+            assert "模型连接失败" in svc.gateway_sender.send_reply.await_args.args[0]
+        svc.smart_memory.record_turn_for_sleep.assert_not_called()
+        svc.companion_mind.on_turn_completed.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -935,11 +952,14 @@ async def test_heartbeat_honors_interval_while_checking_memory(monkeypatch, tmp_
         times.append(clock)
         if len(times) == 2:
             engine._stopping = True
+        return companion.HeartbeatDecision(False, reason="model_chose_silent")
 
-    monkeypatch.setattr(companion, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(companion, "time", SimpleNamespace(monotonic=lambda: clock, time=lambda: clock))
     monkeypatch.setattr(companion, "asyncio", SimpleNamespace(sleep=sleep))
     monkeypatch.setattr(engine, "evaluate_and_maybe_speak", evaluate)
     await engine._run_loop()
+    assert engine.last_decision_reason == "model_chose_silent"
+    assert engine.last_evaluation_ts == clock
     assert times == [interval * 60, interval * 120]
     assert memory.should_run_sleep_consolidation.call_count == 2 * interval // 5
 
@@ -1193,7 +1213,7 @@ def test_token_usage_store_filtering_cache_hit_rate_and_cost(tmp_path):
     from core.llm.usage_store import TokenUsageStore
 
     store = TokenUsageStore(db_path=tmp_path / "usage.sqlite")
-    now_dt = datetime(2026, 11, 25, 16, 0)
+    now_dt = datetime.now()
     store.record_call(
         ts=now_dt.timestamp(),
         model_key="deepseek",
@@ -1421,3 +1441,444 @@ async def test_passive_group_observation_feeds_group_context_and_heartbeat_witho
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_failure_before_first_token_skips_memory_and_mind():
+    memory, mind = Mock(), Mock()
+    memory.render_core_memory_block.return_value = ""
+    mind.render_state_for_prompt.return_value = ""
+    model = _FakeModelClient([[ModelStreamEvent(kind="error", error="no route")]])
+    loop = UnifiedAgentLoop(extension_bus=ExtensionBus(), model_client=model,
+                            smart_memory=memory, companion_mind=mind)
+    result = await loop.run_turn(TurnInput(user_text="聊聊今天", ctx={"source": "desktop"}, session_key="one"))
+    assert result.interrupted and result.model_failed and not result.reply
+    memory.record_turn_for_sleep.assert_not_called()
+    mind.on_turn_completed.assert_not_called()
+
+
+@pytest.mark.parametrize("remove", ["disable", "unload", "reload"])
+def test_plugin_sync_replaces_hooks_and_preserves_manual_registrations(remove):
+    plugin = SimpleNamespace(get_context_snippet=lambda ctx: "original", submit_subagent=AsyncMock())
+    pm = SimpleNamespace(plugins={"demo": plugin}, disabled_plugins=set())
+    bus = ExtensionBus(plugin_manager=pm)
+    bus.register_context_provider("manual", lambda ctx: "manual")
+    bus.register_subagent(SubAgentSpec(agent_id="manual", name="Manual", description="", submit_fn=AsyncMock()))
+    if remove == "disable":
+        pm.disabled_plugins.add("demo")
+    elif remove == "unload":
+        pm.plugins.clear()
+    else:
+        pm.plugins["demo"] = SimpleNamespace(get_context_snippet=lambda ctx: "replacement")
+    bus.sync_from_plugin_manager()
+    ctx = {"source": "desktop"}
+    assert set(bus.collect_context_snippets(ctx)) == ({"replacement", "manual"} if remove == "reload" else {"manual"})
+    assert [agent.agent_id for agent in bus.list_subagents(ctx)] == ["manual"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_call", [False, True])
+async def test_last_tool_batch_gets_answer_only_step(extra_call):
+    bus = ExtensionBus()
+    execute = AsyncMock(return_value=ToolExecutionOutput(call_id="", name="lookup", content="result"))
+    bus.register_builtin_tool(ToolSpec(name="lookup", description="lookup", parameters={},
+                                       handler=execute, exposure="core"))
+    steps = []
+    for i in range(4):
+        call = ToolCallRequest(id=str(i), name="lookup", arguments={"item": i})
+        steps.append([ModelStreamEvent(kind="tool_calls", tool_calls=(call,)),
+                      ModelStreamEvent(kind="finish", finish_reason="tool_calls")])
+    steps.append(steps[-1] if extra_call else [ModelStreamEvent(kind="text_delta", text="结果已整理"),
+                                               ModelStreamEvent(kind="finish", finish_reason="stop")])
+    model = _FakeModelClient(steps)
+    loop = UnifiedAgentLoop(extension_bus=bus, model_client=model)
+    outcome = await loop.run_turn(TurnInput(user_text="查四项", ctx={"source": "desktop"}, session_key="four"))
+    assert execute.await_count == 4 and len(model.requests) == 5
+    assert not model.requests[-1].tools
+    assert model.requests[-1].messages[-1]["content"] == "result"
+    assert outcome.reply == ("本轮工具调用次数已用完，暂时未能整理出最终答复。" if extra_call else "结果已整理")
+
+
+def test_passive_group_limit_and_idle_expiry_without_new_messages(monkeypatch):
+    from services import chat_service as chat
+
+    clock = [0.0]
+    loop = Mock()
+    monkeypatch.setattr(chat, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 100.0))
+    monkeypatch.setattr(chat, "asyncio", SimpleNamespace(get_running_loop=lambda: loop))
+    svc = chat.ChatService.__new__(chat.ChatService)
+    svc._PASSIVE_GROUP_LIMIT = 2
+    svc._PASSIVE_GROUP_TTL = 10
+    for group in ("a", "b", "a", "c"):
+        svc.observe_passive_group_message({"group_id": group, "text": group})
+        clock[0] += 1
+    assert list(svc._passive_group_buffers) == ["a", "c"]
+    loop.call_later.assert_called_once()
+    clock[0] = 12
+    loop.call_later.call_args.args[1]()
+    assert list(svc._passive_group_buffers) == ["c"]
+    assert loop.call_later.call_args.args[0] == 1
+    clock[0] = 13
+    loop.call_later.call_args.args[1]()
+    assert not svc._passive_group_buffers and svc._passive_expiry_timer is None
+
+
+@pytest.mark.asyncio
+async def test_optional_web_action_uses_current_enabled_instance():
+    from integrations.gui_http import GuiHttpServer
+
+    pm = SimpleNamespace(plugins={}, disabled_plugins=set())
+    server = GuiHttpServer.__new__(GuiHttpServer)
+    server.app_ref = SimpleNamespace(plugin_manager=pm)
+    request = SimpleNamespace(method="GET", query={}, match_info={"operation": "overview"})
+    unavailable = await server._handle_hsr_gacha(request)
+    assert unavailable.status == 503 and json.loads(unavailable.text)["error"] == "plugin_unavailable"
+    handler = Mock(return_value=(200, {"ok": True, "data": {}}))
+    pm.plugins["external-demo"] = SimpleNamespace(handle_hsr_gacha_web_action=handler)
+    assert (await server._handle_hsr_gacha(request)).status == 200
+    pm.disabled_plugins.add("external-demo")
+    assert (await server._handle_hsr_gacha(request)).status == 503
+    handler.assert_called_once_with("overview", {})
+
+def test_plugin_rescan_without_roots_revokes_delegate_and_context(tmp_path):
+    from modules.plugin_manager import PluginManager
+
+    manager = PluginManager(plugin_dir=str(tmp_path / "missing"), extra_plugin_dirs=[])
+    plugin = SimpleNamespace(get_context_snippet=lambda ctx: "old context")
+    manager.plugins["old"] = plugin
+    manager.delegate_map["old"] = plugin
+    manager.extension_bus = ExtensionBus(plugin_manager=manager)
+    assert manager.extension_bus.collect_context_snippets({}) == ["old context"]
+    manager.load_plugins()
+    assert not manager.delegate_map
+    assert manager.extension_bus.collect_context_snippets({}) == []
+
+
+@pytest.mark.asyncio
+async def test_extension_bus_passes_invoked_tool_for_composite_plugin(tmp_path):
+    seen_invoked = []
+
+    class _CompositePlugin:
+        type = "delegate"
+        llm_commands = ["search", "web_reader"]
+
+        def get_tool_schema(self):
+            return [
+                {
+                    "name": "search",
+                    "description": "search web",
+                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+                },
+                {
+                    "name": "web_reader",
+                    "description": "read url",
+                    "parameters": {"type": "object", "properties": {"url": {"type": "string"}}},
+                },
+            ]
+
+        async def run(self, args, ctx):
+            seen_invoked.append((ctx.get("invoked_tool"), str(args)))
+            return f"ran:{ctx.get('invoked_tool')}"
+
+    from modules.plugin_manager import PluginManager
+
+    plugin = _CompositePlugin()
+    plugin.plugin_trigger = "search"
+    plugin.access_control = {"allow_local": True, "allow_remote_qq": True, "allow_qq_owner": True}
+    pm = PluginManager(plugin_dir=str(tmp_path))
+    pm.plugins = {"search": plugin}
+    bus = ExtensionBus(plugin_manager=pm)
+
+    outs = await bus.execute_tool_calls(
+        [
+            ToolCallRequest(id="c1", name="search", arguments={"query": "pytest"}),
+            ToolCallRequest(id="c2", name="web_reader", arguments={"url": "https://example.com"}),
+        ],
+        ctx={"source": "desktop"},
+    )
+    assert [o.content for o in outs] == ["ran:search", "ran:web_reader"]
+    assert seen_invoked == [
+        ("search", "pytest"),
+        ("web_reader", "url=https://example.com"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["ok", "refused", "exception", "interrupted"])
+async def test_gateway_image_passthrough_through_agent_loop_and_chat_service(tmp_path, monkeypatch, delivery):
+    import services.chat_service as cs_mod
+    from services.chat_service import ChatService
+
+    img_file = tmp_path / "card.png"
+    img_file.write_bytes(b"png")
+
+    class _ImagePlugin:
+        type = "react"
+        llm_commands = ["mock_draw"]
+
+        def get_tool_schema(self):
+            return {
+                "name": "mock_draw",
+                "description": "draw image card",
+                "parameters": {"type": "object", "properties": {}},
+            }
+
+        async def run(self, args, ctx):
+            return {
+                "__type__": "gateway_image",
+                "image_path": str(img_file),
+                "summary": "已生成抽卡统计图",
+                "fallback_text": "抽卡统计可稍后查看。",
+                "cleanup": True,
+            }
+
+    from modules.plugin_manager import PluginManager
+
+    plugin = _ImagePlugin()
+    plugin.plugin_trigger = "mock_draw"
+    plugin.access_control = {"allow_local": True, "allow_remote_qq": True, "allow_qq_owner": True}
+    pm = PluginManager(plugin_dir=str(tmp_path))
+    pm.plugins = {"mock_draw": plugin}
+    bus = ExtensionBus(plugin_manager=pm)
+    model = _FakeModelClient(
+        [
+            [
+                ModelStreamEvent(
+                    kind="tool_calls",
+                    tool_calls=(ToolCallRequest(id="s1", name="tool_search", arguments={"query": "mock_draw"}),),
+                ),
+                ModelStreamEvent(kind="finish", finish_reason="tool_calls"),
+            ],
+            [
+                ModelStreamEvent(
+                    kind="tool_calls",
+                    tool_calls=(ToolCallRequest(id="img1", name="mock_draw", arguments={}),),
+                ),
+                ModelStreamEvent(kind="finish", finish_reason="tool_calls"),
+            ],
+            [
+                ModelStreamEvent(kind="text_delta", text="画好啦，图马上发给你。"),
+                ModelStreamEvent(kind="finish", finish_reason="stop"),
+            ],
+        ]
+    )
+    loop = UnifiedAgentLoop(extension_bus=bus, model_client=model)
+    outcome = await loop.run_turn(
+        TurnInput(
+            user_text="帮我画张图",
+            ctx={"source": "qq_gateway", "channel_meta": {"message_type": "private", "is_owner": True, "user_id": "1"}},
+            session_key="qq_img",
+        )
+    )
+    assert outcome.reply == "画好啦，图马上发给你。"
+    assert len(outcome.gateway_images) == 1
+    assert outcome.gateway_images[0]["image_path"] == str(img_file)
+    tool_msgs = [m for m in model.requests[2].messages if m.get("role") == "tool"]
+    assert "__type__" not in tool_msgs[-1]["content"]
+    assert "图片已生成" in tool_msgs[-1]["content"]
+    assert "已生成抽卡统计图" in tool_msgs[-1]["content"]
+
+    # End-to-end QQ delivery via ChatService sends image and cleans up temp file
+    monkeypatch.setattr(cs_mod, "GATEKEEPER_ENABLED", False)
+    store = MemorySQLite(str(tmp_path / "img_e2e.sqlite"))
+    core = MemoryCoreService(store, settings={"memory_writeback_enabled": False})
+    core.initialize()
+    brain = SimpleNamespace(
+        memory_core=core,
+        sqlite_store=store,
+        short_term_memory=[],
+        knowledge_auto_retrieval_enabled=False,
+        add_memory=lambda role, content, **kw: None,
+    )
+    svc = ChatService(
+        brain=brain,
+        plugin_manager=pm,
+        tool_router=SimpleNamespace(route=lambda *a, **kw: None),
+        presenter=SimpleNamespace(present=AsyncMock()),
+        event_bus=SimpleNamespace(emit=AsyncMock()),
+        logger=SimpleNamespace(debug=lambda *a, **k: None, info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None),
+    )
+    svc.agent_loop.model_client = _FakeModelClient(
+        [
+            [
+                ModelStreamEvent(
+                    kind="tool_calls",
+                    tool_calls=(ToolCallRequest(id="s2", name="tool_search", arguments={"query": "mock_draw"}),),
+                ),
+                ModelStreamEvent(kind="finish", finish_reason="tool_calls"),
+            ],
+            [
+                ModelStreamEvent(
+                    kind="tool_calls",
+                    tool_calls=(ToolCallRequest(id="img2", name="mock_draw", arguments={}),),
+                ),
+                ModelStreamEvent(kind="finish", finish_reason="tool_calls"),
+            ],
+            [
+                ModelStreamEvent(kind="text_delta", text="发图给你啦"),
+                ModelStreamEvent(kind="finish", finish_reason="stop"),
+            ],
+        ]
+    )
+    send_reply = AsyncMock()
+    if delivery == "interrupted":
+        svc.agent_loop.model_client.steps[-1] = [ModelStreamEvent(kind="finish", finish_reason="cancelled")]
+    send_image = AsyncMock(return_value=delivery == "ok")
+    gateway_calls = Mock()
+    gateway_calls.attach_mock(send_image, "image")
+    gateway_calls.attach_mock(send_reply, "text")
+    if delivery == "exception":
+        send_image.side_effect = OSError("offline")
+    clean_image = svc.gateway_sender.cleanup_image_file
+
+    async def cleanup_without_delay(path):
+        await clean_image(path, delay_sec=0)
+
+    cleanup_fn = AsyncMock(side_effect=cleanup_without_delay)
+    monkeypatch.setattr(svc, "_maybe_buffer_qq_private_message", AsyncMock(return_value="帮我画张图"))
+    monkeypatch.setattr(svc, "_send_gateway_reply", send_reply)
+    monkeypatch.setattr(svc.gateway_sender, "send_image_reply", send_image)
+    monkeypatch.setattr(svc.gateway_sender, "cleanup_image_file", cleanup_fn)
+    monkeypatch.setattr(svc, "_update_task_agent", AsyncMock())
+
+    ctx = {"source": "qq_gateway", "channel_meta": {"message_type": "private", "is_owner": True, "user_id": "1"}}
+    await svc.process("帮我画张图", ctx=ctx)
+    await asyncio.gather(*svc.gateway_sender._image_cleanup_tasks)
+    cleanup_fn.assert_awaited_once_with(str(img_file))
+    assert not img_file.exists()
+    if delivery == "interrupted":
+        send_image.assert_not_awaited()
+        send_reply.assert_not_awaited()
+        return
+    send_image.assert_awaited_once()
+    assert gateway_calls.mock_calls[0][0] == "image"
+    assert send_image.await_args.args[0] == str(img_file)
+    texts = [str(call.args[0]) for call in send_reply.await_args_list]
+    if delivery == "ok":
+        assert any("发图给你啦" in msg for msg in texts)
+    else:
+        assert any("图片发送失败" in msg and "抽卡统计可稍后查看" in msg for msg in texts)
+        assert all("发图给你啦" not in msg for msg in texts)
+
+
+def test_prompt_composer_and_search_schema_include_uncertainty_auto_search():
+    from plugins.search.plugin import Plugin as SearchPlugin
+
+    for mode, is_owner in (("companion", True), ("companion", False), ("utility", False)):
+        l0_text = PromptComposer.build_l0_static_system(
+            core_persona="你是五十铃怜。",
+            mode=mode,
+            is_owner=is_owner,
+        )
+        assert "search" in l0_text
+        assert "不确定" in l0_text
+
+    schemas = SearchPlugin().get_tool_schema()
+    if isinstance(schemas, dict):
+        schemas = [schemas]
+    search_schema = [s for s in schemas if s.get("name") == "search"][0]
+    desc = search_schema["description"]
+    assert "不确定" in desc or "拿不准" in desc
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "owner", "mentioned", "allowed"), [
+    ("desktop", False, False, True),
+    ("qq_private", True, False, True),
+    ("qq_private", False, False, False),
+    ("qq_group", True, True, True),
+    ("qq_group", True, False, False),
+    ("qq_group", False, True, False),
+    ("metadata_private", False, False, False),
+    ("metadata_group", True, False, False),
+])
+async def test_adapted_alias_enforces_current_caller_policy(tmp_path, source, owner, mentioned, allowed):
+    from modules.plugin_manager import PluginManager
+
+    seen = []
+    def resolve_policy(ctx, *, invoked_tool="", args="", **kw):
+        if ctx is not None:
+            seen.append((invoked_tool, args))
+        return {"allow_local": True, "allow_remote_qq": True, "allow_qq_owner": True,
+                "allow_qq_others": False, "allow_group_without_at": False}
+
+    manager = PluginManager(plugin_dir=str(tmp_path), extra_plugin_dirs=[])
+    plugin = SimpleNamespace(get_tool_schema=lambda: {"name": "lookup", "description": "lookup",
+                                                      "parameters": {"type": "object"}},
+                             resolve_access_control=resolve_policy, llm_commands=["lookup"])
+    manager.plugins = {"example": plugin}
+    plugin.run = AsyncMock(return_value="done")
+    bus = ExtensionBus(plugin_manager=manager)
+    ctx = {"source": source, "channel_meta": {"is_owner": owner, "at_me": mentioned}}
+    if source.startswith("metadata_"):
+        ctx.pop("source")
+        ctx["channel_meta"]["source"] = source.replace("metadata_", "qq_")
+    result, = await bus.execute_tool_calls([ToolCallRequest(id="c", name="lookup", arguments={"query": "note"})], ctx)
+    assert seen and seen[-1] == ("lookup", "note")
+    assert result.triggered is allowed
+    assert plugin.run.await_count == int(allowed)
+
+
+@pytest.mark.asyncio
+async def test_plugin_policy_and_action_are_resolved_once(tmp_path):
+    from modules.plugin_manager import PluginManager
+
+    manager = PluginManager(plugin_dir=str(tmp_path))
+    plugin = SimpleNamespace(
+        plugin_trigger="lookup", resolve_access_control=Mock(return_value={"allow_local": True}),
+        resolve_gated_action=Mock(return_value=None), run=AsyncMock(return_value="ok"),
+        get_tool_schema=lambda: {"name": "lookup", "parameters": {"type": "object"}},
+    )
+    manager.plugins = {"lookup": plugin}
+    bus = ExtensionBus(plugin_manager=manager)
+    plugin.resolve_access_control.reset_mock()  # discovery uses no caller
+    call = ToolCallRequest(id="x", name="lookup", arguments={"query": "abc"})
+    result, = await bus.execute_tool_calls([call], {"source": "desktop"})
+    assert result.content == "ok"
+    plugin.resolve_access_control.assert_called_once()
+    plugin.resolve_gated_action.assert_called_once()
+    plugin.run.assert_awaited_once()
+
+    calls = []
+    def broken_policy(ctx):
+        calls.append(ctx)
+        raise TypeError("inside legacy plugin")
+
+    plugin.resolve_access_control = broken_policy
+    result, = await bus.execute_tool_calls([call], {"source": "desktop"})
+    assert not result.triggered and len(calls) == 1
+    plugin.run.assert_awaited_once()
+
+
+def test_explicit_chat_routing(monkeypatch):
+    from services.chat_service import ChatService
+
+    svc = ChatService.__new__(ChatService)
+    svc.force_unified_agent_loop = None
+    monkeypatch.delenv("SUZU_USE_UNIFIED_LOOP", raising=False)
+    assert svc._should_use_unified_loop("desktop", {})
+    assert svc._should_use_unified_loop("qq_gateway", {})
+    assert not svc._should_use_unified_loop("screen_sensor", {})
+    assert not svc._should_use_unified_loop("music_sensor", {})
+    assert not svc._should_use_unified_loop("desktop", {"sensor_category": "reminder"})
+    monkeypatch.setenv("SUZU_USE_UNIFIED_LOOP", "off")
+    assert not svc._should_use_unified_loop("qq_gateway", {})
+
+@pytest.mark.asyncio
+async def test_plugin_confirmation_keeps_alias_and_waits_for_approval(tmp_path, monkeypatch):
+    from modules.plugin_manager import PluginManager
+    from services.security import pending_confirm
+
+    monkeypatch.setattr(pending_confirm, "_default_store", pending_confirm.PendingConfirmStore())
+    manager = PluginManager(plugin_dir=str(tmp_path))
+    plugin = SimpleNamespace(plugin_trigger="example", gated_action="system.exec_code",
+                             access_control={"allow_remote_qq": True, "allow_qq_owner": True},
+                             get_tool_schema=lambda: {"name": "lookup", "parameters": {"type": "object"}},
+                             run=AsyncMock(return_value="fixture"))
+    manager.plugins = {"example": plugin}
+    bus = ExtensionBus(plugin_manager=manager)
+    ctx = {"source": "qq_private", "channel_meta": {"is_owner": True, "user_id": "1"}}
+    result, = await bus.execute_tool_calls([ToolCallRequest(id="1", name="lookup", arguments={})], ctx)
+    assert result.requires_confirmation
+    plugin.run.assert_not_awaited()
+    pending = pending_confirm.get_pending_confirm_store().peek(session_key=pending_confirm.session_key_from_ctx(ctx))
+    assert pending.payload["invoked_tool"] == "lookup"
