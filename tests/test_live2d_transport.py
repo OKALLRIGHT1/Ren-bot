@@ -373,3 +373,31 @@ async def test_resolve_host_falls_back_to_configured_host(monkeypatch, tmp_path)
     monkeypatch.setattr(live2d, "LIVE2D_HOST", "ws://127.0.0.1:19999/api")
 
     assert await live2d._resolve_host() == "ws://127.0.0.1:19999/api"
+
+
+@pytest.mark.asyncio
+async def test_bus_dormant_when_no_gui_client_in_headless_mode():
+    gui = RecordingTransport("gui_ws")
+    online = {"ready": False}
+    bus = Live2DTransportBus(
+        [gui],
+        id_factory=lambda: "cmd-dormant",
+        dormant_when_empty=True,
+        selector=lambda transports: select_live2d_transports(
+            transports,
+            has_gui_client=lambda: online["ready"],
+            allow_empty=True,
+        ),
+    )
+
+    assert bus.has_active_transport() is False
+    dormant = await bus.send({"msg": 13200, "msgId": 2, "data": {"mtn": "idle"}})
+    assert dormant.delivered == 0
+    assert dormant.errors == []
+    assert gui.calls == []
+
+    online["ready"] = True
+    assert bus.has_active_transport() is True
+    awake = await bus.send({"msg": 13200, "msgId": 2, "data": {"mtn": "idle"}})
+    assert awake.delivered == 1
+    assert len(gui.calls) == 1

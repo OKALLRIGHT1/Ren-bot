@@ -7,10 +7,12 @@ from typing import Callable, Optional, Any
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from services.gui_api.desktop_chat import DesktopChat, LocalDesktopChat
+
 # 引入我们的新模块
 from modules.gui.config import QtGuiConfig, DEFAULT_BALL_CONFIG
-from modules.gui.window_geom import clamp_rect, panel_pos_from_ball
-from modules.gui.widgets.chat_input import ChatInput
+from modules.gui.widgets.hud_window import BALL, COMPACT, EXPANDED, HudWindow
+from modules.gui.widgets.chat_input import ChatInput, ComposerSplit
 from modules.gui.widgets.chat_transcript import ChatTranscript
 from modules.gui.styles import (
     get_main_styles,
@@ -96,9 +98,6 @@ WORK_SESSION_EMPTY_LABEL = "工作了 --"
 WORK_SESSION_RESTING_LABEL = "休息中"
 WORK_SESSION_LABEL_MIN_WIDTH = 88
 WORK_SESSION_LABEL_MAX_WIDTH = 168
-PANEL_MIN_WIDTH = 360
-PANEL_COMPACT_HEIGHT = 156
-PANEL_EXPANDED_MIN_HEIGHT = 280
 WORK_SESSION_REFRESH_INTERVAL_MS = 10_000
 
 
@@ -158,8 +157,12 @@ class _Bridge(QtCore.QObject):
 class QtChatTrayApp(QtCore.QObject):
     def __init__(
         self,
-        on_send_callback: Callable[..., None],
+        on_send_callback: Optional[Callable[..., object]] = None,
         *,
+        chat: Optional[DesktopChat] = None,
+        settings_host_factory: Optional[Callable] = None,
+        on_dnd_changed: Optional[Callable[[bool], None]] = None,
+        on_mode_preset: Optional[Callable[[str], str]] = None,
         on_chat_ready_callback: Optional[Callable[[], object]] = None,
         on_tts_toggle_callback: Optional[Callable[[bool], None]] = None,
         on_voice_toggle_callback: Optional[
@@ -182,8 +185,13 @@ class QtChatTrayApp(QtCore.QObject):
     ):
         super().__init__()
         self.cfg = cfg or QtGuiConfig()
-        self.on_send_callback = on_send_callback
-        self.on_chat_ready_callback = on_chat_ready_callback
+        self._chat = chat if chat is not None else LocalDesktopChat(
+            on_send_callback, cancel=on_cancel_callback,
+            new_topic=on_new_topic_callback, ready=on_chat_ready_callback,
+        )
+        self._settings_host_factory = settings_host_factory
+        self._on_dnd_changed = on_dnd_changed
+        self._on_mode_preset = on_mode_preset
         self.on_tts_toggle_callback = on_tts_toggle_callback
         self.on_voice_toggle_callback = on_voice_toggle_callback  # 🟢 保存回调
         self.on_ptt_start_callback = on_ptt_start_callback
@@ -196,8 +204,6 @@ class QtChatTrayApp(QtCore.QObject):
         self.on_restart_callback = on_restart_callback
         self.on_apply_external_settings_callback = on_apply_external_settings_callback
         self.on_display_state_callback = on_display_state_callback
-        self.on_cancel_callback = on_cancel_callback
-        self.on_new_topic_callback = on_new_topic_callback
         self.plugin_manager = plugin_manager
         self.runtime_health = runtime_health
         self.screen_sensor = None
@@ -206,11 +212,9 @@ class QtChatTrayApp(QtCore.QObject):
 
         # --- 内部状态 ---
         self._is_ball_mode = True
-        self._last_panel_size = QtCore.QSize(604, 156)
         self._current_mode_name = "陪伴"
         self._wake_enabled = False
         self._current_costume_name = "未设定"
-        self._ball_geom = None
         self._chat_busy = False
         self._setup_hint_shown = False
 
@@ -276,6 +280,7 @@ class QtChatTrayApp(QtCore.QObject):
         self._last_health_announce_at: dict[str, float] = {}
 
         self._settings_dialog = None
+        self._settings_wait_depth = 0
         self._knowledge_dialog = None
         self._status_screen_dialog = None
         self._plugin_dialog = None
@@ -284,12 +289,8 @@ class QtChatTrayApp(QtCore.QObject):
         self._expression_library_dialog = None
         self._meme_dialog = None
 
-        # 启动逻辑
-        if self.cfg.start_minimized_to_tray:
-            self.hide()
-        else:
-            self._switch_to_ball()
-            self._center_window()
+        self._switch_to_ball()
+        if not self.cfg.start_minimized_to_tray:
             self._win.show()
 
         # --- 全局热键 + Push-to-talk 监听 ---
@@ -301,6 +302,20 @@ class QtChatTrayApp(QtCore.QObject):
         self.refresh_work_session_status()
         self.refresh_runtime_health_status()
         self._maybe_hint_setup()
+        # Inbound calls only emit the existing Qt signals, including from asyncio workers.
+        self._unsubscribe_chat = self._chat.subscribe(self.append, self.set_status)
+        self.destroyed.connect(self._unsubscribe_chat)
+
+    @property
+    def on_send_callback(self):
+        """Compatibility for callers that replace the original local callback."""
+        return self._chat.on_send if isinstance(self._chat, LocalDesktopChat) else None
+
+    @on_send_callback.setter
+    def on_send_callback(self, callback):
+        if not isinstance(self._chat, LocalDesktopChat):
+            raise AttributeError("The injected chat handles its own submissions")
+        self._chat.on_send = callback
 
     def apply_external_settings(self, settings: Optional[dict] = None):
         res = {}
@@ -310,9 +325,6 @@ class QtChatTrayApp(QtCore.QObject):
         return res
 
     def apply_asr_settings(self, settings: Optional[dict] = None) -> dict:
-        app_obj = getattr(self, "app", None)
-        if app_obj is not None and callable(getattr(app_obj, "apply_asr_settings", None)):
-            return app_obj.apply_asr_settings(settings) or {}
         from modules.asr.settings import (
             load_asr_settings,
             resolve_wake_words,
@@ -362,7 +374,7 @@ class QtChatTrayApp(QtCore.QObject):
 
 
     def _build_window(self) -> QtWidgets.QWidget:
-        w = QtWidgets.QWidget()
+        w = HudWindow()
         w.setWindowTitle(self.cfg.title)
         w.setWindowIcon(self._icon)
         w.setWindowFlags(
@@ -374,6 +386,7 @@ class QtChatTrayApp(QtCore.QObject):
         w.setStyleSheet(get_panel_styles())
 
         self._stack = QtWidgets.QStackedLayout(w)
+        self._stack.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetNoConstraint)
 
         self._ball_widget = QtWidgets.QWidget()
         self._ball_widget.setAttribute(
@@ -552,16 +565,14 @@ class QtChatTrayApp(QtCore.QObject):
         self._history.regenerateRequested.connect(self._on_regenerate)
         self._history.newTopicRequested.connect(self._on_new_topic)
         self._sync_transcript_identity()
-        main_vbox.addWidget(self._history, 1)
 
         input_box = QtWidgets.QHBoxLayout()
         self._input = ChatInput()
         self._input.setPlaceholderText("和我聊聊，或直接输入任务 / 指令…")
         self._input.sendRequested.connect(self._on_send_clicked)
-        if self.on_chat_ready_callback is not None:
-            self._input.firstShown.connect(
-                self.on_chat_ready_callback, QtCore.Qt.ConnectionType.QueuedConnection
-            )
+        self._input.firstShown.connect(
+            self._chat.panel_ready, QtCore.Qt.ConnectionType.QueuedConnection
+        )
 
         btn_send = QtWidgets.QPushButton("➤")
         btn_send.setObjectName("sendButton")
@@ -578,7 +589,8 @@ class QtChatTrayApp(QtCore.QObject):
         input_container = QtWidgets.QFrame()
         input_container.setObjectName("inputShell")
         input_container.setLayout(input_box)
-        main_vbox.addWidget(input_container)
+        self._composer = ComposerSplit(w, self._history, self._input, input_container)
+        main_vbox.addWidget(self._composer, 1)
 
         # 底栏：左侧快捷开关，右侧设置/工具
         tools_bar = QtWidgets.QFrame()
@@ -642,43 +654,15 @@ class QtChatTrayApp(QtCore.QObject):
         tools_layout.addWidget(self._btn_settings)
         tools_layout.addWidget(self._btn_more)
         tools_layout.addWidget(self._btn_expand)
+        tools_layout.addSpacing(9)
 
         main_vbox.addWidget(tools_bar)
 
-        self._size_grip = QtWidgets.QSizeGrip(self._container)
-        self._size_grip.setFixedSize(16, 16)
-        self._size_grip.setStyleSheet(
-            "background: transparent; width: 16px; height: 16px;"
-        )
         self._stack.addWidget(self._panel_widget)
-        # 默认启动为悬浮球；面板最小尺寸在切入 panel 时再施加。
-        w.setMinimumSize(0, 0)
         self._enable_drag(w)
         self._refresh_companion_summary()
-        self._install_panel_resize_guard(w)
-
+        w.panelResized.connect(self._adapt_panel_for_width)
         return w
-
-    def _install_panel_resize_guard(self, window: QtWidgets.QWidget) -> None:
-        original_resize = window.resizeEvent
-        self._last_adapted_width = -1
-
-        def _on_resize(event):
-            if callable(original_resize):
-                original_resize(event)
-            if hasattr(self, "_size_grip") and hasattr(self, "_container"):
-                cw = self._container.width()
-                ch = self._container.height()
-                gw = self._size_grip.width()
-                gh = self._size_grip.height()
-                self._size_grip.move(max(0, cw - gw - 2), max(0, ch - gh - 2))
-            width = int(window.width())
-            if abs(width - int(getattr(self, "_last_adapted_width", -1))) < 8:
-                return
-            self._last_adapted_width = width
-            self._adapt_panel_for_width(width)
-
-        window.resizeEvent = _on_resize  # type: ignore[method-assign]
 
     @staticmethod
     def _resolve_resource_path(p: Path) -> Optional[Path]:
@@ -706,6 +690,8 @@ class QtChatTrayApp(QtCore.QObject):
         # 窄宽时优先保住输入区和窗口控制，次要信息做省略/隐藏。
         narrow = width < 420
         very_narrow = width < 380
+        self._btn_mode.setVisible(not very_narrow)
+        self._btn_settings.setVisible(not very_narrow)
         if hasattr(self, "_lbl_character"):
             self._lbl_character.setVisible(not very_narrow)
             if self._lbl_character.isVisible():
@@ -1024,6 +1010,10 @@ class QtChatTrayApp(QtCore.QObject):
 
     def _show_more_menu(self):
         menu = QtWidgets.QMenu(self._btn_more)
+        if self._btn_mode.isHidden():
+            menu.addAction("切换工作模式").triggered.connect(self._on_mode_menu_clicked)
+            menu.addAction("设置").triggered.connect(self._on_settings_clicked)
+            menu.addSeparator()
         menu.addAction("记忆").triggered.connect(self._on_memory_clicked)
         menu.addAction("日记").triggered.connect(self._on_diary_clicked)
         menu.addAction("新话题").triggered.connect(self._on_new_topic)
@@ -1032,6 +1022,10 @@ class QtChatTrayApp(QtCore.QObject):
         menu.addAction("语音").triggered.connect(self._on_asr_clicked)
         menu.addAction("QQ").triggered.connect(self._on_qq_clicked)
         menu.addAction("🌐 打开 Web 控制台").triggered.connect(self._on_open_webui_clicked)
+        position = menu.addAction("独立记住聊天窗口位置")
+        position.setCheckable(True)
+        position.setChecked(self._win.prefs.value("independent_position", False, type=bool))
+        position.toggled.connect(lambda enabled: self._win.prefs.setValue("independent_position", enabled))
         if is_developer_mode():
             menu.addSeparator()
             dev_menu = menu.addMenu("开发者")
@@ -1048,6 +1042,7 @@ class QtChatTrayApp(QtCore.QObject):
             QtCore.QPoint(0, self._btn_more.height())
         )
         menu.exec(popup_pos)
+        menu.deleteLater()
 
     def _on_toggle_live2d(self):
         callback = getattr(self, "on_toggle_live2d_callback", None)
@@ -1084,6 +1079,8 @@ class QtChatTrayApp(QtCore.QObject):
 
     # 🟢 新增：语音监听切换逻辑 (将此函数粘贴到 _toggle_dnd 函数的上方或下方)
     def _toggle_voice(self):
+        if self._desktop_offline():
+            return
         import config
 
         if not hasattr(config, "VOICE_SENSOR_ENABLED"):
@@ -1108,7 +1105,10 @@ class QtChatTrayApp(QtCore.QObject):
 
     # --- 逻辑方法 ---
     def run(self):
-        return self._app.exec()
+        try:
+            return self._app.exec()
+        finally:
+            self._unsubscribe_chat()
 
     # --- 全局热键 + Push-to-talk ---
 
@@ -1247,113 +1247,34 @@ class QtChatTrayApp(QtCore.QObject):
             except Exception as e:
                 print(f"[PTT] stop 回调失败: {e}")
 
-    def _center_window(self):
-        try:
-            geo = self._app.primaryScreen().geometry()
-            win = self._win.geometry()
-            self._win.move(
-                (geo.width() - win.width()) // 2, (geo.height() - win.height()) // 2
-            )
-        except Exception:
-            pass
-        self._remember_ball_geom()
-
-    def _screen_avail(self):
-        screen = (
-            QtGui.QGuiApplication.screenAt(QtGui.QCursor.pos())
-            or self._app.primaryScreen()
-        )
-        if not screen:
-            return None
-        geo = screen.availableGeometry()
-        return geo.left(), geo.top(), geo.right(), geo.bottom()
-
-    def _remember_ball_geom(self):
-        if not getattr(self, "_is_ball_mode", False):
-            return
-        g = self._win.geometry()
-        self._ball_geom = (g.x(), g.y(), g.width(), g.height())
-
-    def _on_ball_drag_finished(self):
-        self._remember_ball_geom()
-
     def _ensure_on_screen(self):
-        avail = self._screen_avail()
-        if not avail:
-            return
-        g = self._win.geometry()
-        x, y, w, h = clamp_rect((g.x(), g.y(), g.width(), g.height()), avail)
-        if (x, y) != (g.x(), g.y()):
-            self._win.move(x, y)
-
-    def _apply_panel_size_constraints(self, *, expanded: Optional[bool] = None) -> None:
-        """Panel mode keeps a safe floor; ball mode must not inherit panel mins."""
-        if expanded is None:
-            expanded = bool(getattr(self._win, "_is_full_mode", False))
-        min_h = PANEL_EXPANDED_MIN_HEIGHT if expanded else PANEL_COMPACT_HEIGHT
-        # 解除 setFixedSize 留下的 max 限制，允许用户继续拖大。
-        self._win.setMaximumSize(16777215, 16777215)
-        self._win.setMinimumSize(PANEL_MIN_WIDTH, min_h)
+        self._win.settle()
 
     def _switch_to_ball(self):
-        curr = self._win.geometry()
-        was_panel = not self._is_ball_mode
-        if was_panel:
-            self._last_panel_size = curr.size()
         self._is_ball_mode = True
         self._stack.setCurrentIndex(0)
-        s = BALL_CONFIG.get("size", 60)
-        bw, bh = s + 10, s + 10
-        self._win.setFixedSize(bw, bh)
-        avail = self._screen_avail()
-        stored = getattr(self, "_ball_geom", None)
-        if stored:
-            x, y, w, h = stored
-            if avail:
-                x, y, w, h = clamp_rect((x, y, bw, bh), avail)
-            self._win.move(x, y)
-        elif avail:
-            x, y = clamp_rect((curr.x(), curr.y(), bw, bh), avail)[:2]
-            self._win.move(x, y)
-        self._remember_ball_geom()
+        self._win.switch(BALL, ball_size=BALL_CONFIG.get("size", 60) + 10)
 
     def _switch_to_panel(self):
         if not self._is_ball_mode:
             return
-        self._remember_ball_geom()
-        curr = self._win.geometry()
         self._is_ball_mode = False
         self._stack.setCurrentIndex(1)
-        self._collapse_history_view()
-        self._apply_panel_size_constraints(expanded=False)
-        target = QtCore.QSize(
-            max(PANEL_MIN_WIDTH, int(self._last_panel_size.width())),
-            PANEL_COMPACT_HEIGHT,
-        )
-        self._win.resize(target)
-        avail = self._screen_avail()
-        if avail:
-            x, y = panel_pos_from_ball(
-                (curr.x(), curr.y(), curr.width(), curr.height()),
-                (target.width(), target.height()),
-                avail,
-            )
-            self._win.move(x, y)
-        self._adapt_panel_for_width(self._win.width())
+        self._set_history_expanded(False)
+        self._input.setFocus()
 
-    def _collapse_history_view(self) -> None:
-        if hasattr(self, "_win"):
-            self._win._is_full_mode = False
-        if hasattr(self, "_history"):
-            self._history.setVisible(False)
-        if hasattr(self, "_btn_expand"):
-            self._btn_expand.setText("⌄")
-            self._btn_expand.setToolTip("展开对话记录")
+    def _set_history_expanded(self, expanded: bool):
+        self._win.switch(EXPANDED if expanded else COMPACT)
+        self._history.setVisible(expanded)
+        self._btn_expand.setText("⌃" if expanded else "⌄")
+        self._btn_expand.setToolTip("收起对话记录" if expanded else "展开对话记录")
+        self._adapt_panel_for_width(self._win.width())
+        self._composer.request_fit()
 
     def ensure_history_visible(self):
         if getattr(self, "_is_ball_mode", False):
             self._switch_to_panel()
-        if not getattr(self._win, "_is_full_mode", False):
+        if not self._win.is_expanded:
             self._toggle_full()
 
     def _hide_to_tray(self):
@@ -1393,38 +1314,8 @@ class QtChatTrayApp(QtCore.QObject):
         )
 
     def _toggle_full(self):
-        is_full = getattr(self._win, "_is_full_mode", False)
-        width = max(PANEL_MIN_WIDTH, self._win.width())
-        if is_full:
-            self._collapse_history_view()
-            self._apply_panel_size_constraints(expanded=False)
-            self._win.resize(width, PANEL_COMPACT_HEIGHT)
-        else:
-            self._win._is_full_mode = True
-            self._history.setVisible(True)
-            self._btn_expand.setText("⌃")
-            self._btn_expand.setToolTip("收起对话记录")
-            self._apply_panel_size_constraints(expanded=True)
-            expanded_h = max(
-                PANEL_EXPANDED_MIN_HEIGHT, self._last_panel_size.height(), 360
-            )
-            self._win.resize(width, expanded_h)
-            self._scroll_history_to_bottom()
-        self._last_panel_size = self._win.size()
-        self._adapt_panel_for_width(width)
+        self._set_history_expanded(not self._win.is_expanded)
 
-    def _scroll_history_to_bottom(self) -> None:
-        history = getattr(self, "_history", None)
-        if history is None or not history.isVisible():
-            return
-        if hasattr(history, "scroll_to_bottom"):
-            history.scroll_to_bottom()
-            QtCore.QTimer.singleShot(80, history.scroll_to_bottom)
-            return
-        bar = history.verticalScrollBar()
-        QtCore.QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
-
-    # 🟢 新增：免打扰切换逻辑
     def _toggle_dnd(self):
         import config
 
@@ -1433,8 +1324,7 @@ class QtChatTrayApp(QtCore.QObject):
             config.DND_MODE = False
 
         enabled = not bool(config.DND_MODE)
-        app = getattr(self, "app", None)
-        setter = getattr(app, "set_dnd_mode", None)
+        setter = self._on_dnd_changed
         try:
             if callable(setter):
                 setter(enabled)
@@ -1461,13 +1351,23 @@ class QtChatTrayApp(QtCore.QObject):
 
     def _on_settings_clicked(self):
         try:
-            if self._settings_dialog:
-                self._settings_dialog.close()
-                self._settings_dialog.deleteLater()
+            dialog = self._settings_dialog
+            if self._settings_wait_depth or (dialog is not None and not dialog.isEnabled()):
+                # Queued IPC callbacks can arrive even while Qt excludes user input.
+                if dialog is not None:
+                    if dialog.isMinimized():
+                        dialog.showNormal()
+                    dialog.raise_()
+                    dialog.activateWindow()
+                return None
+            if dialog is not None:
+                dialog.close()
+                dialog.deleteLater()
                 self._settings_dialog = None
             from modules.gui.dialogs.settings import SettingsDialog
 
-            dialog = SettingsDialog(parent=None, main_app=self)
+            host = self._settings_host_factory(self) if self._settings_host_factory else self
+            dialog = SettingsDialog(parent=None, main_app=host)
             self._settings_dialog = dialog
             self._refresh_character_status()
             screen = (
@@ -1489,6 +1389,7 @@ class QtChatTrayApp(QtCore.QObject):
             dialog.show()
             dialog.raise_()
             dialog.activateWindow()
+            return dialog
         except Exception as exc:
             import traceback
 
@@ -1513,9 +1414,9 @@ class QtChatTrayApp(QtCore.QObject):
             self.append("system", f"控制台打开失败：{exc}")
 
     def _open_settings_page(self, page_id: str):
-        self._on_settings_clicked()
-        if self._settings_dialog and hasattr(self._settings_dialog, "open_page"):
-            self._settings_dialog.open_page(page_id)
+        dialog = self._on_settings_clicked()
+        if dialog is not None:
+            dialog.open_page(page_id)
 
     def _on_plugin_clicked(self):
         self._open_settings_page("plugins")
@@ -1563,6 +1464,8 @@ class QtChatTrayApp(QtCore.QObject):
             self.append("system", f"❌ 表情包管理器加载失败: {e}")
 
     def _on_costume_triggered(self, name, cfg=None):
+        if self._desktop_offline():
+            return
         safe_cfg = cfg if isinstance(cfg, dict) else {}
         path = safe_cfg.get("path", "")
 
@@ -1736,31 +1639,27 @@ class QtChatTrayApp(QtCore.QObject):
     def _on_send_or_stop(self):
         if self._chat_busy:
             self._on_stop_clicked()
+            return
         self._on_send_clicked()
 
     def _on_stop_clicked(self):
-        if callable(self.on_cancel_callback):
-            try:
-                self.on_cancel_callback()
-            except Exception as exc:
-                self.append("system", f"没能停止：{exc}")
+        try:
+            self._chat.cancel()
+        except Exception as exc:
+            self.append("system", f"没能停止：{exc}")
         self._set_chat_busy(False)
         self.set_status("就绪")
 
     def _on_send_clicked(self):
-        if self._chat_busy:
-            self._on_stop_clicked()
-        if hasattr(self._input, "take_text"):
-            text = self._input.take_text()
-        else:
-            text = str(self._input.toPlainText() if hasattr(self._input, "toPlainText") else "").strip()
-            self._input.clear()
+        text = self._input.toPlainText().strip()
         if not text:
             return
-        self.append("user", text)
-        self.set_status("思考中…")
-        self._set_chat_busy(True)
-        self._dispatch_send(text)
+        if self._chat_busy:
+            self._on_stop_clicked()
+        if self._dispatch_send(text):
+            self._input.take_text()
+            self.append("user", text)
+            self._history.scroll_to_bottom()
 
     def _on_regenerate(self):
         text = ""
@@ -1771,20 +1670,25 @@ class QtChatTrayApp(QtCore.QObject):
         if self._chat_busy:
             self._on_stop_clicked()
         self.append("system", "重新生成上一条…")
-        self._set_chat_busy(True)
         self._dispatch_send(text)
 
+    def _desktop_offline(self):
+        if getattr(self._chat, "connected", True) is False:
+            self.append("system", "大脑暂时离线，操作未发送。")
+            return True
+        return False
+
     def _on_new_topic(self):
+        if self._desktop_offline():
+            return
         if hasattr(self._history, "clear_messages"):
             self._history.clear_messages()
             self._history.mark_new_topic()
-        if callable(self.on_new_topic_callback):
-            try:
-                self.on_new_topic_callback()
-            except Exception as exc:
-                self.append("system", f"新话题没能清掉上下文：{exc}")
-        else:
-            self.append("system", "已开始新话题。")
+        try:
+            if not self._chat.new_topic():
+                self.append("system", "已开始新话题。")
+        except Exception as exc:
+            self.append("system", f"新话题没能清掉上下文：{exc}")
 
     def _set_chat_busy(self, busy: bool):
         self._chat_busy = bool(busy)
@@ -1871,15 +1775,18 @@ class QtChatTrayApp(QtCore.QObject):
         except Exception:
             pass
 
-    def _dispatch_send(self, text: str, ctx: Optional[dict] = None):
-        if not self.on_send_callback:
-            return
+    def _dispatch_send(self, text: str, ctx: Optional[dict] = None) -> bool:
         self.set_status("思考中…")
         self._set_chat_busy(True)
         try:
-            self.on_send_callback(text, ctx)
-        except TypeError:
-            self.on_send_callback(text)
+            if self._chat.send(text, ctx):
+                return True
+        except Exception as exc:
+            print(f"[Qt] 消息提交失败: {type(exc).__name__}")
+        self._set_chat_busy(False)
+        self.set_status("发送失败")
+        self.append("system", "未能发送，输入内容已保留。")
+        return False
 
     def _send_react_command(self, command: str, preview: str):
         if not command:
@@ -1908,7 +1815,7 @@ class QtChatTrayApp(QtCore.QObject):
         except Exception as exc:
             self.append("system", f"打开 Web 控制台失败：{exc}（可手动访问 {url}）")
 
-    def _sync_mode_status_buttons(self):
+    def _sync_mode_status_buttons(self, *, notify=True):
         try:
             import config
 
@@ -1928,18 +1835,19 @@ class QtChatTrayApp(QtCore.QObject):
                 if dnd_on
                 else "免打扰 (当前: 关闭 - 允许主动吐槽)"
             )
-        if self.on_tts_toggle_callback:
+        if notify and self.on_tts_toggle_callback:
             self.on_tts_toggle_callback(tts_on)
 
     def _apply_mode_preset(self, name: str):
+        if self._desktop_offline():
+            return
         label = next((item[1] for item in MODE_PRESETS if item[0] == name), name)
         mode_icons = {"陪伴": "🌸", "安静": "🌙", "省资源": "🍃", "工作": "💼"}
         icon = mode_icons.get(label, "🌸")
         if hasattr(self, "_btn_mode"):
             self._btn_mode.setText(f"{icon} {label} ▾")
         self._current_mode_name = label
-        app = getattr(self, "app", None)
-        apply = getattr(app, "_apply_mode_preset", None)
+        apply = self._on_mode_preset
         if not callable(apply):
             self.append("system", "模式切换还没准备好")
             return
@@ -1956,7 +1864,7 @@ class QtChatTrayApp(QtCore.QObject):
             action.triggered.connect(
                 lambda _checked=False, name=key: self._apply_mode_preset(name)
             )
-        anchor = getattr(self, "_btn_mode", None) or self._win
+        anchor = self._btn_more if self._btn_mode.isHidden() else self._btn_mode
         popup_pos = (
             anchor.mapToGlobal(QtCore.QPoint(0, anchor.height()))
             if hasattr(anchor, "mapToGlobal")
@@ -1972,8 +1880,8 @@ class QtChatTrayApp(QtCore.QObject):
             return
         self._history.append(f"{role}: {text}")
 
-    def append(self, role, text):
-        self._emit_bridge_signal("sig_append", role, text)
+    def append(self, role, text) -> bool:
+        return self._emit_bridge_signal("sig_append", role, text)
 
     def set_status(self, text):
         self._emit_bridge_signal("sig_status", text)
@@ -2309,7 +2217,7 @@ class QtChatTrayApp(QtCore.QObject):
             for token in ("think", "speak", "listen", "stream", "处理", "思考", "说话", "visual", "tool")
         )
         idle = lowered in {"idle", "就绪", "ready", ""}
-        if idle:
+        if idle or lowered.startswith("离线"):
             self._set_chat_busy(False)
         elif busy:
             self._set_chat_busy(True)
@@ -2321,15 +2229,9 @@ class QtChatTrayApp(QtCore.QObject):
             return
         try:
             active = character_manager.get_active_character() or {}
-            emotion = "[idle]"
-            app_ref = getattr(self, "app", None)
-            emo_ctrl = getattr(app_ref, "emotion_controller", None)
-            current_emo = str(getattr(emo_ctrl, "current_emotion", "") or "").strip()
-            if current_emo:
-                emotion = f"[{current_emo}]"
             payload = {
                 "role": str(active.get("name") or "未激活角色"),
-                "emotion": emotion,
+                "emotion": "[idle]",
                 "status": str(
                     self._lbl_status.text() if hasattr(self, "_lbl_status") else "就绪"
                 ),
@@ -2441,6 +2343,7 @@ class QtChatTrayApp(QtCore.QObject):
         self._emit_bridge_signal("sig_quit")
 
     def _quit(self):
+        self._unsubscribe_chat()
         self._stop_global_listeners()
         for timer_name in ("_work_session_timer", "_runtime_health_timer"):
             timer = getattr(self, timer_name, None)
@@ -2493,6 +2396,8 @@ class QtChatTrayApp(QtCore.QObject):
             QtWidgets.QAbstractSlider,
             QtWidgets.QAbstractItemView,
             QtWidgets.QSizeGrip,
+            QtWidgets.QSplitterHandle,
+            QtWidgets.QScrollArea,
         )
 
         def _hit_interactive(pos) -> bool:
@@ -2533,6 +2438,7 @@ class QtChatTrayApp(QtCore.QObject):
         def mouseReleaseEvent(event):
             if hasattr(widget, "_drag_pos"):
                 del widget._drag_pos
+                self._ensure_on_screen()
             event.ignore()
 
         widget.mousePressEvent = mousePressEvent

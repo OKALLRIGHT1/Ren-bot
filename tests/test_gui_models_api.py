@@ -310,3 +310,15 @@ def test_resolve_probe_config_and_extended_fields(tmp_path: Path):
     assert row["api_style"] == "responses"
     assert row["api_key_env"] == "MY_CUSTOM_KEY"
     assert set(row["purposes"]) == {"chat", "vision"}
+
+
+def test_save_main_routes_preserves_independent_diary_until_explicitly_cleared(tmp_path):
+    path = tmp_path / "custom_models.json"
+    catalog = _catalog()
+    catalog["router"]["daily_summary"] = ["chat-a"]
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    service = ModelsCatalogService(path)
+    assert service.save_router({"summary": []})["ok"]
+    assert json.loads(path.read_text(encoding="utf-8"))["router"]["daily_summary"] == ["chat-a"]
+    assert service.save_router({"daily_summary": []})["ok"]
+    assert json.loads(path.read_text(encoding="utf-8"))["router"]["daily_summary"] == []

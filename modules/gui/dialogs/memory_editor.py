@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional
 
 from PySide6 import QtCore, QtWidgets
 
+from modules.gui.page_tasks import run_page_task
+
 from config import MEMORY_SETTINGS
 from modules.gui.styles import get_memory_dialog_styles
 from modules.gui.utils import FlowLayout, FlowWidget
@@ -1687,27 +1689,29 @@ class MemoryEditorDialog(QtWidgets.QDialog):
         person_id = str(
             self.vector_person_filter.currentData() or "owner"
         ).strip() or "owner"
-        found = self.memory_gui.query_vector(query, person_id=person_id, limit=10)
-        if not found.get("ok"):
+        def finished(found):
+            if not found.get("ok"):
+                self._refresh_vector_status()
+                _msg(
+                    self,
+                    "搜索失败" if found.get("error") != "brain_unavailable" else "无法搜索",
+                    "当前向量索引未连接。"
+                    if found.get("error") == "brain_unavailable"
+                    else str(found.get("error") or "search_failed"),
+                    QtWidgets.QMessageBox.Icon.Warning,
+                )
+                return
+            rows = list((found.get("data") or {}).get("records") or [])
+            self.current_vector_results.clear()
+            for row in rows or []:
+                score = float(row.get("vector_score") or 0.0)
+                document = str(row.get("document") or "").replace("\n", " ")
+                self.current_vector_results.addItem(
+                    f"{score:.3f}  {str(row.get('id') or '')}  {document[:140]}"
+                )
             self._refresh_vector_status()
-            _msg(
-                self,
-                "搜索失败" if found.get("error") != "brain_unavailable" else "无法搜索",
-                "当前向量索引未连接。"
-                if found.get("error") == "brain_unavailable"
-                else str(found.get("error") or "search_failed"),
-                QtWidgets.QMessageBox.Icon.Warning,
-            )
-            return
-        rows = list((found.get("data") or {}).get("records") or [])
-        self.current_vector_results.clear()
-        for row in rows or []:
-            score = float(row.get("vector_score") or 0.0)
-            document = str(row.get("document") or "").replace("\n", " ")
-            self.current_vector_results.addItem(
-                f"{score:.3f}  {str(row.get('id') or '')}  {document[:140]}"
-            )
-        self._refresh_vector_status()
+
+        run_page_task(self, self.memory_gui.query_vector, finished, query, person_id=person_id, limit=10)
 
     def _rebuild_vector_index(self) -> None:
         answer = QtWidgets.QMessageBox.question(
@@ -1720,20 +1724,23 @@ class MemoryEditorDialog(QtWidgets.QDialog):
         )
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
-        rebuilt = self.memory_gui.rebuild_vector_index()
-        if not rebuilt.get("ok"):
-            _msg(
-                self,
-                "无法重建" if rebuilt.get("error") == "brain_unavailable" else "重建失败",
-                "当前向量索引未连接；SQLite 记忆没有受到影响。"
-                if rebuilt.get("error") == "brain_unavailable"
-                else str(rebuilt.get("error") or "rebuild_failed"),
-                QtWidgets.QMessageBox.Icon.Warning,
-            )
-            return
-        result = dict(rebuilt.get("data") or {})
-        self._refresh_vector_status()
-        _msg(self, "已开始重建", f"已重新排队 {int(result.get('queued') or 0)} 条记录。")
+
+        def finished(rebuilt):
+            if not rebuilt.get("ok"):
+                _msg(
+                    self,
+                    "无法重建" if rebuilt.get("error") == "brain_unavailable" else "重建失败",
+                    "当前向量索引未连接；SQLite 记忆没有受到影响。"
+                    if rebuilt.get("error") == "brain_unavailable"
+                    else str(rebuilt.get("error") or "rebuild_failed"),
+                    QtWidgets.QMessageBox.Icon.Warning,
+                )
+                return
+            result = dict(rebuilt.get("data") or {})
+            self._refresh_vector_status()
+            _msg(self, "已开始重建", f"已重新排队 {int(result.get('queued') or 0)} 条记录。")
+
+        run_page_task(self, self.memory_gui.rebuild_vector_index, finished)
 
     def _replace_vector_layout_with_message(self, text: str) -> None:
         layout = self._legacy_vector_layout

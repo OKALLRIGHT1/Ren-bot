@@ -1,0 +1,23 @@
+# Ren-bot / Live2D-Suzu v2.0 — Desktop Remote Client Dependencies
+# Lightweight Qt tray, Live2D bridge, local mic ASR & main-PC hardware/screenshot proxy.
+# Python 3.10 or 3.11 is recommended.
+
+# Qt desktop client & paired transport
+Pillow
+psutil
+pynput
+PySide6
+pystray>=0.19.5
+python-dotenv
+websockets
+
+# Optional local microphone ASR (runs on the client PC to save brain CPU)
+numpy<2
+sherpa-onnx>=1.12.34
+sounddevice
+
+# Optional Windows hardware monitoring & local device controls
+comtypes; sys_platform == 'win32'
+nvidia-ml-py; sys_platform == 'win32'
+pycaw; sys_platform == 'win32'
+screen-brightness-control

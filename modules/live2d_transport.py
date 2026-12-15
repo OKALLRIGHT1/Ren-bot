@@ -41,11 +41,13 @@ class Live2DTransportBus:
         logger: Any | None = None,
         selector: Callable[[Sequence[Live2DTransport]], Sequence[Live2DTransport]]
         | None = None,
+        dormant_when_empty: bool = False,
     ):
         self._transports = list(transports or [])
         self._id_factory = id_factory or (lambda: uuid.uuid4().hex)
         self._logger = logger
         self._selector = selector
+        self._dormant_when_empty = bool(dormant_when_empty)
 
     def _active_transports(self) -> list[Live2DTransport]:
         if self._selector is None:
@@ -56,9 +58,14 @@ class Live2DTransportBus:
             selected = list(self._transports)
         return selected
 
+    def has_active_transport(self) -> bool:
+        return bool(self._active_transports())
+
     async def send(self, message: dict[str, Any]) -> Live2DDeliveryResult:
         transports = self._active_transports()
         if not transports:
+            if self._dormant_when_empty:
+                return Live2DDeliveryResult(delivered=0, errors=[])
             raise Live2DDeliveryError("no Live2D transports configured", delivered=0, errors=[])
         payload = dict(message or {})
         delivery = Live2DDelivery(
@@ -222,6 +229,7 @@ def select_live2d_transports(
     transports: Sequence[Live2DTransport],
     *,
     has_gui_client: Callable[[], bool] | None = None,
+    allow_empty: bool = False,
 ) -> list[Live2DTransport]:
     items = list(transports or [])
     gui_ready = False
@@ -235,7 +243,9 @@ def select_live2d_transports(
         if selected:
             return selected
     selected = [item for item in items if getattr(item, "name", "") == "legacy_local_ws"]
-    return selected or items
+    if selected:
+        return selected
+    return [] if allow_empty else items
 
 
 async def send_live2d_message(message: dict[str, Any]) -> Live2DDeliveryResult:

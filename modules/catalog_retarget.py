@@ -7,8 +7,22 @@ can share the same rewrite rules.
 from __future__ import annotations
 
 import json
+import threading
+from functools import wraps
 from pathlib import Path
 from typing import Any, Mapping, MutableMapping, Optional
+
+
+# HTTP and the native desktop share the brain's catalog writer.
+CATALOG_LOCK = threading.RLock()
+
+
+def serialized_catalog(edit):
+    @wraps(edit)
+    def locked(*args, **kwargs):
+        with CATALOG_LOCK:
+            return edit(*args, **kwargs)
+    return locked
 
 
 def _catalog_refs():
@@ -188,16 +202,22 @@ def retarget_model_id(
 
     _rename_mapping_key(models, old_id, new_id)
     router_hits = _rewrite_router(router, old_id, new_id)
-    plugin_file_hits = _retarget_plugin_files(plugins_dir, old_id, new_id)
-    plugin_mem_hits = _retarget_plugin_manager(plugin_manager, old_id, new_id)
-    runtime_hit = _retarget_runtime_embedding_ids(old_id, new_id) if update_runtime else False
+    references = retarget_model_references(
+        old_id, new_id, plugins_dir=plugins_dir, plugin_manager=plugin_manager, update_runtime=update_runtime
+    )
     return {
         "ok": True,
         "changed": True,
         "router": router_hits,
-        "plugins": plugin_file_hits,
-        "plugin_runtime": plugin_mem_hits,
-        "runtime": runtime_hit,
+        **references,
+    }
+
+
+def retarget_model_references(old_id, new_id, *, plugins_dir="plugins", plugin_manager=None, update_runtime=True):
+    return {
+        "plugins": _retarget_plugin_files(plugins_dir, old_id, new_id),
+        "plugin_runtime": _retarget_plugin_manager(plugin_manager, old_id, new_id),
+        "runtime": _retarget_runtime_embedding_ids(old_id, new_id) if update_runtime else False,
     }
 
 

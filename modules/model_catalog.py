@@ -156,6 +156,8 @@ ROUTE_TASK_OPTIONS: List[tuple[str, str, str, tuple[str, ...], bool]] = [
 # Legacy / fine-grained lightweight background tasks that automatically route to `summary`
 # (and then to `default` if `summary` is empty), preserving 100% compatibility with old callers.
 LIGHTWEIGHT_BACKGROUND_TASKS: Set[str] = {
+    "daily_summary",
+    "heartbeat_eval",
     "gatekeeper",
     "tool_gatekeeper",
     "memory_writeback",

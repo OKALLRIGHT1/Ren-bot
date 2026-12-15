@@ -19,6 +19,13 @@ try:
 except Exception:
     pass
 
+from modules.chroma_runtime import prepare_windows_runtime
+
+prepare_windows_runtime()
+
+if "--connect-qt" in sys.argv[1:]:
+    os.environ["CUSTOM_MODELS_ENABLED"] = "0"
+
 import config
 from core.process_lifecycle import (
     CORE_ALREADY_RUNNING_EXIT_CODE,
@@ -60,6 +67,50 @@ if os.path.exists(pyside6_path):
         # 添加PySide6到PATH
         os.environ["PATH"] = pyside6_path + os.pathsep + os.environ.get("PATH", "")
 
+_desktop_modes = {"--init-desktop-key", "--brain-server", "--connect-qt", "--split-qt", "--qt-brain"}
+if len(_desktop_modes.intersection(sys.argv[1:])) > 1:
+    raise SystemExit("请只选一个桌面启动模式。")
+
+if __name__ == "__main__" and "--init-desktop-key" in sys.argv[1:]:
+    from services.gui_api.desktop_pairing import init_key
+
+    try:
+        print(f"已生成本机配对文件 {init_key()}，请勿公开文件内容。")
+    except FileExistsError:
+        raise SystemExit("配对文件已经存在，未覆盖。")
+    raise SystemExit(0)
+
+if __name__ == "__main__" and "--connect-qt" in sys.argv[1:]:
+    from services.gui_api.desktop_pairing import endpoint
+
+    try:
+        connection = endpoint()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    config.VOICE_PTT_ENABLED = False
+    from modules.gui.attached_tray import run_attached_qt
+
+    launch_live2d = (
+        "--with-live2d" in sys.argv[1:]
+        or os.environ.get("SUZU_ATTACHED_LAUNCH_LIVE2D", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+    raise SystemExit(
+        run_attached_qt(
+            ROOT_DIR,
+            *connection,
+            launch_live2d=launch_live2d,
+            webui_url=os.environ.get("SUZU_REMOTE_WEBUI_URL", "").strip(),
+            gui_http_url=os.environ.get("SUZU_REMOTE_GUI_HTTP_URL", "").strip(),
+        )
+    )
+
+# The tray has its own entry point. Keep model, database and plugin imports in the child.
+if __name__ == "__main__" and "--split-qt" in sys.argv[1:]:
+    from modules.gui.split_launcher import run_split_qt
+
+    raise SystemExit(run_split_qt(ROOT_DIR))
+
 from core.application import Live2DApplication
 
 
@@ -77,7 +128,17 @@ def acquire_core_lock(seconds: float = 25.0) -> SingleInstanceLock | None:
 def main():
     """应用主函数"""
     supervised = os.environ.pop(WATCHDOG_PID_ENV, "") == str(os.getppid())
-    lock = acquire_core_lock()
+    desktop_child = "--qt-brain" in sys.argv[1:]
+    server_endpoint = None
+    if "--brain-server" in sys.argv[1:]:
+        from services.gui_api.desktop_pairing import endpoint
+
+        try:
+            server_endpoint = endpoint()
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        config.GUI_BACKEND = "headless"
+    lock = acquire_core_lock(3.0) if desktop_child or server_endpoint else acquire_core_lock()
     if lock is None:
         print("⚠️ [核心程序] 已有 Live2D-Suzu 核心实例在运行，本次启动已退出。")
         sys.exit(CORE_ALREADY_RUNNING_EXIT_CODE)
@@ -104,17 +165,28 @@ def main():
         print(f"⚠️ [首启迁移] 跳过（{exc}）", flush=True)
 
     config.load_custom_models()
+    if desktop_child:
+        import json
+        endpoint = json.loads(sys.stdin.buffer.readline(1024))
+        config.GUI_BACKEND = "headless"
     app = Live2DApplication()
+    if server_endpoint:
+        from integrations.desktop_server import DesktopServer
+
+        app._desktop_server = DesktopServer(app, *server_endpoint)
+    if desktop_child:
+        app._desktop_endpoint = endpoint
     import __main__
 
     __main__.app_instance = app
     try:
         exit_code = app.run()
-        # Headless control returns its exit code to the owning frontend/service.
+        # Headless control returns its exit code to the owning frontend/service,
+        # except standalone --brain-server which self-respawns when unsupervised.
         if (
             exit_code == RESTART_EXIT_CODE
             and not supervised
-            and app._runtime_mode != "headless"
+            and (app._runtime_mode != "headless" or server_endpoint is not None)
         ):
             # Cleanup has finished and ports are freed. Release the single-instance
             # mutex right before spawning so the successor starts immediately.

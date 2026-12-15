@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from PIL import Image
 
+from modules.vision.device_policy import local_capture_allowed
+
 try:
     from PIL import ImageGrab
 except Exception:
@@ -72,12 +74,12 @@ def _resize_if_needed(image: Image.Image, max_size=1024) -> Image.Image:
     return image
 
 
-def get_active_window_title() -> str:
-    info = get_active_window_info()
+def get_active_window_title(*, allow_brain_host: bool = False) -> str:
+    info = get_active_window_info(allow_brain_host=allow_brain_host)
     return str(info.get("title") or "").strip()
 
 
-def get_active_window_info() -> Dict[str, object]:
+def get_active_window_info(*, allow_brain_host: bool = False) -> Dict[str, object]:
     """Return current foreground window title and bounds when available."""
     info: Dict[str, object] = {
         "title": "",
@@ -87,6 +89,8 @@ def get_active_window_info() -> Dict[str, object]:
         "bottom": None,
     }
 
+    if not allow_brain_host and not local_capture_allowed():
+        return info
     if gw is not None:
         try:
             win = gw.getActiveWindow()
@@ -219,7 +223,9 @@ def find_monitor_for_rect(
     return find_monitor_for_point(cx, cy, displays=regions)
 
 
-def get_display_regions() -> List[Dict[str, int]]:
+def get_display_regions(*, allow_brain_host: bool = False) -> List[Dict[str, int]]:
+    if not allow_brain_host and not local_capture_allowed():
+        return []
     regions: List[Dict[str, int]] = []
 
     if os.name == 'nt':
@@ -333,8 +339,9 @@ def _resolve_screenshot_selection(
     monitor_index: int = 1,
     displays: Optional[List[Dict[str, int]]] = None,
     active_info: Optional[Dict[str, object]] = None,
+    allow_brain_host: bool = False,
 ) -> Tuple[Optional[Dict[str, int]], Optional[Tuple[int, int, int, int]], List[Dict[str, int]]]:
-    regions = list(displays or get_display_regions())
+    regions = list(displays or get_display_regions(allow_brain_host=allow_brain_host))
     if not regions:
         return None, None, []
 
@@ -377,8 +384,10 @@ def _resolve_screenshot_selection(
 
 
 def _grab_screenshot_image(
-    target: str = "primary", monitor_index: int = 1
+    target: str = "primary", monitor_index: int = 1, *, allow_brain_host: bool = False
 ) -> Tuple[Optional[Image.Image], Optional[Dict[str, int]], List[Dict[str, int]]]:
+    if not allow_brain_host and not local_capture_allowed():
+        return None, None, []
     active_info = None
     normalized_target = str(target or "primary").strip().lower()
     if normalized_target in {
@@ -389,12 +398,13 @@ def _grab_screenshot_image(
         "window",
         "foreground_window",
     }:
-        active_info = get_active_window_info()
+        active_info = get_active_window_info(allow_brain_host=allow_brain_host)
 
     selected, window_bbox, displays = _resolve_screenshot_selection(
         target=target,
         monitor_index=monitor_index,
         active_info=active_info,
+        allow_brain_host=allow_brain_host,
     )
     if not displays:
         return None, None, []
@@ -433,14 +443,16 @@ def _grab_screenshot_image(
     return None, selected, displays
 
 
-def take_screenshot_base64(max_size=1024, target: str = "primary", monitor_index: int = 1) -> str:
+def take_screenshot_base64(
+    max_size=1024, target: str = "primary", monitor_index: int = 1, *, allow_brain_host: bool = False
+) -> str:
     """
     截取屏幕，缩放至长边不超过 max_size，并转为 base64。
     target 默认 primary，保持旧行为；sensor 可传 active_monitor。
     """
     try:
         screenshot, _selected, _displays = _grab_screenshot_image(
-            target=target, monitor_index=monitor_index
+            target=target, monitor_index=monitor_index, allow_brain_host=allow_brain_host
         )
         if screenshot is None:
             print("❌ [Vision] 截图依赖不可用")
@@ -478,12 +490,16 @@ def take_screenshot_base64_with_meta(
     }
 
 
-def take_screenshot_file(max_size=1600, format="JPEG", target="primary", monitor_index=1) -> str:
+def take_screenshot_file(
+    max_size=1600, format="JPEG", target="primary", monitor_index=1, *, allow_brain_host: bool = False
+) -> str:
     """
     截取屏幕并保存为临时图片文件，返回文件路径。
     """
     try:
-        screenshot, _selected, _displays = _grab_screenshot_image(target=target, monitor_index=monitor_index)
+        screenshot, _selected, _displays = _grab_screenshot_image(
+            target=target, monitor_index=monitor_index, allow_brain_host=allow_brain_host
+        )
         if screenshot is None:
             print("❌ [Vision] 截图依赖不可用")
             return None
@@ -498,6 +514,8 @@ def take_camera_photo_base64(camera_index=0) -> str:
     """
     调用摄像头拍照并转为 base64。
     """
+    if not local_capture_allowed():
+        return None
     cap = None
     try:
         cv2 = _load_cv2()

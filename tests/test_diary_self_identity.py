@@ -43,6 +43,7 @@ async def test_diary_prompt_keeps_current_character_self_identity(monkeypatch):
 
     def fake_chat(messages, *args, **kwargs):
         captured["messages"] = messages
+        captured["options"] = kwargs
         return "我今天陪Master聊了几句。"
 
     monkeypatch.setattr("modules.llm.chat_with_ai", fake_chat)
@@ -98,6 +99,8 @@ async def test_diary_prompt_keeps_current_character_self_identity(monkeypatch):
     )
 
     assert result == "这是补写的内容。我今天陪Master聊了几句。"
+    assert captured["options"]["task_type"] == "daily_summary"
+    assert captured["options"]["per_model_timeout_sec"] == 35
     prompt = "\n".join(str(item.get("content") or "") for item in captured["messages"])
     assert "高松灯（对 Master）" in prompt
     assert "AI(to Owner)" not in prompt

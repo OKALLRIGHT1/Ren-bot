@@ -1,10 +1,13 @@
 # config.py
+import hashlib
 import json
 import os
+from copy import deepcopy
 from dotenv import load_dotenv
 
 # 路径锚定（docs/部分重构.md §13.1）：SUZU_DATA_DIR 注入时，data/ 与
 # memory_db/ 随用户数据目录（AppData）走；未注入保持相对路径（开发模式）。
+from modules.catalog_retarget import serialized_catalog
 from modules.paths import data_path, memory_db_dir
 
 # 加载环境变量
@@ -103,19 +106,19 @@ NAPCAT_HUMANIZE_MARK_READ = get_env_bool("NAPCAT_HUMANIZE_MARK_READ", "1")
 NAPCAT_HUMANIZE_TYPING = get_env_bool("NAPCAT_HUMANIZE_TYPING", "1")
 NAPCAT_HUMANIZE_SET_ONLINE = get_env_bool("NAPCAT_HUMANIZE_SET_ONLINE", "1")
 NAPCAT_HUMANIZE_MS_PER_CHAR = get_env_float(
-    "NAPCAT_HUMANIZE_MS_PER_CHAR", 90.0, min_value=20.0, max_value=300.0
+    "NAPCAT_HUMANIZE_MS_PER_CHAR", 145.0, min_value=20.0, max_value=400.0
 )
 NAPCAT_HUMANIZE_MIN_DELAY_SEC = get_env_float(
-    "NAPCAT_HUMANIZE_MIN_DELAY_SEC", 0.45, min_value=0.0, max_value=5.0
+    "NAPCAT_HUMANIZE_MIN_DELAY_SEC", 0.65, min_value=0.0, max_value=5.0
 )
 NAPCAT_HUMANIZE_MAX_DELAY_SEC = get_env_float(
-    "NAPCAT_HUMANIZE_MAX_DELAY_SEC", 2.2, min_value=0.2, max_value=8.0
+    "NAPCAT_HUMANIZE_MAX_DELAY_SEC", 4.2, min_value=0.2, max_value=8.0
 )
 NAPCAT_HUMANIZE_PART_GAP_MIN_SEC = get_env_float(
-    "NAPCAT_HUMANIZE_PART_GAP_MIN_SEC", 0.45, min_value=0.1, max_value=3.0
+    "NAPCAT_HUMANIZE_PART_GAP_MIN_SEC", 0.65, min_value=0.1, max_value=3.0
 )
 NAPCAT_HUMANIZE_PART_GAP_MAX_SEC = get_env_float(
-    "NAPCAT_HUMANIZE_PART_GAP_MAX_SEC", 1.05, min_value=0.1, max_value=5.0
+    "NAPCAT_HUMANIZE_PART_GAP_MAX_SEC", 1.35, min_value=0.1, max_value=5.0
 )
 QQ_PRIVATE_CONTINUOUS_MESSAGE_ENABLED = get_env_bool(
     "QQ_PRIVATE_CONTINUOUS_MESSAGE_ENABLED", "1"
@@ -934,11 +937,23 @@ CUSTOM_ROUTER_OVERRIDE = get_env_bool("CUSTOM_ROUTER_OVERRIDE", "1")
 
 PROVIDERS = {}  # 格式: {"SiliconFlow": {"base_url": "...", "api_key": "..."}}
 _CUSTOM_MODELS_LOADED = False
+CUSTOM_MODELS_VERSION = ""
+_DEFAULT_MODELS = deepcopy(MODELS)
+_DEFAULT_ROUTES = deepcopy(LLM_ROUTER)
 
 
+def _replace_catalog(target, source):
+    # Retain references imported by the router, plugins and Qt. Never expose an
+    # empty catalog while applying an edit to an existing model.
+    target.update(source)
+    for key in target.keys() - source.keys():
+        del target[key]
+
+
+@serialized_catalog
 def load_custom_models(*, force: bool = False) -> bool:
     """从 JSON 加载用户自定义配置"""
-    global _CUSTOM_MODELS_LOADED
+    global _CUSTOM_MODELS_LOADED, CUSTOM_MODELS_VERSION
     if _CUSTOM_MODELS_LOADED and not force:
         return False
     if not CUSTOM_MODELS_ENABLED:
@@ -946,77 +961,66 @@ def load_custom_models(*, force: bool = False) -> bool:
         return False
 
     if not os.path.exists(CUSTOM_MODELS_PATH):
+        if force:
+            _replace_catalog(MODELS, deepcopy(_DEFAULT_MODELS))
+            _replace_catalog(LLM_ROUTER, deepcopy(_DEFAULT_ROUTES))
+            PROVIDERS.clear()
+            CUSTOM_MODELS_VERSION = ""
         _CUSTOM_MODELS_LOADED = True
         return False
 
     logger = logging.getLogger("live2d.config")
-    loaded_any = False
-
     try:
-        with open(CUSTOM_MODELS_PATH, "r", encoding="utf-8") as f:
-            custom_data = json.load(f)
-
-            models_data = custom_data.get("models", {})
-            if isinstance(models_data, dict):
-                for model_key, model_cfg in models_data.items():
-                    if isinstance(model_cfg, dict):
-                        existing = MODELS.get(model_key, {})
-                        merged = dict(existing) if isinstance(existing, dict) else {}
-                        merged.update(model_cfg)
-                        MODELS[model_key] = merged
+        with open(CUSTOM_MODELS_PATH, "rb") as f:
+            raw = f.read()
+        custom_data = json.loads(raw.decode("utf-8-sig"))
+        models, router = deepcopy(_DEFAULT_MODELS), deepcopy(_DEFAULT_ROUTES)
+        if any(not isinstance(custom_data.get(key, {}), dict) for key in ("models", "router", "providers")):
+            raise ValueError("Invalid model catalog")
+        models_data = custom_data.get("models", {})
+        for key, row in models_data.items():
+            if isinstance(row, dict):
+                models[key] = {**models.get(key, {}), **row}
+            else:
+                models[key] = row
+        router_data = custom_data.get("router", {}) if CUSTOM_ROUTER_OVERRIDE else {}
+        for task, chain in router_data.items():
+            if isinstance(chain, list):
+                router[task] = chain
+            elif isinstance(chain, str):
+                router[task] = [chain]
+        vision_chain = router.get("vision") or []
+        if isinstance(vision_chain, str):
+            vision_chain = [vision_chain] if vision_chain.strip() else []
+        if not vision_chain:
+            fallback = str(SENSOR_VISION_MODEL or "").strip()
+            if fallback and fallback in models:
+                router["vision"] = [fallback]
+                model_row = models.get(fallback)
+                if isinstance(model_row, dict):
+                    purposes = model_row.get("purposes") or model_row.get("purpose") or []
+                    if isinstance(purposes, str):
+                        purpose_list = [
+                            part.strip()
+                            for part in purposes.replace("，", ",").split(",")
+                            if part.strip()
+                        ]
+                    elif isinstance(purposes, (list, tuple, set)):
+                        purpose_list = [
+                            str(item).strip() for item in purposes if str(item).strip()
+                        ]
                     else:
-                        MODELS[model_key] = model_cfg
-                loaded_any = loaded_any or bool(models_data)
+                        purpose_list = []
+                    if "vision" not in purpose_list:
+                        model_row["purposes"] = purpose_list + ["vision"]
+                        model_row.pop("purpose", None)
 
-            router_data = custom_data.get("router", {})
-            if isinstance(router_data, dict):
-                if CUSTOM_ROUTER_OVERRIDE:
-                    for task, chain in router_data.items():
-                        if isinstance(chain, list):
-                            LLM_ROUTER[task] = chain
-                        elif isinstance(chain, str):
-                            LLM_ROUTER[task] = [chain]
-                    loaded_any = loaded_any or bool(router_data)
-            vision_chain = LLM_ROUTER.get("vision") or []
-            if isinstance(vision_chain, str):
-                vision_chain = [vision_chain] if vision_chain.strip() else []
-            if not vision_chain:
-                fallback = str(SENSOR_VISION_MODEL or "").strip()
-                if fallback and fallback in MODELS:
-                    LLM_ROUTER["vision"] = [fallback]
-                    model_row = MODELS.get(fallback)
-                    if isinstance(model_row, dict):
-                        purposes = model_row.get("purposes") or model_row.get("purpose") or []
-                        if isinstance(purposes, str):
-                            purpose_list = [
-                                part.strip()
-                                for part in purposes.replace("，", ",").split(",")
-                                if part.strip()
-                            ]
-                        elif isinstance(purposes, (list, tuple, set)):
-                            purpose_list = [
-                                str(item).strip() for item in purposes if str(item).strip()
-                            ]
-                        else:
-                            purpose_list = []
-                        if "vision" not in purpose_list:
-                            model_row["purposes"] = purpose_list + ["vision"]
-                            model_row.pop("purpose", None)
-
-            providers_data = custom_data.get("providers", {})
-            if isinstance(providers_data, dict):
-                # Replace in-place so both Enhanced GUI and old Qt GUI, which
-                # hold the same PROVIDERS dict reference, see add/edit/delete.
-                PROVIDERS.clear()
-                for provider_id, provider_cfg in providers_data.items():
-                    if isinstance(provider_cfg, dict):
-                        PROVIDERS[str(provider_id)] = dict(provider_cfg)
-                    else:
-                        PROVIDERS[str(provider_id)] = provider_cfg
-                loaded_any = loaded_any or bool(providers_data)
-                if providers_data:
-                    logger.info("Loaded %s provider configs", len(providers_data))
-
+        providers = custom_data.get("providers", {})
+        _replace_catalog(PROVIDERS, providers)
+        _replace_catalog(MODELS, models)
+        _replace_catalog(LLM_ROUTER, router)
+        CUSTOM_MODELS_VERSION = hashlib.sha256(raw).hexdigest()
+        loaded_any = bool(models_data or router_data or providers)
     except Exception as e:
         logger.warning("Failed to load custom model config: %s", e)
         _CUSTOM_MODELS_LOADED = True

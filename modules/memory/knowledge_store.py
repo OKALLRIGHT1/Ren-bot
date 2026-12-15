@@ -567,18 +567,30 @@ def _file_fingerprint(file_path: str) -> dict:
     }
 
 
+# Large Chroma reads can exceed the SQLite variable limit on Windows.
+_READ_BATCH = 400
+
+
+def _metadata_rows(collection) -> dict:
+    count = getattr(collection, "count", None)
+    if not callable(count):
+        return collection.get(include=["metadatas"])
+    rows = {"ids": [], "metadatas": []}
+    for offset in range(0, count(), _READ_BATCH):
+        page = collection.get(include=["metadatas"], limit=_READ_BATCH, offset=offset)
+        for key in rows:
+            rows[key].extend(page.get(key) or [])
+    return rows
+
+
 def _collection_ids(collection, ids: list[str]) -> set[str]:
     if not ids:
         return set()
-    try:
-        existing = collection.get(ids=ids)
-    except Exception:
-        return set()
-    return {
-        str(item).strip()
-        for item in (existing.get("ids") or [])
-        if str(item).strip()
-    }
+    found = set()
+    for start in range(0, len(ids), _READ_BATCH):
+        existing = collection.get(ids=ids[start:start + _READ_BATCH], include=[])
+        found.update(str(item).strip() for item in existing["ids"] if str(item).strip())
+    return found
 
 
 def _ids_for_source_path(collection, source_path: str) -> list[str]:
@@ -587,7 +599,7 @@ def _ids_for_source_path(collection, source_path: str) -> list[str]:
         return []
     basename = os.path.basename(str(source_path or "").replace("\\", "/"))
     try:
-        rows = collection.get(include=["metadatas"])
+        rows = _metadata_rows(collection)
     except Exception:
         return []
     found = []
@@ -626,7 +638,7 @@ def _unchanged_file_can_skip(
     leftovers = [
         item_id
         for item_id in _ids_for_source_path(collection, source_path)
-        if item_id not in previous_ids
+        if item_id not in present
     ]
     return not leftovers
 
@@ -941,7 +953,7 @@ def delete_knowledge_by_dirs(
     if not targets:
         return 0
     try:
-        rows = collection.get(include=["metadatas"])
+        rows = _metadata_rows(collection)
     except Exception:
         return 0
     ids = rows.get("ids") or []

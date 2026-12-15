@@ -207,3 +207,56 @@ async def test_ensure_qq_online_status_sets_once(monkeypatch):
         ("set_online_status", {"status": 10, "ext_status": 0, "battery_status": 0})
     ]
     assert app._qq_online_status_applied is True
+
+
+@pytest.mark.asyncio
+async def test_send_reply_multipart_retriggers_typing_and_scales_per_part():
+    calls = []
+
+    class Gateway:
+        async def mark_private_read(self, adapter, session_id, message_id=""):
+            calls.append(("read", session_id))
+            return {"ok": True}
+
+        async def set_input_status(self, adapter, session_id, event_type=1):
+            calls.append(("typing", session_id, event_type))
+            return {"ok": True}
+
+        async def send_text(self, adapter, session_id, text, **kwargs):
+            calls.append(("send", text))
+            return {"ok": True}
+
+    sender, sleeps = _sender(
+        Gateway(),
+        humanize_config=QqHumanizeConfig(
+            enabled=True,
+            mark_read=True,
+            typing=True,
+            ms_per_char=150.0,
+            min_delay_sec=0.6,
+            max_delay_sec=4.0,
+            part_gap_min_sec=0.7,
+            part_gap_max_sec=0.7,
+        ),
+    )
+    ctx = {
+        "source": "napcat_qq",
+        "channel_meta": {
+            "adapter": "napcat_qq",
+            "session_id": "private:10001",
+            "message_id": "77",
+        },
+    }
+    text = "嗯嗯||这句话明显更长一点用来模拟认真打字的感觉"
+    assert await sender.send_reply(text, ctx) is True
+    assert calls == [
+        ("read", "private:10001"),
+        ("typing", "private:10001", 1),
+        ("send", "嗯嗯"),
+        ("typing", "private:10001", 1),
+        ("send", "这句话明显更长一点用来模拟认真打字的感觉"),
+    ]
+    # sleeps: [typing part 1, part gap, typing part 2]
+    assert len(sleeps) == 3
+    assert sleeps[1] == 0.7
+    assert sleeps[2] > sleeps[0]

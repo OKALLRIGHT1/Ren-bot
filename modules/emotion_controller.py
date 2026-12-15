@@ -4,7 +4,7 @@ import asyncio
 import random
 import time
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple, Any
+from typing import Callable, Dict, Optional, Tuple, Any
 from modules.state_machine import AgentState
 from modules import live2d
 
@@ -19,8 +19,14 @@ NEUTRAL_LABELS = {"neutral", "idle", "default"}
 
 
 class EmotionController:
-    def __init__(self, mapping: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        mapping: Optional[Dict[str, Any]] = None,
+        *,
+        is_active_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
         self.mapping: Dict[str, Any] = mapping or EMO_TO_LIVE2D or {}
+        self.is_active_fn: Optional[Callable[[], bool]] = is_active_fn
         self.agent_state: AgentState = AgentState.IDLE
 
         # 状态核心
@@ -44,6 +50,15 @@ class EmotionController:
             self._decay_task = loop.create_task(self._decay_loop())
         if self._idle_random_task is None or self._idle_random_task.done():
             self._idle_random_task = loop.create_task(self._idle_random_loop())
+
+    def _is_live2d_active(self) -> bool:
+        checker = self.is_active_fn
+        if checker is None:
+            return True
+        try:
+            return bool(checker())
+        except Exception:
+            return False
 
     def mark_activity(self, why: str = "") -> None:
         """标记有活动发生（防止衰减）"""
@@ -116,6 +131,8 @@ class EmotionController:
 
         while True:
             await asyncio.sleep(random.triangular(min_seconds, max_seconds, max_seconds * 0.8))
+            if not self._is_live2d_active():
+                continue
             if self.agent_state != AgentState.IDLE:
                 continue
             if time.time() - self.last_activity < max(min_idle, 90.0):
@@ -133,6 +150,9 @@ class EmotionController:
 
             self.current_emotion = emo
             self.current_intensity = intensity
+
+            if not self._is_live2d_active():
+                return
 
             # 查找配置
             cfg = live2d.resolve_emotion_config(emo, self.mapping)
@@ -187,6 +207,8 @@ class EmotionController:
         说话结束后只让动作回到 idle/default；表情由模型下一次情绪判断或
         后台自然衰减接管，避免刚说完就被硬切成 neutral。
         """
+        if not self._is_live2d_active():
+            return
         cfg = live2d.resolve_emotion_config("idle", self.mapping)
         if not cfg:
             cfg = live2d.resolve_emotion_config("neutral", self.mapping)
@@ -213,6 +235,8 @@ class EmotionController:
         return_idle_delay: float = 4.0,
     ) -> bool:
         """Play one idle-random motion, then return motion track to idle."""
+        if not self._is_live2d_active():
+            return False
         if self.agent_state != AgentState.IDLE:
             return False
 

@@ -5118,7 +5118,9 @@ class SettingsDialog(QtWidgets.QDialog):
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        widget = DiaryManagerDialog(parent=page, embedded=True)
+        widget = DiaryManagerDialog(
+            parent=page, embedded=True, store=getattr(self.main_app, "memory_store", None)
+        )
         apply_embedded_mode(widget)
         layout.addWidget(self._wrap_in_scroll_area(widget), 1)
         self.stack.addWidget(page)
@@ -5132,13 +5134,14 @@ class SettingsDialog(QtWidgets.QDialog):
         from services.gui_api.memory_service import MemoryGuiService
 
         brain = getattr(self.main_app, "brain", None)
-        live_core = getattr(brain, "memory_core", None) if brain is not None else None
+        live_core = getattr(self.main_app, "memory_core", None) or getattr(brain, "memory_core", None)
+        memory_gui = getattr(self.main_app, "memory_gui", None)
         widget = MemoryEditorDialog(
             parent=page,
             embedded=True,
             brain=brain,
             memory_core=live_core,
-            memory_gui=MemoryGuiService(memory_core=live_core, brain=brain),
+            memory_gui=memory_gui or MemoryGuiService(memory_core=live_core, brain=brain),
         )
         apply_embedded_mode(widget)
         layout.addWidget(self._wrap_in_scroll_area(widget), 1)

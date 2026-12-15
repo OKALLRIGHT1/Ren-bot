@@ -209,6 +209,25 @@ class ChatTranscript(QtWidgets.QScrollArea):
         self._user_avatar = ""
         self.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_menu)
+        self._following = True
+        self._anchor = None
+        self._unread = 0
+        self._restore = QtCore.QTimer(self, singleShot=True, interval=0)
+        self._restore.timeout.connect(self._restore_position)
+        bar = self.verticalScrollBar()
+        bar.valueChanged.connect(self._on_scroll)
+        bar.rangeChanged.connect(self._schedule_restore)
+        self._jump = QtWidgets.QPushButton(self.viewport())
+        self._jump.setObjectName("unreadMessages")
+        self._jump.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self._jump.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self._jump.setStyleSheet("""
+            QPushButton#unreadMessages { background: #247B83; color: white;
+                padding: 5px 12px; border-radius: 12px; font-size: 12px; }
+            QPushButton#unreadMessages:hover { background: #1E6972; }
+        """)
+        self._jump.clicked.connect(self.scroll_to_bottom)
+        self._jump.hide()
 
     def set_assistant_identity(self, name: str, avatar_path: Any = "") -> None:
         self._assistant_name = str(name or "助手").strip() or "助手"
@@ -229,21 +248,22 @@ class ChatTranscript(QtWidgets.QScrollArea):
         if vw <= 0:
             vw = self.width() if self.width() > 0 else 600
         # QQ风格：允许气泡充分展开至视口约88%宽度，无需强行限制在一半，自然留出对侧微呼吸区
-        return max(240, int(vw * 0.88))
+        return max(100, min(vw - 72, int(vw * 0.88)))
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         super().resizeEvent(event)
         max_w = self._bubble_max_width()
-        for bubble in self.findChildren(_Bubble):
-            bubble.setMaximumWidth(max_w)
-            bubble._refresh_wrap()
-            bubble.updateGeometry()
-        if self.isVisible():
-            self._scroll_to_bottom()
+        if event.size().width() != event.oldSize().width():
+            for bubble in self.findChildren(_Bubble):
+                bubble.setMaximumWidth(max_w)
+                bubble._refresh_wrap()
+                bubble.updateGeometry()
+        self._position_jump()
+        self._schedule_restore()
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
-        self._scroll_to_bottom()
+        self._schedule_restore()
 
     def append_message(self, role: str, text: str) -> None:
         body = str(text or "").replace("\r\n", "\n").rstrip("\n")
@@ -280,9 +300,16 @@ class ChatTranscript(QtWidgets.QScrollArea):
             self._last_assistant_bubble = None
         self._last_role = role_key
         self._last_ts = now
-        self._scroll_to_bottom()
+        if not self._following and role_key in {"user", "assistant"}:
+            self._unread += 1
+            self._position_jump()
+            self._jump.show()
+            self._jump.raise_()
+        self._schedule_restore()
 
     def clear_messages(self) -> None:
+        self.scroll_to_bottom()
+        self._last_user_text = ""
         while self._layout.count() > 1:
             item = self._layout.takeAt(0)
             widget = item.widget()
@@ -390,28 +417,68 @@ class ChatTranscript(QtWidgets.QScrollArea):
         self._layout.insertWidget(self._layout.count() - 1, row)
         return bubble
 
-    def scroll_to_bottom(self) -> None:
-        self._scroll_to_bottom()
+    def _position_jump(self):
+        if not self._unread:
+            return
+        area = self.viewport()
+        compact = area.height() < 150
+        label = f"{self._unread} 条新消息"
+        self._jump.setToolTip(label + "，点击回到底部")
+        self._jump.setAccessibleName(label)
+        self._jump.setText("↓" if compact else "↓  " + label)
+        self._jump.adjustSize()
+        # In short panels, use the avatar gutter instead of obscuring a line of text.
+        x = 6 if compact else (area.width() - self._jump.width()) // 2
+        self._jump.move(max(0, x), max(0, area.height() - self._jump.height() - 8))
 
-    def _scroll_to_bottom(self) -> None:
+    def _on_scroll(self, value):
         bar = self.verticalScrollBar()
-        def _jump() -> None:
+        if value >= bar.maximum() - 5:
+            self._following = True
+            self._anchor = None
+            self._unread = 0
+            self._jump.hide()
+            return
+        self._following = False
+        # Keep the same row visible even when a narrower window wraps older messages.
+        low, high = 0, self._layout.count() - 1  # Exclude the final stretch.
+        while low < high:
+            mid = (low + high) // 2
+            if self._layout.itemAt(mid).widget().geometry().bottom() < value:
+                low = mid + 1
+            else:
+                high = mid
+        row = self._layout.itemAt(low).widget()
+        self._anchor = (row, value - row.y()) if row is not None else None
+
+    def _schedule_restore(self):
+        if self.isVisible():
+            self._restore.start()
+
+    def _restore_position(self):
+        bar = self.verticalScrollBar()
+        if self._following:
             bar.setValue(bar.maximum())
-        QtCore.QTimer.singleShot(0, _jump)
-        QtCore.QTimer.singleShot(50, _jump)
+        elif self._anchor:
+            row, offset = self._anchor
+            bar.setValue(row.y() + offset)
+
+    def scroll_to_bottom(self) -> None:
+        self._on_scroll(self.verticalScrollBar().maximum())
+        self._schedule_restore()
 
     def _show_menu(self, pos: QtCore.QPoint) -> None:
         menu = QtWidgets.QMenu(self)
         copy_action = menu.addAction("复制")
         regen = menu.addAction("重新生成")
         topic = menu.addAction("开始新话题")
-        chosen = menu.exec(self.mapToGlobal(pos))
+        chosen = menu.exec(self.viewport().mapToGlobal(pos))
         if chosen is copy_action:
-            widget = self.childAt(pos)
+            widget = self.viewport().childAt(pos)
             bubble = widget
             while bubble is not None and not isinstance(bubble, _Bubble):
                 bubble = bubble.parentWidget()
-            text = bubble.text() if isinstance(bubble, _Bubble) else ""
+            text = (bubble.selectedText() or bubble.text()) if isinstance(bubble, _Bubble) else ""
             if text:
                 QtWidgets.QApplication.clipboard().setText(text)
         elif chosen is regen:

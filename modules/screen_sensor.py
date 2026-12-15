@@ -2050,15 +2050,11 @@ class ScreenSensor:
         # ============================================================
         # 视觉判定：默认文本观测；满足条件时升级为截图识别
         # ============================================================
-        use_vision = False
-
-        # 停留才看图；切窗只走窗口标题，避免多一轮视觉。
-        if reason == "duration":
-            use_vision = True
-            self.logger.info("📸 [Sensor] 触发视觉查岗 (原因: 长时间停留)")
+        # Only duration events may request a frame. The generation service owns device policy.
+        use_vision = reason == "duration"
 
         self.logger.info(
-            f"👀 [Screen] 触发 ChatService: {app_name} | Vision: {use_vision}"
+            f"👀 [Screen] 触发 ChatService: {app_name} | Vision requested: {use_vision}"
         )
 
         if self._loop and self._loop.is_running():

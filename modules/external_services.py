@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -54,14 +56,278 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
 # If configured port is offline, still treat these as the same service when open.
 # Prevents false offline + accidental second launch after restart.
 ALTERNATE_PORTS: Dict[str, List[int]] = {
-    "napcat": [6099, 3000, 3001, 6700, 8080],
+    "napcat": [6099, 3000, 3001, 6700],
     "ollama": [11434],
     "gptsovits": [9880],
 }
 
-# Processes started by this backend in the current process lifetime.
-# Only these are eligible for autostop on exit.
+# Processes started by this backend in the current process lifetime (or re-adopted
+# from the previous process across an in-app restart via managed_external_services.json).
+# Only these are eligible for autostop on real exit.
 _STARTED: Dict[str, Dict[str, Any]] = {}
+_STATE_LOCK = threading.Lock()
+_MANAGED_STATE_ENV = "SUZU_MANAGED_SERVICES_FILE"
+
+
+def _managed_state_path() -> Optional[Path]:
+    override = str(os.environ.get(_MANAGED_STATE_ENV) or "").strip()
+    if override:
+        return Path(override)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    try:
+        from modules.paths import data_path
+
+        return Path(data_path("managed_external_services.json"))
+    except Exception:
+        return Path(__file__).resolve().parents[1] / "data" / "managed_external_services.json"
+
+
+def _sanitize_managed_entry(raw: Dict[str, Any]) -> Dict[str, Any]:
+    listener_pids: List[int] = []
+    for item in list(raw.get("listener_pids") or []):
+        try:
+            val = int(item)
+        except Exception:
+            continue
+        if val > 0 and val not in listener_pids:
+            listener_pids.append(val)
+    entry: Dict[str, Any] = {
+        "pid": _int(raw.get("pid"), 0),
+        "launcher_pid": _int(raw.get("launcher_pid"), 0),
+        "listener_pids": listener_pids,
+        "host": str(raw.get("host") or "").strip(),
+        "port": _int(raw.get("port"), 0),
+        "command": str(raw.get("command") or ""),
+        "cwd": str(raw.get("cwd") or ""),
+        "started_at": float(raw.get("started_at") or 0.0),
+        "ready_at": float(raw.get("ready_at") or 0.0),
+        "adopted_at": float(raw.get("adopted_at") or 0.0),
+        "owner_pid": _int(raw.get("owner_pid"), os.getpid()),
+        "preserved_for_restart": bool(raw.get("preserved_for_restart", False)),
+    }
+    return entry
+
+
+def _read_persisted_managed_state() -> Dict[str, Dict[str, Any]]:
+    path = _managed_state_path()
+    if path is None or not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    services = payload.get("services") if isinstance(payload.get("services"), dict) else payload
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, value in services.items():
+        if isinstance(value, dict):
+            out[str(key).strip().lower()] = _sanitize_managed_entry(value)
+    return out
+
+
+def _write_persisted_managed_state(services: Dict[str, Dict[str, Any]]) -> None:
+    path = _managed_state_path()
+    if path is None:
+        return
+    try:
+        if not services:
+            if path.exists():
+                path.unlink()
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "updated_at": time.time(),
+            "owner_pid": os.getpid(),
+            "services": {
+                str(k).strip().lower(): _sanitize_managed_entry(v)
+                for k, v in services.items()
+                if isinstance(v, dict)
+            },
+        }
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _record_managed_service(service_id: str, info: Dict[str, Any]) -> Dict[str, Any]:
+    sid = str(service_id or "").strip().lower()
+    merged = {
+        **(_STARTED.get(sid) or {}),
+        **info,
+        "owner_pid": os.getpid(),
+    }
+    with _STATE_LOCK:
+        _STARTED[sid] = merged
+        persisted = _read_persisted_managed_state()
+        persisted[sid] = _sanitize_managed_entry(merged)
+        _write_persisted_managed_state(persisted)
+    return merged
+
+
+def _clear_managed_service(service_id: str) -> None:
+    sid = str(service_id or "").strip().lower()
+    with _STATE_LOCK:
+        _STARTED.pop(sid, None)
+        persisted = _read_persisted_managed_state()
+        if sid in persisted:
+            persisted.pop(sid, None)
+            _write_persisted_managed_state(persisted)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    pid_num = _int(pid, 0)
+    if pid_num <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_num)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_num, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _reattach_persisted_service(
+    service_id: str,
+    *,
+    listening_pids: List[int],
+    live_host: str = "",
+    live_port: int = 0,
+    running: bool = True,
+) -> Optional[Dict[str, Any]]:
+    sid = str(service_id or "").strip().lower()
+    existing = _STARTED.get(sid)
+    if existing:
+        return existing
+
+    with _STATE_LOCK:
+        persisted = _read_persisted_managed_state()
+        record = persisted.get(sid)
+        if not record:
+            return None
+
+        if not running:
+            persisted.pop(sid, None)
+            _write_persisted_managed_state(persisted)
+            return None
+
+        persisted_pids = {
+            p
+            for p in [
+                _int(record.get("pid"), 0),
+                _int(record.get("launcher_pid"), 0),
+                *[_int(item, 0) for item in list(record.get("listener_pids") or [])],
+            ]
+            if p > 0
+        }
+        live_pids = [_int(p, 0) for p in (listening_pids or []) if _int(p, 0) > 0]
+        matched = [p for p in live_pids if p in persisted_pids]
+
+        if not matched:
+            # Allow fallback adoption only if netstat gave no PIDs, the previous
+            # process explicitly preserved this entry for restart, the port matches,
+            # and the saved PID is still alive.
+            saved_pid = _int(record.get("pid"), 0)
+            saved_port = _int(record.get("port"), 0)
+            if (
+                not live_pids
+                and record.get("preserved_for_restart")
+                and saved_pid > 0
+                and (not saved_port or not live_port or saved_port == live_port)
+                and _pid_is_alive(saved_pid)
+            ):
+                matched = [saved_pid]
+            else:
+                # Different PID listening -> user manually restarted it; discard stale claim.
+                persisted.pop(sid, None)
+                _write_persisted_managed_state(persisted)
+                return None
+
+        adopted = {
+            **record,
+            "pid": int(matched[0]),
+            "listener_pids": live_pids or list(record.get("listener_pids") or []),
+            "host": str(live_host or record.get("host") or ""),
+            "port": int(live_port or record.get("port") or 0),
+            "owner_pid": os.getpid(),
+            "adopted_at": time.time(),
+            "reattached_after_restart": True,
+            "preserved_for_restart": False,
+        }
+        _STARTED[sid] = adopted
+        persisted[sid] = _sanitize_managed_entry(adopted)
+        _write_persisted_managed_state(persisted)
+        return adopted
+
+
+def preserve_managed_services_for_restart() -> Dict[str, Any]:
+    """Flush currently managed external services so the restarted core re-adopts them."""
+    with _STATE_LOCK:
+        persisted = _read_persisted_managed_state()
+        preserved: List[str] = []
+        for sid, info in _STARTED.items():
+            entry = {
+                **info,
+                "preserved_for_restart": True,
+                "owner_pid": os.getpid(),
+            }
+            _STARTED[sid] = entry
+            persisted[sid] = _sanitize_managed_entry(entry)
+            preserved.append(sid)
+        _write_persisted_managed_state(persisted)
+    return {"ok": True, "preserved": preserved}
+
+
+def _hydrate_managed_services(services: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+    """Re-adopt still-running persisted services before checking/stopping on real exit."""
+    with _STATE_LOCK:
+        persisted = _read_persisted_managed_state()
+    if not persisted:
+        return
+    cfg_map = services or load_services_settings(None)
+    for sid, record in persisted.items():
+        if sid in _STARTED:
+            continue
+        cfg = cfg_map.get(sid) or normalize_service_config(sid, {})
+        host = str(record.get("host") or cfg.get("host") or "127.0.0.1")
+        port = _int(record.get("port"), 0) or _int(cfg.get("port"), 0)
+        live = resolve_live_endpoint(
+            service_id=sid,
+            host=host,
+            port=port,
+            health_url=str(cfg.get("health_url") or ""),
+        )
+        _reattach_persisted_service(
+            sid,
+            listening_pids=list(live.get("listening_pids") or []),
+            live_host=str(live.get("host") or host),
+            live_port=_int(live.get("port"), port),
+            running=bool(live.get("running")),
+        )
 
 
 def _as_dict(value: Any) -> Dict[str, Any]:
@@ -354,6 +620,10 @@ def resolve_live_endpoint(
     primary = int(port or 0)
     for candidate in candidate_ports(service_id, primary):
         if is_port_open(h, candidate, timeout=timeout):
+            pids = find_listening_pids(candidate)
+            # Never mistake our own backend process for an external service.
+            if pids and os.getpid() in pids:
+                continue
             url = str(health_url or "").strip()
             if candidate != primary or not url:
                 url = f"http://{h}:{candidate}"
@@ -363,7 +633,7 @@ def resolve_live_endpoint(
                 "port": candidate,
                 "health_url": url,
                 "matched_primary": candidate == primary,
-                "listening_pids": find_listening_pids(candidate),
+                "listening_pids": pids,
             }
     return {
         "running": False,
@@ -674,22 +944,36 @@ def service_status(service_id: str, runtime: Optional[Dict[str, Any]] = None) ->
         service_id=sid,
     )
     running = bool(probe.get("running"))
-    started = _STARTED.get(sid) or {}
-    # Prefer a live listening PID when available; keep our managed PID as fallback.
     listening = list(probe.get("listening_pids") or [])
-    managed_pid = int(started.get("pid") or 0) or None
-    live_pid = int(listening[0]) if listening else managed_pid
     live_host = str(probe.get("live_host") or cfg["host"])
     live_port = int(probe.get("live_port") or cfg["port"] or 0)
+    started = (
+        _STARTED.get(sid)
+        or _reattach_persisted_service(
+            sid,
+            listening_pids=listening,
+            live_host=live_host,
+            live_port=live_port,
+            running=running,
+        )
+        or {}
+    )
+    # Prefer a live listening PID when available; keep our managed PID as fallback.
+    managed_pid = int(started.get("pid") or 0) or None
+    live_pid = int(listening[0]) if listening else managed_pid
     if running and started and live_pid and live_pid != managed_pid:
         # Refresh managed PID to the real listener so later stop is accurate.
-        started = {
-            **started,
-            "pid": int(live_pid),
-            "listener_pids": listening,
-            "adopted_at": time.time(),
-        }
-        _STARTED[sid] = started
+        started = _record_managed_service(
+            sid,
+            {
+                **started,
+                "pid": int(live_pid),
+                "listener_pids": listening,
+                "host": live_host,
+                "port": live_port,
+                "adopted_at": time.time(),
+            },
+        )
         managed_pid = int(live_pid)
     if running:
         message = f"{cfg['label']} 在线 ({live_host}:{live_port})"
@@ -751,21 +1035,36 @@ def start_service(
     )
     if live.get("running"):
         listener_pids = list(live.get("listening_pids") or [])
+        live_host = str(live.get("host") or cfg["host"])
+        live_port = int(live.get("port") or cfg["port"] or 0)
+        reattached = _reattach_persisted_service(
+            sid,
+            listening_pids=listener_pids,
+            live_host=live_host,
+            live_port=live_port,
+            running=True,
+        )
         live_pid = int(listener_pids[0]) if listener_pids else (_STARTED.get(sid) or {}).get("pid")
-        # Remember live listener only if we already manage this service; do not
-        # claim ownership of manually started instances.
+        # Remember live listener only if we already manage this service (including
+        # re-adopted after an in-app restart); never claim manually started instances.
         if sid in _STARTED and live_pid:
-            _STARTED[sid] = {
-                **(_STARTED.get(sid) or {}),
-                "pid": int(live_pid),
-                "listener_pids": listener_pids,
-                "adopted_at": time.time(),
-            }
+            _record_managed_service(
+                sid,
+                {
+                    **(_STARTED.get(sid) or {}),
+                    "pid": int(live_pid),
+                    "listener_pids": listener_pids,
+                    "host": live_host,
+                    "port": live_port,
+                    "adopted_at": time.time(),
+                },
+            )
         return {
             "ok": True,
             "id": sid,
             "started": False,
             "running": True,
+            "reattached": bool(reattached and reattached.get("reattached_after_restart")),
             "message": (
                 f"{cfg['label']} 已在运行"
                 + (
@@ -779,8 +1078,8 @@ def start_service(
                     else f"；配置端口 {cfg['port']} 未开，但备用端口在线，已跳过重复拉起"
                 )
             ),
-            "host": live.get("host") or cfg["host"],
-            "port": live.get("port") or cfg["port"],
+            "host": live_host,
+            "port": live_port,
             "pid": live_pid,
         }
     if not force and not cfg.get("autostart_enabled"):
@@ -884,28 +1183,38 @@ def start_service(
         }
 
     launcher_pid = int(proc.pid)
-    _STARTED[sid] = {
-        "pid": launcher_pid,
-        "launcher_pid": launcher_pid,
-        "command": command,
-        "args": args,
-        "cwd": cwd or "",
-        "started_at": time.time(),
-        "argv": argv,
-    }
+    _record_managed_service(
+        sid,
+        {
+            "pid": launcher_pid,
+            "launcher_pid": launcher_pid,
+            "host": str(cfg["host"]),
+            "port": int(cfg["port"]),
+            "command": command,
+            "args": args,
+            "cwd": cwd or "",
+            "started_at": time.time(),
+            "argv": argv,
+        },
+    )
 
     def _ready_response(endpoint: Dict[str, Any]) -> Dict[str, Any]:
         live_host = str(endpoint.get("host") or cfg["host"])
         live_port = int(endpoint.get("port") or cfg["port"])
         listener_pids = list(endpoint.get("listening_pids") or [])
         service_pid = int(listener_pids[0]) if listener_pids else launcher_pid
-        _STARTED[sid] = {
-            **(_STARTED.get(sid) or {}),
-            "pid": service_pid,
-            "launcher_pid": launcher_pid,
-            "listener_pids": listener_pids,
-            "ready_at": time.time(),
-        }
+        _record_managed_service(
+            sid,
+            {
+                **(_STARTED.get(sid) or {}),
+                "pid": service_pid,
+                "launcher_pid": launcher_pid,
+                "listener_pids": listener_pids,
+                "host": live_host,
+                "port": live_port,
+                "ready_at": time.time(),
+            },
+        )
         return {
             "ok": True,
             "id": sid,
@@ -936,13 +1245,18 @@ def start_service(
         if is_port_open(host, port):
             listener_pids = find_listening_pids(port)
             service_pid = int(listener_pids[0]) if listener_pids else launcher_pid
-            _STARTED[sid] = {
-                **(_STARTED.get(sid) or {}),
-                "pid": service_pid,
-                "launcher_pid": launcher_pid,
-                "listener_pids": listener_pids,
-                "ready_at": time.time(),
-            }
+            _record_managed_service(
+                sid,
+                {
+                    **(_STARTED.get(sid) or {}),
+                    "pid": service_pid,
+                    "launcher_pid": launcher_pid,
+                    "listener_pids": listener_pids,
+                    "host": host,
+                    "port": port,
+                    "ready_at": time.time(),
+                },
+            )
             return {
                 "ok": True,
                 "id": sid,
@@ -973,13 +1287,18 @@ def start_service(
     if is_port_open(host, port):
         listener_pids = find_listening_pids(port)
         service_pid = int(listener_pids[0]) if listener_pids else launcher_pid
-        _STARTED[sid] = {
-            **(_STARTED.get(sid) or {}),
-            "pid": service_pid,
-            "launcher_pid": launcher_pid,
-            "listener_pids": listener_pids,
-            "ready_at": time.time(),
-        }
+        _record_managed_service(
+            sid,
+            {
+                **(_STARTED.get(sid) or {}),
+                "pid": service_pid,
+                "launcher_pid": launcher_pid,
+                "listener_pids": listener_pids,
+                "host": host,
+                "port": port,
+                "ready_at": time.time(),
+            },
+        )
         return {
             "ok": True,
             "id": sid,
@@ -996,7 +1315,7 @@ def start_service(
     # Help diagnose common misconfigured NapCat ports.
     alt_hint = ""
     if sid == "napcat":
-        for alt in (3000, 3001, 6099, 6700, 8080):
+        for alt in (3000, 3001, 6099, 6700):
             if alt == port:
                 continue
             if is_port_open(host, alt, timeout=0.2):
@@ -1004,7 +1323,7 @@ def start_service(
                 break
 
     if launcher_exited_early and proc.poll() is not None:
-        _STARTED.pop(sid, None)
+        _clear_managed_service(sid)
         return {
             "ok": False,
             "id": sid,
@@ -1069,6 +1388,8 @@ def ensure_enabled_services(
 
 def stop_service(service_id: str, *, only_if_started_by_us: bool = True) -> Dict[str, Any]:
     sid = str(service_id or "").strip().lower()
+    if sid not in _STARTED:
+        _hydrate_managed_services()
     started = _STARTED.get(sid)
     if only_if_started_by_us and not started:
         return {
@@ -1108,7 +1429,7 @@ def stop_service(service_id: str, *, only_if_started_by_us: bool = True) -> Dict
                 except ProcessLookupError:
                     continue
             killed.append(target)
-        _STARTED.pop(sid, None)
+        _clear_managed_service(sid)
         return {
             "ok": True,
             "id": sid,
@@ -1129,8 +1450,9 @@ def stop_service(service_id: str, *, only_if_started_by_us: bool = True) -> Dict
 
 
 def stop_managed_services(runtime: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Stop services that were started by us and have autostop enabled."""
+    """Stop services that were started by us (including across restarts) with autostop enabled."""
     services = load_services_settings(runtime)
+    _hydrate_managed_services(services)
     results = []
     for sid, cfg in services.items():
         if not cfg.get("autostop_enabled"):

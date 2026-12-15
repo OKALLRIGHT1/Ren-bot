@@ -796,3 +796,35 @@ async def test_run_music_event_respects_cooldown():
         default_persona="persona",
         chat_with_ai=lambda *args, **kwargs: "不该调用",
     )
+
+
+@pytest.mark.asyncio
+async def test_repeated_window_skips_model_after_yes_but_new_title_passes():
+    service = _service()
+    calls = []
+    async def check(title):
+        return await service.run_gatekeeper(
+            context=_context(), clean_title=title, display_app="editor.exe",
+            category="coding", count=2,
+            chat_with_ai=lambda *args, **kwargs: calls.append(title) or "YES",
+        )
+
+    assert (await check("editor.py")).allowed
+    assert (await check("(12) EDITOR.py")).reason == "duplicate_window"
+    assert (await check("other.py")).allowed
+    assert calls == ["editor.py", "other.py"]
+
+
+@pytest.mark.asyncio
+async def test_locked_desktop_never_captures_or_falls_back_to_text():
+    service = _service()
+    service.desktop_locked = lambda: True
+    def unexpected(*args, **kwargs):
+        pytest.fail("device and model calls must be skipped")
+    result = await service.run_event_generation(
+        clean_title="private", display_app="editor.exe", category="coding",
+        count=2, reason="timer", use_vision=True, app_duration_sec=120,
+        current_stay_sec=90, chat_with_ai=unexpected, analyze_image=unexpected,
+        take_screenshot_base64=unexpected,
+    )
+    assert result.reason == "desktop_locked"

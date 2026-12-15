@@ -337,6 +337,8 @@ class GatewaySender:
             return True
         ok = True
         for idx, part in enumerate(parts):
+            if idx > 0:
+                await self._pause_and_type_next_part(adapter_name, session_id, part)
             try:
                 result = await self.chat_gateway.send_text(
                     adapter_name,
@@ -358,12 +360,42 @@ class GatewaySender:
             except Exception as e:
                 ok = False
                 self.logger.error(f"Gateway reply failed: {e}")
-            if idx < len(parts) - 1:
-                await self._sleep(self._part_gap_sec(session_id))
         return ok
 
     def _part_gap_sec(self, session_id: str) -> float:
         return part_gap_sec(self.humanize_config, session_id, self._rng)
+
+    async def _pause_and_type_next_part(
+        self,
+        adapter_name: str,
+        session_id: str,
+        next_part: str,
+    ) -> None:
+        """Pause briefly between bubbles, then simulate typing the next bubble."""
+        gap = self._part_gap_sec(session_id)
+        if gap > 0:
+            await self._sleep(gap)
+        cfg = self.humanize_config
+        if cfg is None or not cfg.enabled:
+            return
+        if cfg.applies_to_session(session_id):
+            gateway = self.chat_gateway
+            if cfg.typing and gateway is not None:
+                try:
+                    typing = getattr(gateway, "set_input_status", None)
+                    if callable(typing):
+                        await typing(adapter_name, session_id, event_type=1)
+                except Exception as exc:
+                    if self.logger is not None:
+                        self.logger.warning(f"QQ per-part typing skipped: {exc}")
+            delay = typing_delay_sec(next_part, cfg, self._rng)
+            if delay > 0:
+                await self._sleep(delay)
+        else:
+            # Group chats don't have typing indicators, but still pace multi-part bubbles by length.
+            group_delay = min(2.4, max(0.55, len(str(next_part or "").strip()) * 0.065))
+            jitter = 0.85 + 0.30 * float(self._rng.random())
+            await self._sleep(group_delay * jitter)
 
     async def _humanize_private_send(
         self,
@@ -590,8 +622,12 @@ class GatewaySender:
         self.logger.info(
             f"[QQ-OUT][{session_label}][{session_id}][to={sender_name or 'unknown'}] {preview}"
         )
+        initial_parts = split_gateway_text_parts(text)
         await self._humanize_private_send(
-            adapter_name, session_id, text, channel_meta
+            adapter_name,
+            session_id,
+            initial_parts[0] if initial_parts else text,
+            channel_meta,
         )
 
         user_text = str((ctx or {}).get("user_text") or "")

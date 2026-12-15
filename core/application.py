@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Optional, Any, Dict, List
 from functools import cached_property
 from datetime import datetime
-from datetime import timedelta
 from urllib.parse import unquote, urlparse
 
 import config
@@ -365,6 +364,7 @@ from integrations.gui_ws import GuiWebSocketServer
 from integrations.gui_http import GuiHttpServer
 from integrations.gui_access import get_or_create_gui_access_token
 from integrations.gui_media import GuiMediaRegistry
+from services.gui_api.desktop_chat import DesktopOutput, LocalDesktopChat
 from modules.live2d_transport import (
     GuiWebSocketTransport,
     LegacyLocalWebSocketTransport,
@@ -423,6 +423,7 @@ def _sedentary_line(app_name: str, active_minutes: int) -> str:
 
 class Live2DApplication:
     # Live2D application.
+    _desktop_server = None  # Set only by the independently managed --brain-server.
 
     def __init__(self):
         from services.runtime_health import get_runtime_health
@@ -457,6 +458,7 @@ class Live2DApplication:
 
         # GUI鐩稿叧
         self.qt_ui = None
+        self.desktop_chat: Optional[DesktopOutput] = None
         self.loop = None
         self.gui_ws_server = None
         self.gui_http_server = None
@@ -601,6 +603,8 @@ class Live2DApplication:
         return Path(appdata) / LIVE2D_ONLY_APP_ID / "runtime_settings.json"
 
     def _sync_live2d_activity_settings(self, settings: Dict[str, Any]) -> bool:
+        if self._desktop_server is not None:
+            return False
         paths = self._live2d_activity_settings_paths()
         legacy = self._live2d_activity_settings_path()
         if legacy and legacy not in paths:
@@ -731,6 +735,8 @@ class Live2DApplication:
         settings = settings if isinstance(settings, dict) else {}
 
         qq = normalize_qq(settings)
+        if self._desktop_server is not None:
+            qq["napcat_webhook_host"] = "127.0.0.1"
         try:
             expression_max_prompt_items = int(
                 settings.get("expression_library_max_prompt_items", 4) or 4
@@ -1270,7 +1276,7 @@ class Live2DApplication:
         set_logger(self.logger)
 
         # 启动时读取 TTS 运行时开关（优先于 config.py 默认值）
-        self.tts_enabled = self._load_runtime_tts_enabled()
+        self.tts_enabled = self._desktop_server is None and self._load_runtime_tts_enabled()
         try:
             import config as runtime_config
 
@@ -1333,7 +1339,7 @@ class Live2DApplication:
             "volume": _pick_edge_volume_str(),
             "enabled": True,
             "max_chars": TTS_MAX_CHARS,
-            "use_live2d_player": TTS_USE_LIVE2D_PLAYER,
+            "use_live2d_player": True if self._desktop_server is not None else TTS_USE_LIVE2D_PLAYER,
             "live2d_channel": TTS_CHANNEL,
             "live2d_volume": _pick_live2d_volume_float(),
             "enable_lip_sync": LIP_SYNC_ENABLED,
@@ -1416,7 +1422,8 @@ class Live2DApplication:
             chat_gateway=self.chat_gateway,
         )
         self.chat_service.app = self
-        self._init_display_mqtt()
+        if self._desktop_server is None:
+            self._init_display_mqtt()
         self.chat_service.configure_gateway_voice_reply(
             enabled=initial_external_settings.get("napcat_voice_reply_enabled", False),
             probability=initial_external_settings.get(
@@ -1425,6 +1432,9 @@ class Live2DApplication:
             renderer=self.render_gateway_voice_reply,
         )
 
+        if self._desktop_server is not None:
+            initial_external_settings.update(gui_ws_host="127.0.0.1", gui_http_host="127.0.0.1",
+                                             webui_remote_enabled=False)
         gui_access_token = get_or_create_gui_access_token()
         self.gui_media_registry = GuiMediaRegistry()
         self.gui_ws_server = GuiWebSocketServer(
@@ -1439,25 +1449,30 @@ class Live2DApplication:
         from modules.asr.pcm import PcmRateLimiter
 
         self._audio_pcm_limiter = PcmRateLimiter()
+        headless_live2d_dormant = self._desktop_server is not None
         configure_live2d_transport(
             Live2DTransportBus(
                 [
-                    LegacyLocalWebSocketTransport(),
+                    *([LegacyLocalWebSocketTransport()] if self._desktop_server is None else []),
                     GuiWebSocketTransport(
                         self.gui_ws_server,
                         media_registry=self.gui_media_registry,
                     ),
                 ],
                 logger=self.logger,
+                dormant_when_empty=headless_live2d_dormant,
                 selector=lambda transports: select_live2d_transports(
                     transports,
                     has_gui_client=lambda: bool(
                         self.gui_ws_server
                         and self.gui_ws_server.has_capable_client("live2d.protocol.v1")
                     ),
+                    allow_empty=headless_live2d_dormant,
                 ),
             )
         )
+        if self.emotion_controller is not None and headless_live2d_dormant:
+            self.emotion_controller.is_active_fn = self._has_live2d_protocol_client
         from modules import live2d as live2d_module
 
         live2d_module.set_performance_client_check(
@@ -1494,26 +1509,33 @@ class Live2DApplication:
             access_token=gui_access_token,
             media_registry=self.gui_media_registry,
         )
-        if MusicSensor:
+        if MusicSensor and self._desktop_server is None:
             self.music_sensor = MusicSensor(self.chat_service)
 
-        # 8. 初始化屏幕感知（必须在 chat_service 之后）
+        # 8. 初始化屏幕感知（必须在 chat_service 之后；纯消费 Live2D/Rust 活动上报，不扫本机窗口）
         if ScreenSensor:
             try:
                 self.screen_sensor = ScreenSensor(self.chat_service)
                 self.chat_service.screen_sensor_ref = self.screen_sensor
+                if self._desktop_server is not None:
+                    self.chat_service.sensor_event_service.client_capture = self._desktop_server
                 self.screen_sensor.set_sedentary_popup_callback(self.show_sedentary_popup)
                 self.screen_sensor.set_sedentary_meme_selector(
                     self.select_sedentary_meme_image_path
                 )
-                self.logger.info("ScreenSensor initialized")
+                self.logger.info(
+                    "ScreenSensor initialized (remote activity-ingest mode)"
+                    if self._desktop_server is not None
+                    else "ScreenSensor initialized"
+                )
             except Exception as e:
                 self.logger.error(f"❌ ScreenSensor 初始化失败: {e}")
         else:
             self.logger.warning("ScreenSensor module not loaded")
 
         # 8.5 初始化语音传感器，并记录本地可发现组件的初始健康状态。
-        self._init_voice_sensor_if_configured()
+        if self._desktop_server is None:
+            self._init_voice_sensor_if_configured()
         self._report_initial_runtime_health()
 
         # 9. 娉ㄥ唽浜嬩欢澶勭悊鍣?
@@ -1524,6 +1546,8 @@ class Live2DApplication:
         self.logger.info("Application initialized")
 
     def _ensure_voice_sensor_loaded(self):
+        if self._desktop_server is not None:
+            return None
         if self.voice_sensor:
             return self.voice_sensor
         self._configure_asr_settings()
@@ -1857,9 +1881,9 @@ class Live2DApplication:
 
     def _on_ui_status(self, payload: Dict[str, Any]):
         # Handle UI status events.
-        if self.qt_ui:
+        if self.desktop_chat is not None:
             try:
-                self.qt_ui.set_status(payload.get("text", ""))
+                self.desktop_chat.publish_status(payload.get("text", ""))
             except Exception as e:
                 self.logger.warning(f"设置UI状态失败: {e}")
 
@@ -1906,26 +1930,42 @@ class Live2DApplication:
             pass
         return []
 
-    def _on_ui_append(self, payload: Dict[str, Any]):
-        # Handle UI append event.
-        if self.qt_ui:
+    def _append_desktop_line(self, role: str, text: str) -> bool:
+        if self.desktop_chat is not None:
             try:
-                self.qt_ui.append(
-                    payload.get("role", "assistant"), payload.get("text", "")
-                )
-            except Exception as e:
-                self.logger.warning(f"追加UI内容失败: {e}")
+                return self.desktop_chat.publish_line(role, text)
+            except Exception as exc:
+                self.logger.warning("追加 UI 内容失败: %s", exc)
+        return False
 
+    def _on_ui_append(self, payload: Dict[str, Any]):
         role = payload.get("role", "assistant")
         text = payload.get("text", "")
+        self._append_desktop_line(role, text)
         self._record_recent_chat_log(role, text)
-        self._emit_gui_ws(
-            {
-                "type": "log",
-                "role": role,
-                "text": text,
-            }
-        )
+        self._emit_gui_ws({"type": "log", "role": role, "text": text})
+
+    async def deliver_heartbeat_text(self, message: str) -> bool:
+        """Require acceptance by Qt or a connected renderer before counting a check-in."""
+        from services.chat_support.text_splitter import split_assistant_display_parts
+
+        delivered = False
+        for part in split_assistant_display_parts(message):
+            accepted = self._append_desktop_line("assistant", part)
+            payload = {"type": "log", "role": "assistant", "text": part}
+            if accepted:
+                self._emit_gui_ws(payload)
+            elif self.gui_ws_server:
+                try:
+                    capabilities = await asyncio.wait_for(self.gui_ws_server.broadcast(payload), 3)
+                    accepted = "live2d.protocol.v1" in capabilities
+                except asyncio.TimeoutError:
+                    self.logger.warning("Heartbeat desktop send timed out")
+            if not accepted:
+                break
+            self._record_recent_chat_log("assistant", part)
+            delivered = True
+        return delivered
 
     def _emit_gui_ws(self, payload: Dict[str, Any]):
         if self.gui_ws_server:
@@ -2492,17 +2532,31 @@ class Live2DApplication:
         interrupt = bool(payload.get("interrupt", True))
         show_bubble = bool(payload.get("show_bubble", True))
         speak = bool(payload.get("speak", True))
+        if self._desktop_server is not None and not self._has_live2d_protocol_client():
+            speak = False
         append_ui = bool(payload.get("append_ui", False))
 
         if not speak:
             if show_bubble or append_ui:
                 self._silent_bubble_seq += 1
                 bubble_seq = self._silent_bubble_seq
+                bubble_parts = split_local_bubble_text_parts(text) or [text]
+                if self._desktop_server is not None and not self._has_live2d_protocol_client():
+                    if append_ui:
+                        for part in bubble_parts:
+                            await self.event_bus.emit(
+                                Events.UI_APPEND, role="assistant", text=part
+                            )
+                    if self.state_machine.state != AgentState.IDLE:
+                        await self.state_machine.set_state(
+                            AgentState.IDLE, reason="tts_disabled_dormant_live2d"
+                        )
+                    return
+
                 await self.state_machine.set_state(
                     AgentState.SPEAKING, reason="tts_disabled_preview"
                 )
                 # 关 TTS 也分段：节奏贴近“一段一段说”，但没有音频，只能按字数估每段时长。
-                bubble_parts = split_local_bubble_text_parts(text) or [text]
 
                 async def _emit_silent_bubbles(seq: int, parts: list[str], emo):
                     from modules.live2d import send_lip_sync, send_speech_lifecycle
@@ -2719,65 +2773,22 @@ class Live2DApplication:
 
     # 定时任务调度器（处理自动日记 + 补录）
     async def _scheduler_loop(self):
-        # Background scheduler loop.
-        try:
-            from config import AUTO_DIARY_ENABLED, AUTO_DIARY_TIME
-        except ImportError:
-            AUTO_DIARY_ENABLED = False
-            AUTO_DIARY_TIME = "23:30"
+        from config import AUTO_DIARY_ENABLED, AUTO_DIARY_TIME
+        from services.diary_scheduler import DiaryScheduler
 
-        self.logger.info("⏰定时任务调度器已启动")
-
-        # 内存标记（防止单次运行中每30秒查一次数据库，浪费性能）
-        _last_makeup_check_date = None
-
+        if not AUTO_DIARY_ENABLED or not self.memory_store or not self.chat_service:
+            return
+        scheduler = DiaryScheduler(
+            self.chat_service.diary_service, self.memory_store, self.screen_sensor, self.logger
+        )
         while True:
             try:
                 now = datetime.now()
-                current_time_str = now.strftime("%H:%M")
-                current_date_str = now.strftime("%Y-%m-%d")
-
-                # ================= 场景 A: 准点触发 (23:30) =================
-                if AUTO_DIARY_ENABLED and current_time_str == AUTO_DIARY_TIME:
-                    if self.memory_store:
-                        today_stats = (
-                            self.memory_store.get_daily_screen_stats(current_date_str)
-                            or {}
-                        )
-                        if today_stats.get("diary_done") is True:
-                            self.last_summary_date = current_date_str
-                    if self.last_summary_date != current_date_str:
-                        self.logger.info("Triggering daily summary")
-                        if self.screen_sensor and self.chat_service:
-                            report = self.screen_sensor.get_formatted_report()
-                            if len(report) > 10:
-                                diary_text = await self.chat_service.summarize_day(
-                                    report, auto=True
-                                )
-                                if diary_text:
-                                    self.last_summary_date = current_date_str
-                                    self.logger.info("Daily diary archived")
-                                else:
-                                    self.logger.warning(
-                                        f"⚠️ 今日日记生成失败，未写入归档标记: {current_date_str}"
-                                    )
-
-                # ================= 场景 B: 补录昨天 (全天待检查) =================
-                # 🎤 [修改] 去掉了 and now.hour < 12
-                # 只要今天还没检查过补录(内存标记)，就去检查一次
-                if AUTO_DIARY_ENABLED and _last_makeup_check_date != current_date_str:
-                    _last_makeup_check_date = (
-                        current_date_str  # 标记：今天已经检查过了，别再查了
-                    )
-                    await self._run_diary_backfill(now.date())
-
-                await asyncio.sleep(30)
-            except Exception as e:
-                self.logger.error(f"调度器出错: {e}")
-                import traceback
-
-                traceback.print_exc()
-                await asyncio.sleep(60)
+                if await scheduler.tick(now, AUTO_DIARY_TIME):
+                    self.last_summary_date = now.date().isoformat()
+            except Exception:
+                self.logger.exception("Diary scheduler tick failed")
+            await asyncio.sleep(30)
 
     # 閫€鍑烘竻鐞?(澶勭悊鍏虫満淇濆瓨)
     def cleanup(self, *, stop_external_services: bool = True):
@@ -2800,8 +2811,19 @@ class Live2DApplication:
                         )
             except Exception as e:
                 print(f"关闭外部服务出错: {e}")
-        elif self.logger:
-            self.logger.info("Restart cleanup: keep external services running")
+        else:
+            try:
+                from modules.external_services import preserve_managed_services_for_restart
+
+                preserved = preserve_managed_services_for_restart()
+                if self.logger:
+                    self.logger.info(
+                        "Restart cleanup: keep external services running (preserved=%s)",
+                        preserved.get("preserved") or [],
+                    )
+            except Exception as e:
+                if self.logger:
+                    self.logger.warning(f"Restart cleanup: preserve managed services failed: {e}")
 
         # Only the renderer this process started is stopped, and only on a real exit.
         # Restart (100) leaves it running so the desktop model does not flicker off.
@@ -2903,63 +2925,6 @@ class Live2DApplication:
                     self.logger.info(f"【退出存档】今日未归档数据:\n{report}")
         except Exception as e:
             print(f"退出清理出错: {e}")
-
-    def _has_daily_log_for_date(self, date_str: str) -> bool:
-        if not self.memory_store:
-            return False
-        try:
-            episodes = self.memory_store.list_episodes(status="active", limit=500, offset=0)
-        except Exception:
-            return False
-        target_tag = f"date:{date_str}"
-        for episode in episodes:
-            tags = episode.get("tags") or []
-            if target_tag in tags and "daily_log" in tags:
-                return True
-        return False
-
-    async def _run_diary_backfill(self, today_date: datetime.date, lookback_days: int = 7):
-        if not self.memory_store or not self.chat_service:
-            return
-        max_days = max(1, int(lookback_days))
-        for delta_days in range(1, max_days + 1):
-            target_date = today_date - timedelta(days=delta_days)
-            target_str = target_date.strftime("%Y-%m-%d")
-            if self._has_daily_log_for_date(target_str):
-                self.logger.info(f"{target_str} diary already exists; skip backfill")
-                continue
-
-            stats = self.memory_store.get_daily_screen_stats(target_str) or {}
-            if stats.get("diary_done") is True:
-                self.logger.info(f"{target_str} marked diary_done; skip backfill")
-                continue
-
-            summary_text = str(stats.get("summary_text") or "").strip()
-            if len(summary_text) <= 10:
-                self.logger.debug(f"{target_str} has no valid activity stats; skip backfill")
-                continue
-
-            if delta_days == 1:
-                self.logger.info("Backfilling yesterday diary")
-            else:
-                self.logger.info(f"Backfilling diary for {target_str}")
-
-            diary_text = await self.chat_service.summarize_day(
-                summary_text,
-                raw_stats=stats,
-                auto=True,
-                target_date=target_date,
-            )
-            if diary_text:
-                if delta_days == 1:
-                    self.logger.info(f"Yesterday diary backfill completed: {target_str}")
-                else:
-                    self.logger.info(f"Diary backfill completed: {target_str}")
-            else:
-                if delta_days == 1:
-                    self.logger.warning(f"Yesterday diary backfill failed: {target_str}")
-                else:
-                    self.logger.warning(f"Diary backfill failed: {target_str}")
 
     # 动态切换语音监听的方法
     def _has_enhanced_gui_client(self) -> bool:
@@ -3180,7 +3145,7 @@ class Live2DApplication:
             # 🎤 7. 启动语音监听 (如果配置为开启)
             import config
 
-            if getattr(config, "VOICE_SENSOR_ENABLED", False):
+            if self._desktop_server is None and getattr(config, "VOICE_SENSOR_ENABLED", False):
                 try:
                     if not self.voice_sensor:
                         self._ensure_voice_sensor_loaded()
@@ -3205,8 +3170,9 @@ class Live2DApplication:
             if self.gui_http_server:
                 try:
                     self.gui_http_server.start()
-                    self._publish_gui_activity_endpoint()
-                    self._start_live2d_renderer_when_ready()
+                    if self._desktop_server is None:
+                        self._publish_gui_activity_endpoint()
+                        self._start_live2d_renderer_when_ready()
                 except Exception as exc:
                     if self.logger:
                         self.logger.error(f"GUI HTTP start failed: {exc}")
@@ -3250,11 +3216,10 @@ class Live2DApplication:
             session = f"{'group' if is_group else 'private'}:{identity or uuid.uuid4().hex}"
         return f"qq:{session}"
 
-    def on_gui_send(self, text: str, ctx: Optional[Dict[str, Any]] = None):
-        # GUI send callback.
-        if self.loop is None:
-            print("[Application] loop is not initialized; ignoring input")
-            return
+    def on_gui_send(self, text: str, ctx: Optional[Dict[str, Any]] = None, *, turn_id=None) -> bool:
+        """Return whether the turn was submitted to the application loop."""
+        if self.loop is None or self.loop.is_closed():
+            return False
 
         task_key = self._chat_task_key(ctx)
 
@@ -3321,6 +3286,7 @@ class Live2DApplication:
             tasks[task_key] = task
             if task_key == "owner_shared":
                 self._gui_chat_task = task
+                self._gui_turn_id = turn_id
 
             def _done(t):
                 if tasks.get(task_key) is t:
@@ -3337,6 +3303,7 @@ class Live2DApplication:
             task.add_done_callback(_done)
 
         self.loop.call_soon_threadsafe(_start)
+        return True
 
     async def _cancel_all_chat_tasks(self) -> None:
         tasks = list(getattr(self, "_chat_tasks", {}).values())
@@ -3348,11 +3315,13 @@ class Live2DApplication:
         if drains:
             await asyncio.gather(*drains, return_exceptions=True)
 
-    def cancel_gui_chat(self) -> None:
+    def cancel_gui_chat(self, *, turn_id=None) -> None:
         if self.loop is None:
             return
 
         def _cancel():
+            if turn_id is not None and turn_id != getattr(self, "_gui_turn_id", None):
+                return
             task = getattr(self, "_gui_chat_task", None)
             if task is not None and not task.done():
                 task.cancel()
@@ -3834,8 +3803,13 @@ class Live2DApplication:
     def run(self):
         # Run application.
         try:
-            # 初始化
+            desktop_child = getattr(self, "_desktop_endpoint", None) is not None
+            if desktop_child:
+                from integrations.qt_desktop import watch_desktop_parent
+                watch_desktop_parent(self)
             self.initialize()
+            if desktop_child and self._headless_stop_event.is_set():
+                return self._requested_exit_code
 
             self.logger.info("=== 五十铃怜 Live2D Agent 启动 ===")
 
@@ -3846,6 +3820,8 @@ class Live2DApplication:
             backend = (
                 getattr(config, "GUI_BACKEND", GUI_BACKEND) or "auto"
             ).strip().lower()
+            if desktop_child or self._desktop_server is not None:
+                backend = "headless"
             self._runtime_mode = backend
 
             if backend == "tk":
@@ -3876,6 +3852,13 @@ class Live2DApplication:
         return self._requested_exit_code
 
     def _run_headless(self):
+        if self._desktop_server is not None:
+            return self._desktop_server.run()
+        endpoint = getattr(self, "_desktop_endpoint", None)
+        if endpoint is not None:
+            from integrations.qt_desktop import run_desktop_session
+
+            return run_desktop_session(self, endpoint, parent_watched=True)
         self.logger.info("Headless runtime started; desktop GUI is disabled")
         self._headless_stop_event.wait()
 
@@ -4014,6 +3997,8 @@ class Live2DApplication:
         return False
 
     def start_live2d_renderer(self, force: bool = False) -> None:
+        if self._desktop_server is not None:
+            return
         if os.environ.get("SUZU_ROLE", "").strip().lower() in {"renderer", "live2d"}:
             return
         if not force:
@@ -4136,15 +4121,27 @@ class Live2DApplication:
         self._tk_window = window
         window.run()
 
+    def _publish_qt_display_state(self, payload):
+        emotion = str(getattr(self.emotion_controller, "current_emotion", "") or "").strip()
+        if emotion:
+            payload = {**payload, "emotion": f"[{emotion}]"}
+        self.publish_display_state(payload)
+
     def _run_qt_gui(self):
-        # Run Qt GUI.
-        global qt_ui
-        import config
+        from modules.gui.settings_host import LocalSettingsHost
         from modules.qt_gui import QtChatTrayApp, QtGuiConfig
 
+        chat = LocalDesktopChat(
+            self.on_gui_send,
+            cancel=self.cancel_gui_chat,
+            new_topic=self.start_gui_new_topic,
+            ready=self.brain.prewarm_memory_vector_index,
+        )
         self.qt_ui = QtChatTrayApp(
-            on_send_callback=self.on_gui_send,
-            on_chat_ready_callback=self.brain.prewarm_memory_vector_index,
+            chat=chat,
+            settings_host_factory=lambda window: LocalSettingsHost(window, self),
+            on_mode_preset=self._apply_mode_preset,
+            on_dnd_changed=self.set_dnd_mode,
             on_tts_toggle_callback=self.set_tts_enabled,
             on_voice_toggle_callback=self.set_voice_sensor_enabled,  # 🎤 传递语音控制回调
             on_ptt_start_callback=self.start_push_to_talk,
@@ -4152,27 +4149,15 @@ class Live2DApplication:
             on_costume_callback=self.on_gui_change_costume,
             on_preview_motion_callback=self.on_gui_preview_motion,
             on_preview_expression_callback=self.on_gui_preview_expression,
-            plugin_manager=self.plugin_manager,
             on_restart_callback=self.restart_app,
             on_apply_external_settings_callback=self.apply_saved_external_settings,
-            on_display_state_callback=self.publish_display_state,
+            on_display_state_callback=self._publish_qt_display_state,
             runtime_health=self.runtime_health,
             cfg=QtGuiConfig(
                 title="Live2D-Suzu",
                 start_minimized_to_tray=bool(getattr(config, 'START_MINIMIZED_TO_TRAY', True)),
             ),
-            on_cancel_callback=self.cancel_gui_chat,
-            on_new_topic_callback=self.start_gui_new_topic,
         )
-        self.qt_ui.brain = self.brain
-        self.qt_ui.tts = self.tts
-        self.qt_ui.loop = self.loop
-        self.qt_ui.chat_service = self.chat_service
-        self.qt_ui.app = self
-        self.qt_ui.on_start_live2d_callback = lambda: self.start_live2d_renderer(force=True)
-        self.qt_ui.load_display_state_config = self.load_display_state_config
-        self.qt_ui.save_display_state_config = self.save_display_state_config
-        self.qt_ui.publish_display_state = self.publish_display_state
         if self.screen_sensor and hasattr(self.qt_ui, "set_screen_sensor"):
             self.qt_ui.set_screen_sensor(self.screen_sensor)
         if self.screen_sensor:
@@ -4187,7 +4172,8 @@ class Live2DApplication:
             self.plugin_manager.local_confirm_handler = (
                 self.qt_ui.request_action_confirm
             )
-        self.qt_ui.set_status("Idle")
+        self.desktop_chat = chat
+        chat.publish_status("Idle")
         try:
             self._sync_qt_gui_visibility()
             self._sync_live2d_frontend_health()
@@ -4207,7 +4193,10 @@ class Live2DApplication:
                 self.qt_ui.publish_display_snapshot()
         except Exception:
             pass
-        self.qt_ui.run()
+        try:
+            self.qt_ui.run()
+        finally:
+            self.desktop_chat = None
 
     def _init_display_mqtt(self):
         if not MQTT_DISPLAY_ENABLED or mqtt is None:

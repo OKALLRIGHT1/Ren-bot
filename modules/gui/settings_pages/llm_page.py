@@ -10,6 +10,7 @@ from modules.gui.settings_pages.catalog_io import (
     catalog_path,
     provider_label,
     retarget_model_id,
+    desktop_writer,
     save_model_catalog,
 )
 from modules.gui.utils import wrap_in_scroll_area
@@ -346,7 +347,8 @@ class LlmSettingsPage(QtWidgets.QWidget):
         return [str(item).strip() for item in chain if str(item).strip()]
 
     def save_state(self):
-        save_model_catalog(parent=self)
+        if not save_model_catalog(parent=self):
+            return
         QtWidgets.QMessageBox.information(
             self, "模型与路由", "当前模型与路由配置已保存。"
         )
@@ -388,11 +390,17 @@ class LlmSettingsPage(QtWidgets.QWidget):
             if not new_id:
                 QtWidgets.QMessageBox.warning(self, "错误", "模型 ID 不能为空")
                 return
+            rename = None
             if new_id != mid:
+                remote = desktop_writer(self) is not None
+                if remote:
+                    rename = (mid, new_id)
                 result = retarget_model_id(
                     mid,
                     new_id,
-                    plugin_manager=self._plugin_manager,
+                    plugin_manager=None if remote else self._plugin_manager,
+                    plugins_dir=None if remote else "plugins",
+                    update_runtime=not remote,
                 )
                 if not result.get("ok"):
                     if result.get("error") == "id_exists":
@@ -405,7 +413,7 @@ class LlmSettingsPage(QtWidgets.QWidget):
                         )
                     return
             MODELS[new_id] = cfg
-            save_model_catalog(parent=self)
+            save_model_catalog(parent=self, rename=rename)
             self.refresh_models()
             self.refresh_router()
 

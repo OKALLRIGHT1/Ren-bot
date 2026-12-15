@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import json
 import mimetypes
 import os
+import random
 import re
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 from urllib import error, request
 
 from .tracking import onebot_action_success
@@ -67,6 +69,46 @@ from .components import component, components_to_dicts
 from services.chat_support.qq_card_links import extract_qq_card_links
 
 
+OUTBOUND_SEND_ACTIONS = frozenset(
+    {
+        "send_group_msg",
+        "send_private_msg",
+        "send_group_forward_msg",
+        "send_private_forward_msg",
+    }
+)
+
+_LOCAL_PATH_ERROR_TOKENS = (
+    "enoent",
+    "no such file",
+    "file not found",
+    "not found",
+    "invalid file",
+    "invalid url",
+    "file://",
+    "download",
+    "read file",
+    "open file",
+    "permission denied",
+    "eacces",
+    "不存在",
+    "找不到文件",
+    "无法读取",
+    "路径",
+)
+
+_UNSUPPORTED_ACTION_TOKENS = (
+    "unknown action",
+    "not supported",
+    "unsupported",
+    "invalid action",
+    "not found",
+    "不支持",
+    "未知",
+    "404",
+)
+
+
 class NapCatOneBotAdapter(BaseChatAdapter):
     name = "napcat_qq"
 
@@ -93,6 +135,27 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         ws_action_sender: Optional[
             Callable[[str, Dict[str, Any], float], Awaitable[Dict[str, Any]]]
         ] = None,
+        min_send_interval_sec: float = 0.65,
+        send_jitter_max_sec: float = 0.35,
+        group_rate_limit_count: int = 5,
+        group_rate_limit_window_sec: float = 15.0,
+        private_rate_limit_count: int = 8,
+        private_rate_limit_window_sec: float = 15.0,
+        global_rate_limit_count: int = 12,
+        global_rate_limit_window_sec: float = 15.0,
+        circuit_breaker_threshold: int = 3,
+        circuit_breaker_cooldown_sec: float = 60.0,
+        circuit_breaker_max_cooldown_sec: float = 300.0,
+        history_cache_ttl_sec: float = 15.0,
+        message_cache_ttl_sec: float = 120.0,
+        forward_cache_ttl_sec: float = 180.0,
+        input_status_cooldown_sec: float = 8.0,
+        mark_read_cooldown_sec: float = 3.0,
+        online_status_cooldown_sec: float = 30.0,
+        media_send_timeout_sec: float = 20.0,
+        clock_fn: Optional[Callable[[], float]] = None,
+        sleep_fn: Optional[Callable[[float], Awaitable[None]]] = None,
+        rng: Optional[random.Random] = None,
     ):
         self.api_base = str(api_base or "").rstrip("/")
         self.api_token = str(api_token or "").strip()
@@ -137,6 +200,275 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         self.passive_group_observer = passive_group_observer
         self.ws_action_sender = ws_action_sender
         self.allowed_file_roots = self._build_allowed_file_roots()
+
+        # Anti-risk guardrails: outbound pacing, sliding-window throttling,
+        # consecutive-failure circuit breaker, single-flight query cache, and
+        # status-action cooldowns.
+        self.min_send_interval_sec = max(0.0, float(min_send_interval_sec))
+        self.send_jitter_max_sec = max(0.0, float(send_jitter_max_sec))
+        self.group_rate_limit_count = max(0, int(group_rate_limit_count))
+        self.group_rate_limit_window_sec = max(0.0, float(group_rate_limit_window_sec))
+        self.private_rate_limit_count = max(0, int(private_rate_limit_count))
+        self.private_rate_limit_window_sec = max(0.0, float(private_rate_limit_window_sec))
+        self.global_rate_limit_count = max(0, int(global_rate_limit_count))
+        self.global_rate_limit_window_sec = max(0.0, float(global_rate_limit_window_sec))
+        self.circuit_breaker_threshold = max(0, int(circuit_breaker_threshold))
+        self.circuit_breaker_cooldown_sec = max(0.0, float(circuit_breaker_cooldown_sec))
+        self.circuit_breaker_max_cooldown_sec = max(
+            self.circuit_breaker_cooldown_sec, float(circuit_breaker_max_cooldown_sec)
+        )
+        self.history_cache_ttl_sec = max(0.0, float(history_cache_ttl_sec))
+        self.message_cache_ttl_sec = max(0.0, float(message_cache_ttl_sec))
+        self.forward_cache_ttl_sec = max(0.0, float(forward_cache_ttl_sec))
+        self.input_status_cooldown_sec = max(0.0, float(input_status_cooldown_sec))
+        self.mark_read_cooldown_sec = max(0.0, float(mark_read_cooldown_sec))
+        self.online_status_cooldown_sec = max(0.0, float(online_status_cooldown_sec))
+        self.media_send_timeout_sec = max(5.0, float(media_send_timeout_sec))
+
+        self._clock: Callable[[], float] = clock_fn or time.monotonic
+        self._sleep: Callable[[float], Awaitable[None]] = sleep_fn or asyncio.sleep
+        self._rng: random.Random = rng or random.Random()
+
+        self._session_send_locks: Dict[Tuple[int, str], asyncio.Lock] = {}
+        self._last_session_send_at: Dict[str, float] = {}
+        self._session_send_times: Dict[str, Deque[float]] = {}
+        self._global_send_times: Deque[float] = deque()
+
+        self._consecutive_send_failures: int = 0
+        self._circuit_open_until: float = 0.0
+        self._circuit_trip_count: int = 0
+        self._last_send_error: str = ""
+
+        self._query_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._query_inflight: Dict[str, asyncio.Future] = {}
+        self._query_cache_max_entries: int = 256
+        self._preferred_history_action: Dict[str, Tuple[str, str]] = {}
+        self._preferred_voice_variant: Optional[str] = None
+
+        self._input_status_last_at: Dict[Tuple[str, int], float] = {}
+        self._mark_read_last: Dict[str, Tuple[str, float]] = {}
+        self._online_status_last: Optional[Tuple[Tuple[int, int, int], float]] = None
+
+    def get_risk_guard_status(self) -> Dict[str, Any]:
+        now = self._clock()
+        remaining = max(0.0, self._circuit_open_until - now)
+        return {
+            "circuit_open": remaining > 0.0,
+            "retry_after_sec": round(remaining, 2),
+            "consecutive_send_failures": self._consecutive_send_failures,
+            "circuit_trip_count": self._circuit_trip_count,
+            "last_send_error": self._last_send_error,
+            "cached_queries": len(self._query_cache),
+        }
+
+    def reset_risk_circuit(self) -> None:
+        self._consecutive_send_failures = 0
+        self._circuit_open_until = 0.0
+        self._circuit_trip_count = 0
+        self._last_send_error = ""
+
+    @staticmethod
+    def _extract_response_error_text(result: Any) -> str:
+        if not isinstance(result, dict):
+            return ""
+        parts: List[str] = []
+        for key in ("reason", "message", "wording", "body"):
+            val = result.get(key)
+            if val:
+                parts.append(str(val))
+        response = result.get("response")
+        if isinstance(response, dict):
+            for key in ("message", "wording", "msg", "error"):
+                val = response.get(key)
+                if val:
+                    parts.append(str(val))
+            data = response.get("data")
+            if isinstance(data, dict):
+                for key in ("message", "wording", "msg", "error"):
+                    val = data.get(key)
+                    if val:
+                        parts.append(str(val))
+        return " ".join(parts).strip().lower()
+
+    def _is_upstream_business_rejection(self, result: Any) -> bool:
+        if not isinstance(result, dict) or result.get("ok"):
+            return False
+        if self._ws_send_never_dispatched(result) or self._is_probable_ws_delivery(result):
+            return False
+        reason = str(result.get("reason") or "").strip().lower()
+        if reason.startswith("retcode:") or reason.startswith("onebot_action_failed:"):
+            return True
+        response = result.get("response")
+        if isinstance(response, dict):
+            retcode = response.get("retcode")
+            if isinstance(retcode, (int, float)) and int(retcode) != 0:
+                return True
+            if str(response.get("status") or "").strip().lower() == "failed":
+                return True
+        return False
+
+    def _is_local_path_error(self, result: Any) -> bool:
+        text = self._extract_response_error_text(result)
+        if not text:
+            return False
+        return any(token in text for token in _LOCAL_PATH_ERROR_TOKENS)
+
+    def _is_unsupported_action_error(self, result: Any) -> bool:
+        text = self._extract_response_error_text(result)
+        if not text:
+            return False
+        if any(token in text for token in _UNSUPPORTED_ACTION_TOKENS):
+            return True
+        if isinstance(result, dict):
+            response = result.get("response")
+            if isinstance(response, dict):
+                retcode = response.get("retcode")
+                if isinstance(retcode, (int, float)) and int(retcode) in {1404, 404}:
+                    return True
+        return False
+
+    def _get_session_lock(self, session_key: str) -> asyncio.Lock:
+        try:
+            loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            loop_id = 0
+        key = (loop_id, session_key)
+        lock = self._session_send_locks.get(key)
+        if lock is None:
+            if len(self._session_send_locks) > 512:
+                self._session_send_locks = {
+                    k: v for k, v in self._session_send_locks.items() if k[0] == loop_id and v.locked()
+                }
+            lock = asyncio.Lock()
+            self._session_send_locks[key] = lock
+        return lock
+
+    async def _acquire_outbound_slot(self, session_id: str, action: str) -> None:
+        session_key = str(session_id or action or "default").strip() or "default"
+        chat_type, _ = self._parse_session(session_id) if session_id else ("unknown", "")
+        if chat_type == "group" or action in {"send_group_msg", "send_group_forward_msg"}:
+            limit_count = self.group_rate_limit_count
+            limit_window = self.group_rate_limit_window_sec
+        else:
+            limit_count = self.private_rate_limit_count
+            limit_window = self.private_rate_limit_window_sec
+
+        session_times = self._session_send_times.setdefault(session_key, deque())
+
+        while True:
+            now = self._clock()
+            wait_sec = 0.0
+
+            last_at = self._last_session_send_at.get(session_key)
+            if last_at is not None and self.min_send_interval_sec > 0.0:
+                jitter = self._rng.uniform(0.0, self.send_jitter_max_sec) if self.send_jitter_max_sec > 0 else 0.0
+                target_gap = self.min_send_interval_sec + jitter
+                elapsed = now - last_at
+                if elapsed < target_gap:
+                    wait_sec = max(wait_sec, target_gap - elapsed)
+
+            if limit_count > 0 and limit_window > 0.0:
+                while session_times and now - session_times[0] >= limit_window:
+                    session_times.popleft()
+                if len(session_times) >= limit_count:
+                    window_wait = limit_window - (now - session_times[0]) + 0.05
+                    wait_sec = max(wait_sec, window_wait)
+
+            if self.global_rate_limit_count > 0 and self.global_rate_limit_window_sec > 0.0:
+                while self._global_send_times and now - self._global_send_times[0] >= self.global_rate_limit_window_sec:
+                    self._global_send_times.popleft()
+                if len(self._global_send_times) >= self.global_rate_limit_count:
+                    global_wait = self.global_rate_limit_window_sec - (now - self._global_send_times[0]) + 0.05
+                    wait_sec = max(wait_sec, global_wait)
+
+            if wait_sec <= 0.0:
+                stamp = self._clock()
+                self._last_session_send_at[session_key] = stamp
+                session_times.append(stamp)
+                self._global_send_times.append(stamp)
+                return
+
+            await self._sleep(wait_sec)
+
+    def _record_outbound_outcome(self, result: Any) -> None:
+        if isinstance(result, dict) and result.get("ok"):
+            self._consecutive_send_failures = 0
+            self._circuit_trip_count = 0
+            self._circuit_open_until = 0.0
+            self._last_send_error = ""
+            return
+        if self.circuit_breaker_threshold <= 0:
+            return
+        if not self._is_upstream_business_rejection(result):
+            return
+        if self._is_local_path_error(result):
+            return
+        self._consecutive_send_failures += 1
+        self._last_send_error = self._extract_response_error_text(result)[:240]
+        if self._consecutive_send_failures >= self.circuit_breaker_threshold:
+            cooldown = min(
+                self.circuit_breaker_max_cooldown_sec,
+                self.circuit_breaker_cooldown_sec * (2 ** self._circuit_trip_count),
+            )
+            self._circuit_open_until = self._clock() + cooldown
+            self._circuit_trip_count += 1
+            self._consecutive_send_failures = 0
+
+    async def _single_flight_cached(
+        self,
+        cache_key: str,
+        ttl_sec: float,
+        loader: Callable[[], Awaitable[Dict[str, Any]]],
+        *,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        now = self._clock()
+        if not force and ttl_sec > 0.0:
+            cached = self._query_cache.get(cache_key)
+            if cached is not None:
+                cached_at, cached_value = cached
+                if now - cached_at < ttl_sec:
+                    copied = dict(cached_value)
+                    copied["cached"] = True
+                    return copied
+                self._query_cache.pop(cache_key, None)
+
+        inflight = self._query_inflight.get(cache_key)
+        if inflight is not None and not inflight.done():
+            shared = await inflight
+            if isinstance(shared, dict):
+                copied = dict(shared)
+                copied["deduped"] = True
+                return copied
+            return shared
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        self._query_inflight[cache_key] = future
+        try:
+            result = await loader()
+            if isinstance(result, dict) and result.get("ok") and ttl_sec > 0.0:
+                if len(self._query_cache) >= self._query_cache_max_entries:
+                    expired = [
+                        k for k, (ts, _) in self._query_cache.items() if now - ts >= ttl_sec
+                    ]
+                    for k in expired:
+                        self._query_cache.pop(k, None)
+                    if len(self._query_cache) >= self._query_cache_max_entries:
+                        oldest_key = next(iter(self._query_cache), None)
+                        if oldest_key is not None:
+                            self._query_cache.pop(oldest_key, None)
+                self._query_cache[cache_key] = (self._clock(), dict(result))
+            if not future.done():
+                future.set_result(result)
+            return result
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+            raise
+        finally:
+            if self._query_inflight.get(cache_key) is future:
+                self._query_inflight.pop(cache_key, None)
 
     def _build_allowed_file_roots(self) -> List[Path]:
         roots = list(DEFAULT_ALLOWED_FILE_ROOTS)
@@ -218,18 +550,38 @@ class NapCatOneBotAdapter(BaseChatAdapter):
 
         return True
 
+    @staticmethod
+    def _strip_leading_command_wrappers(text: str) -> str:
+        """Strip leading reply/at CQ codes or @qq mentions injected by QQ replies."""
+        return re.sub(
+            r"^(?:\s*(?:\[CQ:(?:reply|at)[^\]]*\]|@\d+))+\s*",
+            "",
+            str(text or "").strip(),
+            flags=re.IGNORECASE,
+        ).strip()
+
+    @classmethod
+    def _strip_reply_prefix_for_command(cls, text: str, reply_meta: Dict[str, Any]) -> str:
+        """When a QQ reply auto-prepends @<replied_user> before a slash/bang/dice command,
+        strip the leading reply mention so Direct plugins can match the command."""
+        raw = str(text or "").strip()
+        if not raw or not reply_meta:
+            return raw
+        unwrapped = cls._strip_leading_command_wrappers(raw)
+        if unwrapped and unwrapped != raw:
+            if unwrapped.startswith(("/", "!", "！")) or re.match(
+                r"^\.(?:r|ra|rc|sc)(?:\s|$)", unwrapped, flags=re.IGNORECASE
+            ):
+                return unwrapped
+        return raw
+
     def _allow_group_without_at(self, raw_message: str) -> bool:
         text = str(raw_message or "").strip()
         if not text:
             return False
         # Explicit slash/bang commands should not require @ in group chat.
-        # NapCat may leave a leading @token before the command; strip it first.
-        probe = text
-        if probe.startswith("[CQ:at"):
-            # e.g. [CQ:at,qq=123] /画图 ...
-            end = probe.find("]")
-            if end >= 0:
-                probe = probe[end + 1 :].strip()
+        # NapCat/QQ replies may prepend [CQ:reply,...], [CQ:at,...], or @<qq>; strip them first.
+        probe = self._strip_leading_command_wrappers(text)
         if probe.startswith(("/", "!", "！")):
             return True
         if not self.group_no_at_keywords:
@@ -489,6 +841,32 @@ class NapCatOneBotAdapter(BaseChatAdapter):
     async def _send_action(
         self, session_id: str, action: str, payload: Dict[str, Any], **kwargs: Any
     ) -> Any:
+        is_outbound_send = action in OUTBOUND_SEND_ACTIONS
+        if not is_outbound_send:
+            return await self._dispatch_action_raw(session_id, action, payload, **kwargs)
+
+        session_key = str(session_id or action or "default").strip() or "default"
+        lock = self._get_session_lock(session_key)
+        async with lock:
+            now = self._clock()
+            if self._circuit_open_until > now:
+                remaining = max(0.0, self._circuit_open_until - now)
+                return {
+                    "ok": False,
+                    "reason": "risk_circuit_open",
+                    "circuit_open": True,
+                    "retry_after_sec": round(remaining, 2),
+                    "session_id": session_id,
+                    "action": action,
+                }
+            await self._acquire_outbound_slot(session_id, action)
+            result = await self._dispatch_action_raw(session_id, action, payload, **kwargs)
+            self._record_outbound_outcome(result)
+            return result
+
+    async def _dispatch_action_raw(
+        self, session_id: str, action: str, payload: Dict[str, Any], **kwargs: Any
+    ) -> Any:
         timeout = float(kwargs.get("timeout") or 8)
         skip_http_fallback = bool(kwargs.get("skip_http_fallback"))
         ws_result = None
@@ -630,12 +1008,28 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         user_id = self._private_user_id(session_id)
         if user_id is None:
             return {"ok": False, "reason": "not_private", "session_id": session_id}
-        return await self.call_action(
+        event_code = int(event_type)
+        force = bool(kwargs.get("force"))
+        now = self._clock()
+        cooldown_key = (session_id, event_code)
+        if not force and self.input_status_cooldown_sec > 0.0:
+            last_at = self._input_status_last_at.get(cooldown_key)
+            if last_at is not None and now - last_at < self.input_status_cooldown_sec:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "cooldown",
+                    "session_id": session_id,
+                }
+        result = await self.call_action(
             "set_input_status",
-            {"user_id": user_id, "event_type": int(event_type)},
+            {"user_id": user_id, "event_type": event_code},
             timeout=float(kwargs.get("timeout") or 8.0),
             skip_http_fallback=bool(kwargs.get("skip_http_fallback")),
         )
+        if isinstance(result, dict) and result.get("ok"):
+            self._input_status_last_at[cooldown_key] = self._clock()
+        return result
 
     async def mark_private_read(
         self, session_id: str, message_id: str = "", **kwargs: Any
@@ -644,6 +1038,21 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         if user_id is None:
             return {"ok": False, "reason": "not_private", "session_id": session_id}
         msg_id = str(message_id or "").strip()
+        force = bool(kwargs.get("force"))
+        now = self._clock()
+        if not force and self.mark_read_cooldown_sec > 0.0:
+            prev = self._mark_read_last.get(session_id)
+            if prev is not None:
+                prev_msg_id, prev_at = prev
+                if (msg_id and msg_id == prev_msg_id) or (
+                    now - prev_at < self.mark_read_cooldown_sec
+                ):
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "cooldown",
+                        "session_id": session_id,
+                    }
         timeout = float(kwargs.get("timeout") or 8.0)
         skip_http_fallback = bool(kwargs.get("skip_http_fallback"))
         if msg_id:
@@ -654,13 +1063,17 @@ class NapCatOneBotAdapter(BaseChatAdapter):
                 skip_http_fallback=skip_http_fallback,
             )
             if isinstance(result, dict) and result.get("ok"):
+                self._mark_read_last[session_id] = (msg_id, self._clock())
                 return result
-        return await self.call_action(
+        result = await self.call_action(
             "mark_private_msg_as_read",
             {"user_id": user_id},
             timeout=timeout,
             skip_http_fallback=skip_http_fallback,
         )
+        if isinstance(result, dict) and result.get("ok"):
+            self._mark_read_last[session_id] = (msg_id, self._clock())
+        return result
 
     async def set_online_status(
         self,
@@ -669,16 +1082,30 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         battery_status: int = 0,
         **kwargs: Any,
     ) -> Any:
-        return await self.call_action(
+        signature = (int(status), int(ext_status), int(battery_status))
+        force = bool(kwargs.get("force"))
+        now = self._clock()
+        if (
+            not force
+            and self.online_status_cooldown_sec > 0.0
+            and self._online_status_last is not None
+        ):
+            last_sig, last_at = self._online_status_last
+            if last_sig == signature and now - last_at < self.online_status_cooldown_sec:
+                return {"ok": True, "skipped": True, "reason": "cooldown"}
+        result = await self.call_action(
             "set_online_status",
             {
-                "status": int(status),
-                "ext_status": int(ext_status),
-                "battery_status": int(battery_status),
+                "status": signature[0],
+                "ext_status": signature[1],
+                "battery_status": signature[2],
             },
             timeout=float(kwargs.get("timeout") or 8.0),
             skip_http_fallback=bool(kwargs.get("skip_http_fallback")),
         )
+        if isinstance(result, dict) and result.get("ok"):
+            self._online_status_last = (signature, self._clock())
+        return result
 
     def normalize_notice(self, payload: Dict[str, Any]) -> Optional[ChatNoticeEvent]:
         if str(payload.get("post_type") or "").strip().lower() != "notice":
@@ -789,13 +1216,18 @@ class NapCatOneBotAdapter(BaseChatAdapter):
             session_id = f"group:{payload.get('group_id')}"
             # 展示文本去掉 @，但必须把“已@我”写进 metadata，
             # 否则下游插件 access_control 会误判为未 @。
-            raw_message = stripped_group_text
+            raw_message = self._strip_reply_prefix_for_command(
+                stripped_group_text, reply_meta
+            )
             if not raw_message:
                 return None
         else:
             if not self.allow_private:
                 return None
             session_id = f"private:{user_id}"
+            raw_message = self._strip_reply_prefix_for_command(raw_message, reply_meta)
+            if not raw_message:
+                return None
 
         metadata: Dict[str, Any] = {
             "adapter": "napcat_qq",
@@ -851,27 +1283,34 @@ class NapCatOneBotAdapter(BaseChatAdapter):
                 "reason": "empty_message_id",
                 "session_id": session_id,
             }
-        payload: Dict[str, Any]
-        if msg_id.isdigit():
-            payload = {"message_id": int(msg_id)}
-        else:
-            payload = {"message_id": msg_id}
-        result = await self._send_action(
-            session_id,
-            "get_msg",
-            payload,
-            timeout=float(kwargs.get("timeout") or 10),
+        force = bool(kwargs.get("force"))
+        timeout = float(kwargs.get("timeout") or 10)
+        cache_key = f"msg:{session_id}:{msg_id}"
+
+        async def _load() -> Dict[str, Any]:
+            payload: Dict[str, Any] = (
+                {"message_id": int(msg_id)} if msg_id.isdigit() else {"message_id": msg_id}
+            )
+            result = await self._send_action(
+                session_id,
+                "get_msg",
+                payload,
+                timeout=timeout,
+            )
+            if not isinstance(result, dict) or not result.get("ok"):
+                return result
+            response = result.get("response")
+            raw_item = response.get("data") if isinstance(response, dict) else response
+            if not isinstance(raw_item, dict):
+                result["item"] = None
+                return result
+            normalized = self._normalize_history_item(session_id, raw_item)
+            result["item"] = normalized
+            return result
+
+        return await self._single_flight_cached(
+            cache_key, self.message_cache_ttl_sec, _load, force=force
         )
-        if not isinstance(result, dict) or not result.get("ok"):
-            return result
-        response = result.get("response")
-        raw_item = response.get("data") if isinstance(response, dict) else response
-        if not isinstance(raw_item, dict):
-            result["item"] = None
-            return result
-        normalized = self._normalize_history_item(session_id, raw_item)
-        result["item"] = normalized
-        return result
 
     def _extract_forward_items(self, response: Any) -> List[Dict[str, Any]]:
         data = response.get("data") if isinstance(response, dict) else response
@@ -908,17 +1347,26 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         fid = str(forward_id or "").strip()
         if not fid:
             return {"ok": False, "reason": "empty_forward_id", "session_id": session_id}
-        result = await self._send_action(
-            session_id,
-            "get_forward_msg",
-            {"message_id": fid},
-            timeout=float(kwargs.get("timeout") or 10),
-        )
-        if not isinstance(result, dict) or not result.get("ok"):
+        force = bool(kwargs.get("force"))
+        timeout = float(kwargs.get("timeout") or 10)
+        cache_key = f"forward:{fid}"
+
+        async def _load() -> Dict[str, Any]:
+            result = await self._send_action(
+                session_id,
+                "get_forward_msg",
+                {"message_id": fid},
+                timeout=timeout,
+            )
+            if not isinstance(result, dict) or not result.get("ok"):
+                return result
+            items = self._extract_forward_items(result.get("response"))
+            result["items"] = items
             return result
-        items = self._extract_forward_items(result.get("response"))
-        result["items"] = items
-        return result
+
+        return await self._single_flight_cached(
+            cache_key, self.forward_cache_ttl_sec, _load, force=force
+        )
 
     async def send_text(self, session_id: str, text: str, **kwargs: Any) -> Any:
         text = str(text or "").strip()
@@ -1021,25 +1469,21 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         limit = max(1, min(200, int(kwargs.get("limit") or 80)))
         chat_type, peer_id = self._parse_session(session_id)
         timeout = float(kwargs.get("timeout") or 10)
+        force = bool(kwargs.get("force"))
 
-        candidate_actions: List[Tuple[str, Dict[str, Any]]] = []
         if chat_type == "group":
             group_id: Any = int(peer_id) if peer_id.isdigit() else peer_id
-            candidate_actions.extend(
-                [
-                    ("get_group_msg_history", {"group_id": group_id, "count": limit}),
-                    ("get_group_msg_history", {"group_id": group_id, "limit": limit}),
-                ]
-            )
+            candidates: List[Tuple[str, str, Dict[str, Any]]] = [
+                ("get_group_msg_history", "count", {"group_id": group_id, "count": limit}),
+                ("get_group_msg_history", "limit", {"group_id": group_id, "limit": limit}),
+            ]
         elif chat_type == "private":
             user_id: Any = int(peer_id) if peer_id.isdigit() else peer_id
-            candidate_actions.extend(
-                [
-                    ("get_friend_msg_history", {"user_id": user_id, "count": limit}),
-                    ("get_private_msg_history", {"user_id": user_id, "count": limit}),
-                    ("get_friend_msg_history", {"user_id": user_id, "limit": limit}),
-                ]
-            )
+            candidates = [
+                ("get_friend_msg_history", "count", {"user_id": user_id, "count": limit}),
+                ("get_private_msg_history", "count", {"user_id": user_id, "count": limit}),
+                ("get_friend_msg_history", "limit", {"user_id": user_id, "limit": limit}),
+            ]
         else:
             return {
                 "ok": False,
@@ -1048,40 +1492,58 @@ class NapCatOneBotAdapter(BaseChatAdapter):
                 "items": [],
             }
 
-        last_failure: Dict[str, Any] = {
-            "ok": False,
-            "reason": "history_fetch_failed",
-            "session_id": session_id,
-            "items": [],
-        }
-        for action, payload in candidate_actions:
-            result = await self._send_action(
-                session_id, action, payload, timeout=timeout
-            )
-            if not isinstance(result, dict) or not result.get("ok"):
-                last_failure = (
-                    result
-                    if isinstance(result, dict)
-                    else {
-                        "ok": False,
-                        "reason": "invalid_history_response",
-                        "session_id": session_id,
-                        "items": [],
-                    }
+        preferred = self._preferred_history_action.get(chat_type)
+        if preferred is not None:
+            candidates.sort(key=lambda item: 0 if (item[0], item[1]) == preferred else 1)
+
+        cache_key = f"history:{session_id}:{limit}"
+
+        async def _load() -> Dict[str, Any]:
+            last_failure: Dict[str, Any] = {
+                "ok": False,
+                "reason": "history_fetch_failed",
+                "session_id": session_id,
+                "items": [],
+            }
+            for idx, (action, param_key, payload) in enumerate(candidates):
+                result = await self._send_action(
+                    session_id, action, payload, timeout=timeout
                 )
-                continue
-            response = result.get("response")
-            items = self._extract_history_items(response)
-            normalized = []
-            for item in items:
-                row = self._normalize_history_item(session_id, item)
-                if row:
-                    normalized.append(row)
-            result["items"] = normalized
-            result["history_action"] = action
-            return result
-        last_failure.setdefault("items", [])
-        return last_failure
+                if not isinstance(result, dict) or not result.get("ok"):
+                    last_failure = (
+                        result
+                        if isinstance(result, dict)
+                        else {
+                            "ok": False,
+                            "reason": "invalid_history_response",
+                            "session_id": session_id,
+                            "items": [],
+                        }
+                    )
+                    # Only probe fallback action names when the failure looks like
+                    # an unsupported action/schema error, not a timeout or upstream block.
+                    if idx + 1 < len(candidates) and self._is_unsupported_action_error(
+                        last_failure
+                    ):
+                        continue
+                    break
+                response = result.get("response")
+                items = self._extract_history_items(response)
+                normalized = []
+                for item in items:
+                    row = self._normalize_history_item(session_id, item)
+                    if row:
+                        normalized.append(row)
+                self._preferred_history_action[chat_type] = (action, param_key)
+                result["items"] = normalized
+                result["history_action"] = action
+                return result
+            last_failure.setdefault("items", [])
+            return last_failure
+
+        return await self._single_flight_cached(
+            cache_key, self.history_cache_ttl_sec, _load, force=force
+        )
 
     async def send_voice(self, session_id: str, voice_path: str, **kwargs: Any) -> Any:
         path_text = str(voice_path or "").strip()
@@ -1110,30 +1572,37 @@ class NapCatOneBotAdapter(BaseChatAdapter):
         if not self._file_allowed(voice_file):
             return self._file_blocked_result(session_id, voice_file, "voice")
 
-        variants = self._build_voice_message_variants(voice_file)
-        ws_timeout = float(kwargs.get("timeout") or 8)
-        quick_timeout = min(ws_timeout, 3.0)
-        last_result: Any = None
+        # Keep voice upload timeout generous (avoid false 3s timeouts causing duplicate sends),
+        # and try at most one path-format fallback only when NapCat reports a local path error.
+        send_kwargs = dict(kwargs)
+        if "timeout" not in send_kwargs or send_kwargs.get("timeout") is None:
+            send_kwargs["timeout"] = self.media_send_timeout_sec
 
-        for variant_name, message in variants:
+        all_variants = self._build_voice_message_variants(voice_file)
+        primary_variants = [v for v in all_variants if v[0] in {"record_file_uri", "record_absolute_path"}]
+        if self._preferred_voice_variant:
+            primary_variants.sort(
+                key=lambda item: 0 if item[0] == self._preferred_voice_variant else 1
+            )
+
+        last_result: Any = None
+        for idx, (variant_name, message) in enumerate(primary_variants):
             action_info = self._build_send_action(session_id, message)
             if not action_info.get("ok"):
                 action_info.setdefault("voice_path", str(voice_file))
                 action_info.setdefault("voice_variant", variant_name)
-                last_result = action_info
-                continue
+                return action_info
             result = await self._send_action(
                 session_id,
                 action_info["action"],
                 action_info["payload"],
-                timeout=quick_timeout,
-                skip_http_fallback=True,
-                **kwargs,
+                **send_kwargs,
             )
             if isinstance(result, dict):
                 result.setdefault("voice_path", str(voice_file))
                 result.setdefault("voice_variant", variant_name)
             if isinstance(result, dict) and result.get("ok"):
+                self._preferred_voice_variant = variant_name
                 return result
             if self._is_probable_ws_delivery(result):
                 return {
@@ -1146,33 +1615,13 @@ class NapCatOneBotAdapter(BaseChatAdapter):
                     "assumed_success": True,
                 }
             last_result = result
-
-        primary_name, primary_message = variants[0]
-        action_info = self._build_send_action(session_id, primary_message)
-        if not action_info.get("ok"):
-            action_info.setdefault("voice_path", str(voice_file))
-            action_info.setdefault("voice_variant", primary_name)
-            return action_info
-        result = await self._send_action(
-            session_id, action_info["action"], action_info["payload"], **kwargs
-        )
-        if isinstance(result, dict):
-            result.setdefault("voice_path", str(voice_file))
-            result.setdefault("voice_variant", primary_name)
-            if last_result is not None:
-                result.setdefault("voice_ws_attempt", last_result)
-            if self._is_probable_ws_delivery(last_result):
-                return {
-                    "ok": True,
-                    "transport": "websocket_assumed",
-                    "session_id": session_id,
-                    "voice_path": str(voice_file),
-                    "voice_variant": primary_name,
-                    "response": result,
-                    "voice_ws_attempt": last_result,
-                    "assumed_success": True,
-                }
-        return result
+            # Never auto-retry on circuit open or QQ-side business rejection.
+            if isinstance(result, dict) and result.get("circuit_open"):
+                return result
+            if idx + 1 < len(primary_variants) and self._is_local_path_error(result):
+                continue
+            return result
+        return last_result
 
     def _build_voice_message_variants(self, voice_file: Path) -> List[Tuple[str, Any]]:
         absolute_path = str(voice_file)
@@ -1283,14 +1732,25 @@ class NapCatOneBotAdapter(BaseChatAdapter):
             action_info.setdefault("image_path", str(image_file))
             action_info.setdefault("caption", caption)
             return action_info
+        send_kwargs = dict(kwargs)
+        if "timeout" not in send_kwargs or send_kwargs.get("timeout") is None:
+            send_kwargs["timeout"] = self.media_send_timeout_sec
+
         result = await self._send_action(
-            session_id, action_info["action"], action_info["payload"], **kwargs
+            session_id, action_info["action"], action_info["payload"], **send_kwargs
         )
         if isinstance(result, dict) and result.get("assumed_success"):
             result.setdefault("image_path", str(image_file))
             result.setdefault("caption", caption)
             return result
-        if isinstance(result, dict) and not result.get("ok"):
+        # Only fall back to base64 when file:// failed due to local path/read issues,
+        # never retry an identical image after an upstream QQ rejection or open circuit.
+        if (
+            isinstance(result, dict)
+            and not result.get("ok")
+            and not result.get("circuit_open")
+            and self._is_local_path_error(result)
+        ):
             data_uri = self._image_file_to_data_uri(image_file)
             if data_uri:
                 fallback_message = [
@@ -1316,7 +1776,7 @@ class NapCatOneBotAdapter(BaseChatAdapter):
                         session_id,
                         fallback_action["action"],
                         fallback_action["payload"],
-                        **kwargs,
+                        **send_kwargs,
                     )
                     if isinstance(fallback_result, dict):
                         fallback_result.setdefault("image_path", str(image_file))
@@ -1383,8 +1843,11 @@ class NapCatOneBotAdapter(BaseChatAdapter):
             action_info.setdefault("file_path", str(file_item))
             action_info.setdefault("file_name", file_name)
             return action_info
+        send_kwargs = dict(kwargs)
+        if "timeout" not in send_kwargs or send_kwargs.get("timeout") is None:
+            send_kwargs["timeout"] = self.media_send_timeout_sec
         result = await self._send_action(
-            session_id, action_info["action"], action_info["payload"], **kwargs
+            session_id, action_info["action"], action_info["payload"], **send_kwargs
         )
         if isinstance(result, dict):
             result.setdefault("file_path", str(file_item))
@@ -1482,7 +1945,10 @@ class NapCatOneBotAdapter(BaseChatAdapter):
             action = "send_private_forward_msg"
         else:
             return {"ok": False, "reason": f"unsupported_session_type:{chat_type}", "session_id": session_id}
-        result = await self._send_action(session_id, action, payload, **kwargs)
+        send_kwargs = dict(kwargs)
+        if "timeout" not in send_kwargs or send_kwargs.get("timeout") is None:
+            send_kwargs["timeout"] = self.media_send_timeout_sec
+        result = await self._send_action(session_id, action, payload, **send_kwargs)
         if isinstance(result, dict):
             result.setdefault("forward_count", len(prepared))
         return result

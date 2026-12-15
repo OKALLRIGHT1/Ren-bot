@@ -84,3 +84,46 @@ def test_is_backend_ready_uses_runtime_settings(monkeypatch, tmp_path):
     assert launcher._is_backend_ready(tmp_path) is True
     assert "http://127.0.0.1:12345/custom/health" in polled_urls
 
+
+def test_resolve_launch_mode_by_exe_cli_and_config(tmp_path, monkeypatch):
+    monkeypatch.delenv("SUZU_LAUNCH_MODE", raising=False)
+    assert launcher.resolve_launch_mode([], executable="Live2D-Suzu.exe", root=tmp_path) == ("local", False)
+    assert launcher.resolve_launch_mode([], executable="Live2D-Suzu-Brain.exe", root=tmp_path) == ("brain", False)
+    assert launcher.resolve_launch_mode([], executable="Live2D-Suzu-Client.exe", root=tmp_path) == ("client", False)
+    assert launcher.resolve_launch_mode([], executable="Live2D-Suzu-Setup.exe", root=tmp_path) == ("local", True)
+    assert launcher.resolve_launch_mode(["--mode", "split"], executable="Live2D-Suzu.exe", root=tmp_path) == ("split_local", False)
+    assert launcher.resolve_launch_mode(["--brain", "--configure"], executable="Live2D-Suzu.exe", root=tmp_path) == ("brain", True)
+
+    launcher.save_launch_config({"mode": "client", "ssh_target": "my-host"}, root=tmp_path)
+    assert launcher.resolve_launch_mode([], executable="Live2D-Suzu.exe", root=tmp_path) == ("client", False)
+
+
+def test_build_mode_args_for_all_modes(tmp_path):
+    (tmp_path / "boot.py").write_text("", encoding="utf-8")
+    sup = tmp_path / "deploy" / "split" / "client_supervisor.py"
+    sup.parent.mkdir(parents=True)
+    sup.write_text("", encoding="utf-8")
+
+    args_local, env_local = launcher._build_mode_args("local", dict(launcher.DEFAULT_LAUNCH_CONFIG), tmp_path)
+    assert args_local == [str(tmp_path / "boot.py")]
+    assert env_local["GUI_BACKEND"] == "qt"
+
+    args_split, _ = launcher._build_mode_args("split_local", dict(launcher.DEFAULT_LAUNCH_CONFIG), tmp_path)
+    assert args_split == [str(tmp_path / "boot.py"), "--split-qt"]
+
+    args_brain, env_brain = launcher._build_mode_args("brain", dict(launcher.DEFAULT_LAUNCH_CONFIG), tmp_path)
+    assert args_brain == [str(tmp_path / "boot.py"), "--brain-server"]
+    assert env_brain["GUI_BACKEND"] == "headless"
+
+    cfg_client = dict(launcher.DEFAULT_LAUNCH_CONFIG, mode="client", ssh_target="my-mini-pc", launch_live2d=True)
+    args_client, env_client = launcher._build_mode_args("client", cfg_client, tmp_path)
+    assert str(sup) in args_client
+    assert "--target" in args_client and "my-mini-pc" in args_client
+    assert "--with-live2d" in args_client
+    assert env_client["SUZU_REMOTE_WEBUI_URL"].startswith("http://127.0.0.1:")
+
+    cfg_direct = dict(launcher.DEFAULT_LAUNCH_CONFIG, mode="client", ssh_target="", launch_live2d=False)
+    args_direct, _ = launcher._build_mode_args("client", cfg_direct, tmp_path)
+    assert args_direct == [str(tmp_path / "boot.py"), "--connect-qt"]
+
+

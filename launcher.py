@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -7,11 +8,27 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import setup_env
 from core.process_lifecycle import background_python
 
 CONDA_ENV = setup_env.CONDA_ENV
+LAUNCH_CONFIG_NAME = "launch_mode.json"
+VALID_LAUNCH_MODES = ("local", "split_local", "brain", "client")
+
+DEFAULT_LAUNCH_CONFIG: dict[str, Any] = {
+    "mode": "local",
+    "ssh_target": "",
+    "desktop_port": 18098,
+    "brain_port": 18098,
+    "webui_port": 18097,
+    "brain_webui_port": 8097,
+    "gui_ws_port": 18096,
+    "brain_gui_ws_port": 18096,
+    "key_file": "data/desktop.key",
+    "launch_live2d": True,
+}
 
 
 def _resolve_root() -> Path:
@@ -39,6 +56,218 @@ def _resolve_root() -> Path:
 ROOT = _resolve_root()
 APP_ENTRY = ROOT / "boot.py"
 LOG_PATH = ROOT / "logs" / "launcher.log"
+
+
+def _read_dotenv_values(root: Path | None = None) -> dict[str, str]:
+    base = root or ROOT
+    env_file = base / ".env"
+    values: dict[str, str] = {}
+    if not env_file.is_file():
+        return values
+    try:
+        for raw in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                values[key] = val
+    except OSError:
+        pass
+    return values
+
+
+def _normalize_mode(value: Any, *, default: str = "local") -> str:
+    raw = str(value or "").strip().lower().replace("-", "_")
+    aliases = {
+        "local": "local",
+        "all_in_one": "local",
+        "single": "local",
+        "default": "local",
+        "split": "split_local",
+        "split_local": "split_local",
+        "split_qt": "split_local",
+        "brain": "brain",
+        "brain_server": "brain",
+        "server": "brain",
+        "client": "client",
+        "remote_client": "client",
+        "connect_qt": "client",
+    }
+    return aliases.get(raw, default)
+
+
+def load_launch_config(root: Path | None = None) -> dict[str, Any]:
+    base = root or ROOT
+    cfg = dict(DEFAULT_LAUNCH_CONFIG)
+    cfg_path = base / LAUNCH_CONFIG_NAME
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+        except Exception:
+            pass
+    dotenv = _read_dotenv_values(base)
+
+    def _env_or_dot(name: str) -> str:
+        return (os.environ.get(name) or dotenv.get(name) or "").strip()
+
+    if _env_or_dot("SUZU_LAUNCH_MODE"):
+        cfg["mode"] = _normalize_mode(_env_or_dot("SUZU_LAUNCH_MODE"), default=cfg["mode"])
+    else:
+        cfg["mode"] = _normalize_mode(cfg.get("mode"), default="local")
+
+    if _env_or_dot("SUZU_REMOTE_SSH_TARGET"):
+        cfg["ssh_target"] = _env_or_dot("SUZU_REMOTE_SSH_TARGET")
+    if _env_or_dot("SUZU_DESKTOP_KEY_FILE"):
+        cfg["key_file"] = _env_or_dot("SUZU_DESKTOP_KEY_FILE")
+    for env_key, cfg_key in (
+        ("SUZU_DESKTOP_PORT", "desktop_port"),
+        ("SUZU_REMOTE_BRAIN_PORT", "brain_port"),
+        ("SUZU_REMOTE_WEBUI_PORT", "webui_port"),
+        ("SUZU_REMOTE_BRAIN_WEBUI_PORT", "brain_webui_port"),
+        ("SUZU_REMOTE_GUI_WS_PORT", "gui_ws_port"),
+        ("SUZU_REMOTE_BRAIN_GUI_WS_PORT", "brain_gui_ws_port"),
+    ):
+        raw_port = _env_or_dot(env_key)
+        if raw_port.isdigit():
+            cfg[cfg_key] = int(raw_port)
+    raw_l2d = _env_or_dot("SUZU_ATTACHED_LAUNCH_LIVE2D")
+    if raw_l2d:
+        cfg["launch_live2d"] = raw_l2d.lower() in {"1", "true", "yes", "on"}
+    return cfg
+
+
+def save_launch_config(cfg: dict[str, Any], root: Path | None = None) -> Path:
+    base = root or ROOT
+    merged = dict(DEFAULT_LAUNCH_CONFIG)
+    merged.update(cfg or {})
+    merged["mode"] = _normalize_mode(merged.get("mode"), default="local")
+    path = base / LAUNCH_CONFIG_NAME
+    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def resolve_launch_mode(
+    argv: list[str] | None = None,
+    *,
+    executable: str | None = None,
+    root: Path | None = None,
+) -> tuple[str, bool]:
+    """Return (mode, open_wizard) based on CLI flags, exe filename, env, and launch_mode.json."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    open_wizard = any(flag in args for flag in ("--configure", "--setup", "--mode-wizard"))
+
+    for idx, tok in enumerate(args):
+        if tok == "--mode" and idx + 1 < len(args):
+            return _normalize_mode(args[idx + 1]), open_wizard
+        if tok.startswith("--mode="):
+            return _normalize_mode(tok.split("=", 1)[1]), open_wizard
+    if "--brain" in args or "--brain-server" in args:
+        return "brain", open_wizard
+    if "--client" in args or "--connect-qt" in args:
+        return "client", open_wizard
+    if "--split" in args or "--split-qt" in args:
+        return "split_local", open_wizard
+    if "--local" in args:
+        return "local", open_wizard
+
+    exe_name = Path(executable or sys.executable).stem.lower()
+    if getattr(sys, "frozen", False) or executable is not None:
+        if "setup" in exe_name or "config" in exe_name:
+            return load_launch_config(root)["mode"], True
+        if "brain" in exe_name:
+            return "brain", open_wizard
+        if "client" in exe_name:
+            return "client", open_wizard
+
+    cfg = load_launch_config(root)
+    return cfg["mode"], open_wizard
+
+
+def _supervisor_script(root: Path | None = None) -> Path | None:
+    base = root or ROOT
+    for rel in (
+        Path("deploy") / "split" / "client_supervisor.py",
+        Path("deploy") / "m720q" / "client_supervisor.py",
+    ):
+        cand = base / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _build_mode_args(mode: str, cfg: dict[str, Any], root: Path | None = None) -> tuple[list[str], dict[str, str]]:
+    """Build boot/supervisor script arguments and extra environment variables for the launch mode."""
+    base = root or ROOT
+    entry = base / "boot.py"
+    extra_env: dict[str, str] = {}
+
+    if mode == "split_local":
+        extra_env["GUI_BACKEND"] = "qt"
+        extra_env["SUZU_AUTOSTART_LIVE2D"] = "1"
+        return [str(entry), "--split-qt"], extra_env
+
+    if mode == "brain":
+        extra_env["GUI_BACKEND"] = "headless"
+        extra_env["SUZU_AUTOSTART_LIVE2D"] = "0"
+        if cfg.get("desktop_port"):
+            extra_env.setdefault("SUZU_DESKTOP_PORT", str(int(cfg["desktop_port"])))
+        if cfg.get("key_file"):
+            extra_env.setdefault("SUZU_DESKTOP_KEY_FILE", str(cfg["key_file"]))
+        return [str(entry), "--brain-server"], extra_env
+
+    if mode == "client":
+        desktop_port = int(cfg.get("desktop_port") or 18098)
+        brain_port = int(cfg.get("brain_port") or 18098)
+        webui_port = int(cfg.get("webui_port") or 18097)
+        brain_webui_port = int(cfg.get("brain_webui_port") or 8097)
+        gui_ws_port = int(cfg.get("gui_ws_port") or 18096)
+        brain_gui_ws_port = int(cfg.get("brain_gui_ws_port") or 18096)
+        ssh_target = str(cfg.get("ssh_target") or "").strip()
+        launch_l2d = bool(cfg.get("launch_live2d", True))
+
+        extra_env["GUI_BACKEND"] = "qt"
+        extra_env["SUZU_DESKTOP_PORT"] = str(desktop_port)
+        if cfg.get("key_file"):
+            extra_env["SUZU_DESKTOP_KEY_FILE"] = str(cfg["key_file"])
+        extra_env["SUZU_REMOTE_WEBUI_URL"] = f"http://127.0.0.1:{webui_port}/webui/"
+        extra_env["SUZU_REMOTE_GUI_HTTP_URL"] = f"http://127.0.0.1:{webui_port}"
+        extra_env["SUZU_ATTACHED_LAUNCH_LIVE2D"] = "1" if launch_l2d else "0"
+
+        supervisor = _supervisor_script(base)
+        if ssh_target and supervisor is not None:
+            args = [
+                "-B",
+                str(supervisor),
+                "--target",
+                ssh_target,
+                "--forward",
+                str(desktop_port),
+                str(brain_port),
+                "--forward",
+                str(webui_port),
+                str(brain_webui_port),
+                "--forward",
+                str(gui_ws_port),
+                str(brain_gui_ws_port),
+            ]
+            if launch_l2d:
+                args.append("--with-live2d")
+            return args, extra_env
+
+        args = [str(entry), "--connect-qt"]
+        if launch_l2d:
+            args.append("--with-live2d")
+        return args, extra_env
+
+    # Default: local all-in-one
+    extra_env["GUI_BACKEND"] = "qt"
+    extra_env["SUZU_AUTOSTART_LIVE2D"] = "1"
+    return [str(entry)], extra_env
 
 
 def _prune_launcher_log() -> None:
@@ -121,9 +350,10 @@ def _external_process_dll_search():
             _log(f"could not restore frozen DLL directory: {exc}")
 
 
-def _candidate_commands() -> list[list[str]]:
+def _candidate_commands(script_args: list[str] | None = None) -> list[list[str]]:
     commands: list[list[str]] = []
     seen: set[str] = set()
+    tail = list(script_args) if script_args is not None else [str(APP_ENTRY)]
 
     def add(cmd: list[str]) -> None:
         key = os.path.normcase(" ".join(cmd))
@@ -134,11 +364,11 @@ def _candidate_commands() -> list[list[str]]:
 
     def add_python(python_exe: str) -> None:
         exe = Path(python_exe)
-        add([background_python(str(exe)), str(APP_ENTRY)])
+        add([background_python(str(exe)), *tail])
         if os.name == "nt":
             pythonw = exe.with_name("pythonw.exe")
             if pythonw.is_file():
-                add([str(pythonw), str(APP_ENTRY)])
+                add([str(pythonw), *tail])
 
     ready = setup_env.ready_python(ROOT)
     if ready:
@@ -166,7 +396,7 @@ def _candidate_commands() -> list[list[str]]:
     else:
         conda_exe = shutil.which("conda")
         if conda_exe:
-            add([conda_exe, "run", "-n", CONDA_ENV, "python", str(APP_ENTRY)])
+            add([conda_exe, "run", "-n", CONDA_ENV, "python", *tail])
 
     py_exe = shutil.which("python") or shutil.which("pythonw")
     if py_exe:
@@ -186,12 +416,13 @@ def _show_error(message: str) -> None:
             pass
 
 
-def _start_process() -> tuple[subprocess.Popen | None, str]:
+def _start_process(mode: str = "local", cfg: dict[str, Any] | None = None) -> tuple[subprocess.Popen | None, str]:
+    launch_cfg = cfg if cfg is not None else load_launch_config(ROOT)
+    script_args, mode_env = _build_mode_args(mode, launch_cfg, ROOT)
     env = os.environ.copy()
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
-    env["GUI_BACKEND"] = "qt"
-    env["SUZU_AUTOSTART_LIVE2D"] = "1"
+    env.update(mode_env)
 
     for sub in ("runtime", "python_env", "python"):
         p = ROOT / sub
@@ -210,11 +441,12 @@ def _start_process() -> tuple[subprocess.Popen | None, str]:
             break
 
     last_error = ""
-    for cmd in _candidate_commands():
+    candidates = _candidate_commands() if mode == "local" else _candidate_commands(script_args)
+    for cmd in candidates:
         try:
             LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             log_fp = LOG_PATH.open("ab")
-            _log(f"try start: {cmd!r} cwd={ROOT}")
+            _log(f"try start ({mode}): {cmd!r} cwd={ROOT}")
             with _external_process_dll_search():
                 proc = subprocess.Popen(
                     cmd,
@@ -250,13 +482,12 @@ def _monitor_startup(proc: subprocess.Popen) -> None:
         time.sleep(0.2)
 
 
-def _is_backend_ready(root: Path | None = None) -> bool:
+def _is_backend_ready(root: Path | None = None, *, extra_urls: list[str] | None = None) -> bool:
     base_root = root or ROOT
-    urls = []
+    urls = list(extra_urls or [])
     settings_path = base_root / "data" / "runtime_settings.json"
     if settings_path.is_file():
         try:
-            import json
             data = json.loads(settings_path.read_text(encoding="utf-8"))
             host = str(data.get("gui_http_host") or "127.0.0.1")
             if host in {"0.0.0.0", "::", ""}:
@@ -281,7 +512,113 @@ def _is_backend_ready(root: Path | None = None) -> bool:
     return False
 
 
-def _run_splash(proc: subprocess.Popen) -> None:
+def _run_mode_wizard(initial_cfg: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Visual Tkinter mode picker so users can switch between single-PC and split deployment."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, ttk
+    except Exception:
+        return None
+
+    result: dict[str, Any] = {"action": "cancel", "cfg": dict(initial_cfg)}
+    win = tk.Tk()
+    win.title("Live2D-Suzu v2.0 — 启动模式设置")
+    win.resizable(False, False)
+    w, h = 500, 440
+    try:
+        x = max(0, (win.winfo_screenwidth() - w) // 2)
+        y = max(0, (win.winfo_screenheight() - h) // 2)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+    except Exception:
+        win.geometry(f"{w}x{h}")
+
+    icon = ROOT / "assets" / "icon.ico"
+    if icon.is_file():
+        try:
+            win.iconbitmap(str(icon))
+        except Exception:
+            pass
+
+    frame = ttk.Frame(win, padding=16)
+    frame.pack(fill="both", expand=True)
+
+    ttk.Label(frame, text="选择运行模式（随时可带 --configure 重新打开）", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+
+    mode_var = tk.StringVar(value=str(initial_cfg.get("mode") or "local"))
+    modes = (
+        ("local", "单机一体模式（推荐大多数人：大脑 + 客户端 + Live2D 同机）"),
+        ("split_local", "单机双进程模式（同台电脑上 Qt 与大脑分离进程，更流畅）"),
+        ("brain", "独立大脑服务器（后台无头运行，适合 24×7 小主机 / NAS）"),
+        ("client", "独立远程客户端（连接远程大脑 + 自动 SSH 隧道 + Live2D）"),
+    )
+    for key, label in modes:
+        ttk.Radiobutton(frame, text=label, value=key, variable=mode_var).pack(anchor="w", pady=2)
+
+    remote_box = ttk.LabelFrame(frame, text="跨机分离参数（仅 brain / client 模式使用）", padding=10)
+    remote_box.pack(fill="x", pady=(10, 8))
+
+    ssh_var = tk.StringVar(value=str(initial_cfg.get("ssh_target") or ""))
+    key_var = tk.StringVar(value=str(initial_cfg.get("key_file") or "data/desktop.key"))
+    port_var = tk.StringVar(value=str(initial_cfg.get("desktop_port") or 18098))
+    webui_var = tk.StringVar(value=str(initial_cfg.get("webui_port") or 18097))
+    l2d_var = tk.BooleanVar(value=bool(initial_cfg.get("launch_live2d", True)))
+
+    def _row(parent, label_text, var, browse=False):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=3)
+        ttk.Label(row, text=label_text, width=16).pack(side="left")
+        ttk.Entry(row, textvariable=var).pack(side="left", fill="x", expand=True)
+        if browse:
+            def _pick():
+                picked = filedialog.askopenfilename(title="选择配对密钥 desktop.key")
+                if picked:
+                    var.set(picked)
+            ttk.Button(row, text="浏览…", width=7, command=_pick).pack(side="left", padx=(6, 0))
+
+    _row(remote_box, "SSH 主机别名：", ssh_var)
+    _row(remote_box, "配对密钥路径：", key_var, browse=True)
+    _row(remote_box, "桌面通道端口：", port_var)
+    _row(remote_box, "远程 WebUI 端口：", webui_var)
+    ttk.Checkbutton(remote_box, text="客户端启动时自动拉起本机 Live2D 桌宠", variable=l2d_var).pack(anchor="w", pady=(4, 0))
+
+    def _collect() -> dict[str, Any]:
+        updated = dict(initial_cfg)
+        updated["mode"] = _normalize_mode(mode_var.get())
+        updated["ssh_target"] = ssh_var.get().strip()
+        updated["key_file"] = key_var.get().strip() or "data/desktop.key"
+        if port_var.get().strip().isdigit():
+            updated["desktop_port"] = int(port_var.get().strip())
+        if webui_var.get().strip().isdigit():
+            updated["webui_port"] = int(webui_var.get().strip())
+        updated["launch_live2d"] = bool(l2d_var.get())
+        return updated
+
+    btns = ttk.Frame(frame)
+    btns.pack(fill="x", pady=(10, 0))
+
+    def _on_save_launch():
+        result["cfg"] = _collect()
+        save_launch_config(result["cfg"], ROOT)
+        result["action"] = "launch"
+        win.destroy()
+
+    def _on_save_only():
+        result["cfg"] = _collect()
+        save_launch_config(result["cfg"], ROOT)
+        result["action"] = "save"
+        win.destroy()
+
+    ttk.Button(btns, text="保存并立即启动", command=_on_save_launch).pack(side="right", padx=(6, 0))
+    ttk.Button(btns, text="仅保存配置", command=_on_save_only).pack(side="right", padx=(6, 0))
+    ttk.Button(btns, text="取消", command=win.destroy).pack(side="right")
+
+    win.mainloop()
+    if result["action"] == "cancel":
+        return None
+    return result["action"], result["cfg"]
+
+
+def _run_splash(proc: subprocess.Popen, *, mode: str = "local", cfg: dict[str, Any] | None = None) -> None:
     _log("entering _run_splash")
     try:
         import tkinter as tk
@@ -300,7 +637,17 @@ def _run_splash(proc: subprocess.Popen) -> None:
         _monitor_startup(proc)
         return
 
-    app_title = "Live2D-Suzu"
+    mode_titles = {
+        "local": "Live2D-Suzu",
+        "split_local": "Live2D-Suzu（双进程）",
+        "brain": "Live2D-Suzu 独立大脑",
+        "client": "Live2D-Suzu 远程客户端",
+    }
+    app_title = mode_titles.get(mode, "Live2D-Suzu")
+    extra_urls: list[str] = []
+    if mode == "client":
+        webui_port = int((cfg or {}).get("webui_port") or 18097)
+        extra_urls.append(f"http://127.0.0.1:{webui_port}/gui/health")
     root.title(app_title)
     root.resizable(False, False)
     width, height = 380, 130
@@ -356,8 +703,17 @@ def _run_splash(proc: subprocess.Popen) -> None:
             )
             return
         # 后端健康检查就绪且展示满至少 1.0 秒，平滑过渡并立即关闭
-        if elapsed >= 1.0 and _is_backend_ready():
+        ready_now = (
+            _is_backend_ready(extra_urls=extra_urls)
+            if extra_urls
+            else _is_backend_ready()
+        )
+        if elapsed >= 1.0 and ready_now:
             _log(f"backend ready after {elapsed:.2f}s, closing splash")
+            root.destroy()
+            return
+        if mode == "client" and elapsed >= 5.0:
+            _log(f"client splash handoff after {elapsed:.2f}s")
             root.destroy()
             return
         if elapsed >= 8.0:
@@ -444,7 +800,7 @@ def _ensure_runtime() -> bool:
     return setup_env.ensure_environment(ROOT)
 
 
-def _is_core_already_running() -> bool:
+def _is_mutex_held(role: str) -> bool:
     if os.name != "nt":
         return False
     try:
@@ -452,7 +808,7 @@ def _is_core_already_running() -> bool:
         import hashlib
         normalized_root = str(ROOT.resolve()).lower()
         digest = hashlib.sha1(normalized_root.encode("utf-8")).hexdigest()
-        lock_name = f"Local\\Live2D_Suzu_core_{digest}"
+        lock_name = f"Local\\Live2D_Suzu_{role}_{digest}"
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
         kernel32.CreateMutexW.restype = ctypes.c_void_p
@@ -472,6 +828,10 @@ def _is_core_already_running() -> bool:
         return False
 
 
+def _is_core_already_running() -> bool:
+    return _is_mutex_held("core")
+
+
 def main() -> int:
     os.chdir(ROOT)
     _log(f"launcher main() started. frozen={getattr(sys, 'frozen', False)} exe={sys.executable}")
@@ -481,34 +841,54 @@ def main() -> int:
         _show_error(msg)
         return 1
 
-    if _is_core_already_running():
-        _log("an instance of Live2D-Suzu is already running, exiting duplicate launcher")
-        _show_error("Live2D-Suzu 已经在运行中。\n\n如需重新启动，请先在任务栏右下角托盘区或任务管理器中关闭正在运行的程序。")
+    mode, open_wizard = resolve_launch_mode(root=ROOT)
+    cfg = load_launch_config(ROOT)
+    cfg["mode"] = mode
+
+    if open_wizard:
+        outcome = _run_mode_wizard(cfg)
+        if outcome is None:
+            return 0
+        action, cfg = outcome
+        mode = cfg["mode"]
+        if action != "launch":
+            return 0
+
+    already_running = (
+        _is_mutex_held("split_qt") if mode == "client" else _is_core_already_running()
+    )
+    if already_running:
+        _log(f"an instance ({mode}) of Live2D-Suzu is already running, exiting duplicate launcher")
+        _show_error("Live2D-Suzu 已经在运行中。\n\n如需重新启动，请先在任务栏右下角托盘区点击「重启」或「退出」。")
         return 0
 
     if not _ensure_runtime():
         msg = (
             "运行环境未就绪，无法启动。\n\n"
-            "请双击「安装环境.bat」，或先安装 Python 3.10+ 并勾选 Add python.exe to PATH。\n\n"
+            "请先安装 Python 3.10+ 并安装依赖（单机：pip install -r requirements.txt；"
+            "大脑：requirements-brain.txt；客户端：requirements-client.txt）。\n\n"
             f"安装日志：{setup_env.log_path(ROOT)}"
         )
         _log(msg)
         _show_error(msg)
         return 1
 
-    proc, error = _start_process()
+    if mode == "local":
+        proc, error = _start_process()
+    else:
+        proc, error = _start_process(mode=mode, cfg=cfg)
     if proc is None:
         _show_error(
-            f"无法启动 Ren-bot。\n\n{error}\n\n"
-            f"可双击「安装环境.bat」修复依赖。\n"
+            f"无法启动 Ren-bot ({mode})。\n\n{error}\n\n"
+            f"启动日志：{LOG_PATH}\n"
             f"安装日志：{setup_env.log_path(ROOT)}"
         )
         return 1
 
-    if "--headless" in sys.argv:
+    if "--headless" in sys.argv or mode == "brain":
         _monitor_startup(proc)
     else:
-        _run_splash(proc)
+        _run_splash(proc, mode=mode, cfg=cfg)
     return 0
 
 

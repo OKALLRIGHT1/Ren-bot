@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import os
+from pathlib import Path
 
 from PySide6 import QtWidgets
 
@@ -41,17 +40,33 @@ def reload_model_catalog() -> None:
         pass
 
 
-def save_model_catalog(parent=None) -> bool:
+def desktop_writer(parent):
+    if parent is None:
+        return None
+    host = getattr(parent.window(), "main_app", None)
+    return getattr(host, "save_catalog", None)
+
+
+def save_model_catalog(parent=None, *, rename=None) -> bool:
     models, router, providers, path = _catalog_refs()
     data = {"models": models, "router": router, "providers": providers}
+    writer = desktop_writer(parent)
     try:
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
+        if writer is None:
+            from services.gui_api.models_service import write_catalog_file
+
+            if not write_catalog_file(Path(path), data):
+                raise OSError("无法写入模型配置。")
+        else:
+            import config
+            result = writer(data, config.CUSTOM_MODELS_VERSION, rename)
+            if not result.get("ok"):
+                raise RuntimeError(result["error"])
+            reload_model_catalog()
         return True
     except Exception as exc:
+        if writer is not None:
+            reload_model_catalog()
         if parent is not None:
             QtWidgets.QMessageBox.critical(parent, "保存失败", str(exc))
         return False

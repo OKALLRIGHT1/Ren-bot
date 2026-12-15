@@ -2,11 +2,11 @@
   <img src="assets/avatar.png" width="128" alt="Live2D-Suzu">
 </p>
 
-<h1 align="center">Live2D-Suzu (Ren-bot)</h1>
+<h1 align="center">Live2D-Suzu (Ren-bot) v2.0</h1>
 
 <p align="center">
-  <strong>本地运行的全功能 AI 桌面角色伴侣与个人智能助理。</strong><br>
-  不仅是一个对话窗口，而是一个能长期陪伴、具有持久记忆、感知屏幕工作、调用外部工具，并通过 Live2D、拟真语音与动作生动表现的桌面系统级助手。
+  <strong>支持「单机一体」与「跨机大脑 / 桌面客户端分离」的本地 AI 桌面伴侣与个人智能助理</strong><br>
+  持久记忆 · 多模态感知 · Live2D 拟真桌宠 · QQ/NapCat 7×24h 陪伴 · Companion Web 控制台 · 跨机设备路由
 </p>
 
 <p align="center">
@@ -15,365 +15,172 @@
 
 ---
 
-## 🌟 核心特性
+## ✨ v2.0 全新亮点
 
-- **🎭 Live2D 拟真桌面角色**：支持多套服装与模型无缝切换、多动作随机情绪表达、实时语音口型同步（Lip-sync）、气泡交互以及空闲动作随机切换。
-- **🎨 现代 macOS 风格设置中心**：内置多套高质感主题（Frost 雾白玻璃、Indigo 靛蓝、Sakura 樱花、Emerald 极光、Cyberpunk 赛博朋克等），提供完整的圆角卡片分层设计与原生级视觉体验。
-- **🧠 统一模型目录与任务路由（Task Router）**：
-  - 支持多提供商集中管理（OpenAI、DeepSeek、Gemini、Claude、Ollama 等接口统一配置，一键测试连通性）；
-  - 支持用途标签（闲聊、推理/工具、摘要压缩、画图、图生图、翻译、视觉理解、向量）；
-  - 针对每个任务链路独立配置模型链与故障转移（主备无缝回退）。
-- **🐧 QQ / NapCat 智能机器人接入**：
-  - 支持通过 OneBot / NapCat 协议接入 QQ 私聊与群聊；
-  - 自动支持反向 WebSocket 与 HTTP Webhook 双入站模式；
-  - 严格的主人身份识别、黑白名单控制、图片多模态视觉理解、概率语音回复，且 QQ 对话来源与本地桌面动作智能解耦；
-  - 私聊回发会先已读、显示「正在输入」，再按字数短等一会儿，看起来更像真人在打字。
-- **🔌 MCP（Model Context Protocol）扩展支持**：
-  - 支持添加本地进程（`stdio`）与远程服务（`streamable_http`）的标准 MCP 工具服务器；
-  - 动态建立会话，连接稳定可靠，零僵尸进程泄漏。
-- **⏰ 桌面感知与久坐防沉迷**：
-  - 实时采集桌面活动状态并在桌面端精准展示「工作时长」；
-  - 智能久坐休息提醒：达到设定时间后自动弹出关怀窗口，支持角色定制化话术与专属表情包联动。
-- **📚 长期记忆与本地知识库**：
-  - SQLite 作为唯一事实源，支持向量语义检索、人物动态画像建模与每日自动生成日记；
-  - 本地知识库支持将各类文档一键解析并构建语义索引库，闲聊与专业问答按需召回。
-- **🛠️ 丰富的可扩展插件体系**：
-  - 随主程序内置核心 5 大插件：联网搜索、网页抓取总结、记忆工具、屏幕视觉分析、专属表情包；
-  - 支持通过外部插件市场扩展更多功能。
-- **🛡️ 严格的本地接口安全机制**：
-  - 本地 GUI HTTP 与 WebSocket 接口强制校验 `X-GUI-Token`，杜绝任何未经授权的本机脚本或恶意网页探测，保障本地日记与命令执行安全。
-- **🚀 极速平滑无感启动**：
-  - 内置防闪烁启动器，启动时无黑框控制台闪烁，配备精致的居中置顶进度条小窗，就绪后平滑淡出。
+- **🔀 一套仓库，两种形态自由切换（单机开箱 / 跨机分离）**
+  - **单机一体（默认）**：大脑、Qt 托盘遥控窗、Web 控制台、Live2D 桌宠全在一台电脑运行，下载后双击 **`Live2D-Suzu.exe`** 即可使用；也支持 `--split-qt` 单机双进程防 UI 卡顿。
+  - **跨机分离（7×24h 推荐）**：将 **AI 大脑**（记忆库、QQ 机器人、定时心跳、Web 控制台）部署在低功耗小主机 / NAS / 服务器上，主力电脑仅运行轻量 **桌面客户端 + Live2D 桌宠**；主电脑关机时大脑自动进入 Live2D 休眠，QQ 陪伴与日程任务照常在线。
+- **🚀 角色化 EXE 一键启动器（含图形化模式切换向导）**
+  - 同源打包出 4 个无黑框轻量单文件 EXE（不捆绑重型推理引擎）：
+    - `Live2D-Suzu.exe`：默认单机一体（或按已保存的 `launch_mode.json` 启动）
+    - `Live2D-Suzu-Brain.exe`：独立 24×7 无头大脑服务器
+    - `Live2D-Suzu-Client.exe`：独立远程桌面客户端（自动维护 SSH 加密隧道 + Qt + Live2D）
+    - `Live2D-Suzu-Setup.exe`：可视化切换单机 / 双进程 / 独立大脑 / 远程客户端配置
+- **🖥️ 跨机设备路由与本机代理**
+  - 统一配置默认目标电脑：**自动（主电脑在线优先，关机自动回退小主机）** / **仅主电脑** / **仅小主机**，支持对话或 QQ 临时指定（如“看看小主机内存”“截主电脑第 2 块屏”）。
+  - 客户端托盘提供持久化授权开关（支持硬件监控、音量/亮度/锁屏、远程主动截屏；锁屏与勿扰自动跳过）以及 **`🔄 重启客户端`**（不断开 SSH 与 Live2D）和 **`🧠 重启远程大脑`**。
+- **🌐 Companion Web 控制台 v2.0**
+  - 单进程内置静态 SPA（默认 `http://127.0.0.1:8097/webui/`），集成 5 套主题、角色手账日记本、核心记忆与向量库管理、本地知识库、QQ 网关配置、感知与跨机路由、表情包图库、5 槽位模型路由、插件市场、Token 与 KV Cache 成本观测。
+- **🧠 智能记忆 2.0 & 本地知识库**
+  - SQLite 唯一事实源 + Chroma 向量语义检索（兼容本地 Ollama `bge-m3` 等嵌入模型）+ 人物画像 + 每日自动手账日记 + 本地文档切片检索。
+- **🎭 Live2D 拟真交互 & 本地离线语音识别**
+  - 支持多角色与多套服装热切换、情绪联动动作与表情、口型同步（Lip-sync）、Edge-TTS / GPT-SoVITS 语音合成，以及客户端本地 Sherpa-ONNX 离线语音输入。
+- **🐧 QQ / NapCat 与 MCP 工具生态**
+  - 支持 OneBot / NapCat 反向 WebSocket 与 HTTP Webhook 双接入、主人权限隔离、私聊拟人化回发、多模态识图与截图回发；原生兼容 MCP（`stdio` / `streamable_http`）工具扩展。
 
 ---
 
-## ⚡ 三步极速上手指南
+## 🏗️ 架构总览（单机 vs 跨机）
 
-Ren-bot 采用前后端解耦架构，只需三步即可开启完整体验：
+```mermaid
+flowchart LR
+  subgraph Single["模式 A：单机一体（默认）"]
+    S1["Live2D-Suzu.exe"] --> S2["Brain + Qt + WebUI + Live2D (同一台电脑)"]
+  end
 
+  subgraph Split["模式 B：跨机分离（7x24h 小主机 + 主力电脑）"]
+    B["小主机 / 服务器\nLive2D-Suzu-Brain.exe\n(--brain-server)"]
+    C["主力电脑\nLive2D-Suzu-Client.exe\n(SSH 隧道 + Qt + Live2D)"]
+    QQ["QQ / NapCat 24h"] <--> B
+    B <-->|"127.0.0.1:18098 HMAC 配对\n127.0.0.1:8097 WebUI\n127.0.0.1:18096 Live2D"| C
+  end
 ```
-+-------------------------------------------------------------+
-| 1. 配置密钥 (API Key) -> 2. Live2D 桌面端 -> 3. 运行启动     |
-+-------------------------------------------------------------+
-```
 
-### 第一步：配置大模型密钥（API Key）
+### 运行模式对比
 
-程序支持任何 OpenAI 兼容格式的模型接口（如 **DeepSeek**、**OpenAI**、**SiliconFlow**、**Moonshot** 等），同时也原生支持本地 **Ollama**：
+| 运行模式 | 适用场景 | 依赖文件 | 启动 EXE | 命令行等效 |
+| :--- | :--- | :--- | :--- | :--- |
+| **单机一体（默认）** | 大多数用户，一台电脑开箱即用 | `requirements.txt` | `Live2D-Suzu.exe` | `python boot.py` |
+| **单机双进程** | 单机用户，隔离 UI 与大脑防卡顿 | `requirements.txt` | `Live2D-Suzu.exe --split` | `python boot.py --split-qt` |
+| **独立大脑服务器** | 小主机 / NAS / 云服务器 7×24h 挂机 | `requirements-brain.txt` | `Live2D-Suzu-Brain.exe` | `python boot.py --brain-server` |
+| **独立远程客户端** | 主力机 / 笔记本连远程大脑与桌宠 | `requirements-client.txt` | `Live2D-Suzu-Client.exe` | `python boot.py --connect-qt --with-live2d` |
 
-1. 复制环境配置模板生成 `.env`：
+> 随时可以运行 **`Live2D-Suzu-Setup.exe`**（或 `Live2D-Suzu.exe --configure`）打开图形化窗口，在单机与跨机模式之间自由切换。
+
+---
+
+## ⚡ 快速开始
+
+### 方式一：单机一体模式（最简单，推荐绝大多数用户）
+
+1. **准备 Python 3.10 或 3.11 并安装依赖**：
    ```bash
-   cp .env.example .env
+   python -m venv .venv
+   # Windows:
+   .venv\Scripts\python.exe -m pip install -r requirements.txt
+   # Linux / macOS:
+   # .venv/bin/python -m pip install -r requirements.txt
    ```
-2. 编辑 `.env` 文件填入您的 API 密钥与地址：
-   ```ini
-   # 推荐填写 DeepSeek 或 OpenAI 兼容格式密钥
-   OPENAI_API_KEY=sk-your-api-key-here
-   OPENAI_BASE_URL=https://api.deepseek.com/v1
-
-   # 默认对话模型
-   DEFAULT_CHAT_MODEL=deepseek-chat
+2. **配置环境变量**：
+   ```bash
+   copy .env.example .env
    ```
-> **提示**：若首次启动尚未配置密钥，程序不会闪退，托盘与设置中心支持直接在图形界面中可视化填入密钥并一键测速。
+   编辑 `.env` 填入至少一个 OpenAI 兼容模型密钥（如 DeepSeek / OpenAI / Gemini / Ollama）；也可留空，首次启动后直接在图形化设置中心 / Web 控制台填写并一键测速。
+3. **（可选）放置 Live2D 桌面渲染器**：
+   将 `live2d-enhanced.exe` 放在项目根目录（或 `frontend/` 目录，或在 `.env` 中设置 `SUZU_LIVE2D_EXE`）。未放置时程序照常运行聊天、WebUI 与 QQ 机器人。
+4. **启动程序**：
+   - **Windows EXE 启动（推荐）**：直接双击 **`Live2D-Suzu.exe`**（首次从源码编译见下方「编译 EXE 启动器」）
+   - **命令行启动**：
+     ```bash
+     .venv\Scripts\python.exe boot.py
+     ```
+5. 启动后，通过任务栏托盘菜单或浏览器访问 `http://127.0.0.1:8097/webui/` 打开 Web 控制台。
 
-### 第二步：获取 Live2D 桌面角色渲染器（可选）
+---
 
-- **桌面完整版**：桌面上活动的萌系看板娘由独立的高性能渲染器驱动（`live2d-enhanced.exe`）。
-- **放置方式**：下载或构建渲染器后，将其命名为 `live2d-enhanced.exe` 直接放置于本程序根目录，或在环境变量中设置 `SUZU_LIVE2D_EXE` 指向该文件。
-- **无渲染器模式**：若未放置渲染器或处于 Linux 无桌面环境，程序会自动切换至**后台守护模式**，QQ 机器人接入、网页接口、记忆库等所有后台能力均 100% 正常运行。
+### 方式二：跨机分离部署（小主机 24×7 大脑 + 主力电脑桌面客户端）
 
-### 第三步：一键启动
+1. **大脑端（小主机 / NAS / 服务器）**：
+   - 安装精简后端依赖（无需 PySide6）：`pip install -r requirements-brain.txt`
+   - 复制配置模板：`copy deploy\split\brain.env.example .env`
+   - 生成唯一配对密钥：`python boot.py --init-desktop-key`（生成 `data/desktop.key`，请勿泄露）
+   - 双击 **`Live2D-Suzu-Brain.exe`** 启动独立大脑。
+2. **客户端（主力电脑）**：
+   - 安装轻量客户端依赖（无需 ChromaDB / Playwright）：`pip install -r requirements-client.txt`
+   - 将大脑生成的 `data/desktop.key` 安全复制到主力电脑的 `data/desktop.key`
+   - 配置到大脑主机的 SSH 免密登录（`~/.ssh/config`）
+   - 运行 **`Live2D-Suzu-Setup.exe`** 选择「独立远程客户端」并填入 SSH 别名，之后每次双击 **`Live2D-Suzu-Client.exe`** 即可自动拉起加密隧道、Qt 遥控窗与 Live2D 桌宠。
 
-- **Windows 推荐**：双击根目录下的 **`启动.bat`**（或无黑框静默运行 **`启动-无窗口.vbs`**）。
-- **Linux / macOS**：
+完整跨机步骤、端口说明与排障指南详见 [deploy/split/README.md](deploy/split/README.md)。
+
+---
+
+### 方式三：自行编译 Windows EXE 启动器
+
+项目内置了轻量 PyInstaller 打包脚本，只需在装有 `pyinstaller` 的环境中执行一次即可生成全部 4 个 EXE：
+
+```powershell
+.\build_launchers.ps1 -Python python -CopyToRoot
+```
+
+生成结果位于 `dist/launchers/`（加 `-CopyToRoot` 会同时复制到仓库根目录）：
+- `Live2D-Suzu.exe`
+- `Live2D-Suzu-Brain.exe`
+- `Live2D-Suzu-Client.exe`
+- `Live2D-Suzu-Setup.exe`
+
+---
+
+## 🛠️ Web 前端构建与开发测试
+
+- **重新构建 Web 控制台前端**：
   ```bash
-  # 1. 初始化环境与依赖
-  chmod +x setup_env.sh run.sh
-  ./setup_env.sh
-
-  # 2. 启动服务 (无图形界面自动以 headless 运行)
-  ./run.sh
+  cd webui
+  npm install
+  npm run build
+  ```
+  构建产物输出至 `webui/dist`，由后端自动托管，刷新 `/webui/` 即可生效。
+- **运行核心单元测试**：
+  ```bash
+  pytest tests/test_launcher.py tests/test_device_routing.py tests/test_desktop_capture.py tests/test_attached_qt.py
   ```
 
 ---
 
-## 🌐 Web 控制台（Companion Control Center）
+## 🛡️ 安全与隐私设计
 
-启动后可从 Qt 托盘/设置的「Web 控制台」进入（默认 `http://127.0.0.1:8097/webui/`），由主程序单进程托管 `webui/dist` 构建产物，无需单独起第二个服务：
-
-- **5 套主题与角色徽章**：内置 **晴空水波（高松灯清新浅色默认）**、樱雾浅昼、午夜极光、暗夜玫瑰、赛博翠影 5 套主题，自动读取当前角色/服装配置的圆形徽章并联动纸质手账书桌；
-- **陪伴与手账**：包含「角色日记本（物理纸质手账）」、「陪伴首页（实时心情、今日小日常与快捷控制）」、「主动陪伴与心跳（自动同步 QQ 网关唯一 Master QQ 与夜间勿扰）」；
-- **信息查询中心**：独立侧栏页面，支持配置默认天气城市（同步驱动角色每日小日常天气）与各信息源 Token，一键查询实况/7日天气、今日新番、节假日、参考汇率、早报/科技资讯/B 站热搜、一言与农历，并支持自定义接口与文档草稿解析；
-- **系统与观测**：集成模型与 5 槽位路由、插件管理、角色与外部托管服务（Ollama / GPT-SoVITS / NapCat）、Token 用量与 KV Cache 成本统计、请求流/后端日志与远程令牌鉴权；
-- **可选扩展入口**：多游戏抽卡分析中心等可选能力随外部插件安装与启停自动显示。
-
-首次部署或更新前端源码后，在 `webui` 目录执行 `npm install` 和 `npm run build`，然后刷新 `/webui/` 即可。
-
-默认聊天流程、工具调用、智能记忆 2.0 与自主心跳详见 [V2 系统总览](docs/architecture/V2_SYSTEM_OVERVIEW_AND_RESUME.md)。
-
-## 💻 平台与运行模式支持矩阵
-
-| 运行特性 | Windows 桌面完整模式 | Linux / macOS 无头服务器模式 |
-| :--- | :--- | :--- |
-| **Live2D 角色交互与口型** | ✅ 完美支持（需渲染器） | ⚠️ 自动跳过渲染，转为后台引擎 |
-| **QQ / NapCat 机器人接入** | ✅ 支持群聊/私聊/多模态 | ✅ 完美支持，适合云服务器 7×24h 挂机 |
-| **系统托盘与设置中心** | ✅ PySide6 现代设置面板 | ⚠️ 建议通过 API 或配置文件管理 |
-| **麦克风语音监听 (ASR)** | ✅ 支持本地实时语音唤醒 | ✅ 需安装 `libportaudio2`；缺省优雅降级为纯文本 |
-| **长期记忆与知识库检索** | ✅ SQLite 向量索引 | ✅ SQLite 向量索引 |
-| **MCP 外部工具扩展协议** | ✅ stdio / http 模式 | ✅ stdio / http 模式 |
+- **默认仅监听回环地址 (`127.0.0.1`)**：桌面协议、WebUI 与 Live2D 通道默认不暴露局域网/公网明文端口；跨机通信通过 SSH 隧道 + HMAC-SHA256 双向认证保护。
+- **API 与插件密钥保护**：支持 Windows DPAPI 加密存储与本地登录会话保护，`.gitignore` 默认隔离 `.env`、`*.key`、`data/`、`memory/` 与个人部署配置。
+- **客户端隐私兜底**：远程主动截屏与视觉查岗均支持本机一键关闭，并在系统锁屏、非交互桌面、勿扰模式（DND）或敏感窗口时自动跳过，且截图不写入聊天回放日志。
 
 ---
 
-## ⚙️ 环境安装与配置指南
-
-### 1. 自动配置脚本（推荐）
-
-#### Windows 用户
-双击运行仓库根目录下的：
-```bat
-安装环境.bat
-```
-脚本会自动检查 Python 版本（要求 Python 3.10 或 3.11），自动拉取并安装 `requirements.txt` 中所需依赖。
-
-#### Linux / macOS 用户
-在终端执行：
-```bash
-./setup_env.sh
-```
-> **语音依赖说明**：若需在 Linux 上使用本机麦克风语音识别，请安装系统音频库：
-> - Ubuntu/Debian: `sudo apt install -y libportaudio2`
-> - Arch Linux: `sudo pacman -S portaudio`
-> - macOS: `brew install portaudio`
-> 若仅作为 QQ 机器人或纯打字助手使用，无需安装上述库，系统会自动优雅禁用本地音频捕获。
-
-### 2. 手动创建环境（推荐 Conda / Python 3.10 或 3.11）
-
-```bash
-# 1. 创建隔离环境 (强烈推荐 Python 3.10 或 3.11，拥有最完善的二进制 Wheel 预编译包)
-conda create -n live2d-llm python=3.10 -y
-conda activate live2d-llm
-
-# 2. 安装项目依赖
-pip install -r requirements.txt
-```
-
----
-
-## 🧪 运行测试
-
-使用 Python 3.10 或 3.11，在仓库根目录执行：
-
-```bash
-python -m venv .venv
-# Windows PowerShell：.\.venv\Scripts\Activate.ps1
-# Linux / macOS：source .venv/bin/activate
-python -m pip install -r requirements.txt -r requirements-test.txt
-python -m pytest -q -rs
-```
-
-无显示环境运行 Qt 测试时，请设置 `QT_QPA_PLATFORM=offscreen`。
-`requirements-test.txt` 固定测试工具版本；运行时依赖仍遵循 `requirements.txt`。
-
-公开仓库只包含五个核心插件。依赖其他插件的测试会在对应插件目录缺失时显示
-`Optional plugins not installed` 并跳过；安装相应插件后自动参与测试。
-已存在但损坏的插件不会被静默跳过，核心插件缺失也不会按可选插件处理。
-混合测试文件只跳过依赖扩展插件的用例。
-
-公开插件的手写 README 始终接受检查。只有本地文档生成器的单元测试会在
-`dev_scripts/gen_plugin_readme.py` 缺失时跳过；如果新增自动生成的 README，
-则必须一并提供生成器，才能通过文档一致性检查。
-
-状态保存与配置回归可单独执行：
-
-```bash
-python -m pytest -q -rs tests/test_json_state_store.py tests/test_optional_plugins.py tests/test_plugin_readme_generated.py tests/test_natural_chat_pipeline.py
-```
-
-## 🖥️ 设置中心使用详解
-
-点击桌面角色右键菜单、悬浮球或任务栏托盘图标，选择 **「偏好设置」**，即可进入图形化设置中心。
-
-### 1. 界面主题与显示
-- **多套视觉主题**：可随时切换 macOS 风格的「Frost (雾白玻璃)」、「Indigo (靛蓝)」、「Sakura (樱花)」、「Cyberpunk (赛博朋克)」等；
-- **全窗口原生渲染优化**：所有二级弹窗及消息通知框均已配置实心不透明背景，彻底解决 Windows DWM 窗口透明度可能导致的黑底问题；
-- **毛玻璃与壁纸**：支持自定义设置窗口与主控制面板的透明度及自定义背景壁纸。
-
-### 2. 聊天模型与提供商管理（LLM）
-- **+ 新增提供商**：统一录入供应商的 Base URL 与 API Key（例如 DeepSeek、OpenAI、SiliconFlow、Ollama 等），模型无需重复填写密钥；
-- **添加 / 编辑模型**：
-  - **模型用途标签**：可针对模型自由勾选「闲聊」、「推理/工具」、「总结」、「联网搜索」、「视觉理解」、「画图」、「翻译」或「向量」；
-  - **连通性探测**：弹窗右下角提供「测试连接」按钮，可一键实时测探端点延迟、HTTP 状态码及上游响应。
-- **智能任务路由（Task Router）**：
-  - 可对闲聊主回复、工具规划、语言翻译、回复润色、屏幕分类、图像生成等不同任务分别设置模型调用链；
-  - 当首选模型响应超时或失败时，系统自动无缝顺延降级至备选模型。
-
-### 3. 外部服务自启托管（External Services）
-设置中心支持集中管理并监控本机运行的三大常用配套服务：
-- **Ollama**：用于本地大语言模型与 BGE-M3 本地向量嵌入服务；
-- **GPT-SoVITS**：用于本地拟真高音质角色语音合成 API；
-- **NapCat**：用于 QQ 机器人快速接入的无头客户端。
-> 支持配置服务启动路径、健康检查 URL、启动等待时间，并可设定「随本程序自启」以及「退出时自动停止进程」。
-
-### 4. 桌面感知与久坐关怀
-- **工作时长统计**：桌面端实时采集键鼠与窗口活动，状态条显示「工作了多久」；
-- **久坐弹窗提醒**：支持自定义连续工作提醒阈值（默认 60 分钟）、休息冷却时间以及自动关闭倒计时；
-- **个性化表现**：支持联动 Live2D 专属提醒动作、角色语音关怀以及自定义久坐表情包图片。
-
----
-
-## 🐧 QQ / NapCat 接入全流程
-
-通过接入 NapCat，您可以让角色变身为 24 小时在线的 QQ 个人助理。
-
-### 1. 网络连接配置
-在设置中心 **「MCP / QQ」** 分页中配置：
-- **Webhook Host**：`127.0.0.1`
-- **Webhook Port**：`8095`（本程序开放给 NapCat 的监听端口）
-- **Webhook Path**：`/chat/napcat`
-- **NapCat API Base**：`http://127.0.0.1:3000`（NapCat 本地 HTTP API 端口）
-
-> **网络入站**：本程序在同一端口（`8095`）下**同时支持** HTTP Webhook 上报与反向 WebSocket 连接，无需额外开启新端口。
-
-### 2. NapCat 端配置步骤
-1. 打开 NapCat 的 Web 管理面板（通常为 `http://127.0.0.1:6099/webui/`）；
-2. 进入「网络配置」，新增一条 **HTTP 上报**：
-   - URL 填写：`http://127.0.0.1:8095/chat/napcat`
-   - 上报格式选择：`JSON`
-3. 或新增一条 **反向 WebSocket**：
-   - 地址填写：`ws://127.0.0.1:8095/chat/napcat`
-4. 保存配置后重载，即可完成通道双向打通。
-
-### 3. 安全策略与交互原则
-- **副号原则**：强烈建议使用专用小号登录 NapCat，避免主号风险；
-- **权限隔离**：支持配置「主人 QQ 号」。文件发送、屏幕截图、系统命令控制等敏感高权限插件仅对主人开放；
-- **群聊免打扰**：群聊建议开启「群聊仅响应 @我」并启用群白名单；
-- **动静解耦**：QQ 来源的消息**默认不会驱动**本地屏幕上的 Live2D 做动作或发出本地语音朗读，确保在外面用手机聊 QQ 时不会打扰电脑前的环境；
-- **私聊拟人**：回发前会先已读、显示「正在输入」，再按字数短等一会儿。群聊不走这套。关掉用环境变量 `NAPCAT_HUMANIZE_ENABLED=0`。
-
----
-
-## 🔌 MCP（Model Context Protocol）扩展
-
-可以在设置里接入 MCP 服务器。外部工具由「MCP 工具桥」插件调用，不会自动变成每一轮聊天里的独立函数。
-
-### 1. 支持的服务类型
-- **本地 stdio 模式**：通过子进程拉起本地命令行工具（如 Node.js / Python 脚本）；
-- **远程 streamable_http 模式**：通过 HTTP/SSE 协议连接远程或内网 MCP 伺服进程。
-
-### 2. 配置方式
-在设置中心 **「MCP / QQ」** 中点击「新增 MCP 服务器」：
-- **名称**：自定义工具集标识（如 `filesystem-tools`）；
-- **传输模式**：选择 `本地进程 (stdio)` 或 `远程 HTTP`；
-- **命令行 / URL**：填入可执行命令或服务端网络地址；
-- **环境变量**：支持为 MCP 进程注入专有环境变量（如 `GITHUB_TOKEN=ghp_xxx`）。
-
----
-
-## 🎭 角色换装与动作管理
-
-进入设置中心 **「角色管理」**，可进行可视化的人设与交互动作配置：
-
-- **动作优先级机制**：
-  $$\text{服装映射} > \text{角色默认映射} > \text{模型自动推导} > \text{全局默认映射}$$
-- **多动作随机播放**：同一个情绪（如 `happy`、`shy`、`angry`）可勾选多个模型自带动作，角色触发该情绪时会自动随机抽取其中一个播放，大幅提高生动度；
-- **口型同步（Lip-sync）**：无论是使用 Edge TTS 还是本地 GPT-SoVITS 语音，均能将音频振幅实时转换为 Live2D 参数映射，呈现精准口型；
-- **多角色支持**：支持配置多个独立角色，并在右键菜单中一键切换。
-
----
-
-## 🧠 记忆系统与知识库
-
-### 1. 三层长期记忆设计
-- **核心事实源**：所有聊天历史、事实画像与重要事件均结构化存储在 `memory/memory.sqlite` 中；
-- **语义向量检索**：支持对接本地 Ollama（如 `bge-m3`）或在线嵌入模型。检索时按当前对话主题精准提取最相关的历史记忆片段，避免长文本上下文被无关历史污染；
-- **自动日记总结**：每天定时触发日记归纳流程，将当天的活动和交流要点压缩并沉淀至长期记忆库。
-
-### 2. 本地知识库操作
-- 支持导入外部设定文本、专有名词库、业务资料（`.txt`、`.md`、`.pdf` 等）；
-- 在知识库管理页中点击「重建索引库」与「一键学习」，即可建立本地向量切片；
-- 闲聊时系统保持自然对话，仅在检测到与专业知识相关的明确提问时才检索并注入知识片段。
-
----
-
-## 🧩 插件系统与副脑委托
-
-### 1. 核心插件矩阵
-随主程序发布的五大核心插件：
-1. **`search`（联网搜索）**：支持主流搜索引擎检索，提供实时网络信息补充；
-2. **`web_reader`（网页内容深度阅读）**：自动抓取指定 URL 页面并由模型提取正文摘要；
-3. **`memory_tools`（主动记忆控制）**：模型可主动记录重要日程、用户偏好或更新长期记忆；
-4. **`vision`（屏幕与摄像头感知）**：支持分析当前桌面活动或回传指定屏幕截图至 QQ；
-5. **`meme_pack`（表情包系统）**：根据语境挑选适配的生动表情互动。
-
-可选插件与社区扩展可在独立仓库查看：
-**https://github.com/OKALLRIGHT1/Ren-bot-plugin**
-
-其中 `code_agent` 支持 Codex / DeepSeek Harness 后台委派、查看进度、取消和按原会话继续，
-结果返回发起会话。主人的 QQ 私聊和桌面共用任务访问范围，群聊独立。
-任务记录存于数据目录，普通聊天不会打断后台任务；主程序退出后可显式继续已建立的外部会话。
-
-MCP 协议实现已迁入可选 `mcp_tools` 插件，主程序不再强制安装 Python `mcp`。
-旧的 `integrations.mcp` 导入路径仅作转发，需先安装该插件。
-安装后在主程序 Python 环境运行 `python -m pip install -r plugins/mcp_tools/requirements.txt`，
-再配置服务器及工具允许列表。代码代理插件不依赖 MCP。
-
-### 2. 插件运行机制
-1. **`react`（模型自主触发）**：模型根据用户意图在输出中生成 `[CMD: tool_name args]` 工具指令，由系统拦截执行；
-2. **`direct`（关键词直达）**：用户输入命中指定命令或关键词时立即执行，跳过大模型推理开销；
-3. **`observe`（被动感知）**：用于环境信息感知、画面变化监测等，不直接替代主回复内容；
-4. **`delegate`（副脑委托模式）**：适用于多步推理、工作区代码修改等复杂耗时任务。由主脑负责保持人设与自然沟通，后台副脑逐步调用工具执行。
-
----
-
-## 📂 项目结构概览
+## 📂 仓库结构
 
 ```text
-Live2D-Suzu/
-├── core/                # 应用程序生命周期、全局容器与引导初始化
-├── modules/             # 核心组件库
-│   ├── gui/             # PySide6 设置中心、窗口托盘、多套 QSS 主题与弹窗
-│   ├── live2d/          # Live2D 协议桥接、口型与动作控制器
-│   ├── memory/          # SQLite 事实库、向量检索与自动日记模块
-│   ├── screen_sensor/   # 屏幕感知、活动记录与久坐监控
-│   └── asr/             # 语音捕获、Qwen3 / Sherpa-ONNX 语音识别
-├── services/            # 对话主链路、模型调度、意图解析与回复输出
-├── integrations/        # 外部通信网关（NapCat QQ、GUI HTTP/WebSocket 接口）
-├── webui/               # Companion Control Center Web 控制台（React + TypeScript + Vite）
-├── plugins/             # 随主程序发布的核心插件；可选插件见 Ren-bot-plugin
-├── assets/              # 图标、角色头像与全局静态资源
-├── data/                # 用户配置、角色数据（characters.json）与运行状态
-├── tests/               # 自动化单元测试与集成测试用例
-├── 启动-无窗口.vbs       # 生产环境推荐：无窗口静默启动脚本
-├── 启动.bat             # 开发者推荐：带控制台实时日志输出启动脚本
-├── 安装环境.bat          # 一键自动化配置与依赖安装脚本
-├── setup_env.sh         # Linux / macOS 自动环境配置脚本
-├── run.sh               # Linux / macOS 启动脚本
-└── requirements.txt     # Python 依赖清单
+live2d-llm/
+├── boot.py                  # 主程序入口（支持单机 / --split-qt / --brain-server / --connect-qt）
+├── launcher.py              # v2.0 统一 EXE 启动器源码（角色自识别 + 图形化模式向导）
+├── build_launchers.ps1      # 一键编译 4 个 Windows EXE 启动器
+├── Live2D-Suzu.spec         # PyInstaller 打包配置
+├── requirements.txt         # 单机一体完整依赖
+├── requirements-brain.txt   # 独立大脑轻量依赖（无 GUI）
+├── requirements-client.txt  # 独立远程客户端轻量依赖（无向量库/LLM 后端）
+├── core/                    # 应用主循环、进程生命周期、单实例锁
+├── integrations/            # DesktopServer、GuiHTTP、GuiWS、QQ/NapCat 网关
+├── modules/                 # Qt 界面、Live2D 传输、视觉/ASR、记忆核心、模型目录
+├── services/                # 聊天/工具路由、跨机设备路由、主机硬件与截屏封装
+├── plugins/                 # 5 个内置核心插件（search / web_reader / memory_tools / vision / meme_pack）
+├── webui/                   # Companion Web 控制台前端（React + TypeScript + Vite）
+├── deploy/split/            # 跨机分离通用部署模板与 SSH 客户端监督器
+├── docs/architecture/       # 系统架构文档（V2_SYSTEM_OVERVIEW_AND_RESUME.md）
+└── tests/                   # 自动化单元测试套件
 ```
 
----
-
-## ❓ 常见问题排查
-
-- **Q1：双击运行后没有出现桌面角色？**
-  - Live2D 桌面角色由独立的前端渲染器驱动。若日志提示 `Live2D renderer exe not found`，请确保已将 `live2d-enhanced.exe` 放置在项目根目录（或设置 `SUZU_LIVE2D_EXE` 环境变量）。
-  - 若在无图形界面的 Linux 服务器上运行，程序会自动以纯后台/无头模式运行，无需桌面角色渲染器。
-- **Q2：麦克风语音输入无法使用或报错？**
-  - 若系统缺少音频捕获支持（例如未安装声卡驱动或缺少 PortAudio），语音模块会自动关闭以避免程序崩溃，并切换为纯文字对话模式。
-  - Linux 用户可运行 `sudo apt install libportaudio2` 安装底层音频支持。
-- **Q3：模型提示连接超时或 API 错误？**
-  - 进入「设置中心 → 聊天模型」，点击「测试连接」检查网络通畅度；
-  - 若使用中转或代理地址，请确保 Base URL 后带有 `/v1`（如 `https://api.deepseek.com/v1`）；
-  - 检查网络代理或防火墙放行策略。
-- **Q4：QQ 机器人没有收到上报消息？**
-  - 确认 NapCat 的上报地址是否准确填写为 `http://127.0.0.1:8095/chat/napcat`；
-  - 检查设置中心里的 `NAPCAT_ENABLED` 是否已开启，端口 `8095` 是否被其他程序占用。
-- **Q5：久坐提醒没有弹出？**
-  - 久坐提醒依赖桌面端活动监控，请确认设置中心中已开启「屏幕传感器」与「久坐提醒」开关；
-  - 默认冷却时间为 60 分钟，只有在持续处于活动状态且未达休息阈值时才会按计划弹出。
+更多底层架构细节请参阅 [V2 系统总览](docs/architecture/V2_SYSTEM_OVERVIEW_AND_RESUME.md)。
 
 ---
 
-## 📄 开源许可证
+## 📄 License
 
-本项目基于 [MIT License](LICENSE) 开源。
+本项目基于 [LICENSE](LICENSE) 开源许可发布。

@@ -1,0 +1,29 @@
+# Ren-bot / Live2D-Suzu v2.0 — Independent Brain Server Dependencies
+# Suitable for 24/7 headless mini-PCs, NAS, or Linux/Windows servers (no PySide6 GUI required).
+# Python 3.10 or 3.11 is recommended.
+
+# Core brain runtime
+aiohttp
+chromadb
+edge-tts
+jieba
+jinja2
+networkx
+numpy<2
+openai
+paho-mqtt
+Pillow
+psutil
+pypinyin
+python-dotenv
+requests
+websockets
+
+# Optional plugins, QQ/Web tools & local ASR
+dateparser
+ddgs
+duckduckgo-search
+mcp
+mutagen
+sherpa-onnx>=1.12.34
+zhdate

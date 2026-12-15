@@ -1805,9 +1805,10 @@ class MemoryCoreService:
             scene=scene,
             person_id=person_id,
             enabled_only=True,
-            limit=40,
+            limit=40 if use_llm else 200,
         )
         if not rows:
+            logger.debug("Expression selection candidates=0 selected=0")
             return []
         current_session = str(session_id or "").strip()
 
@@ -1819,7 +1820,11 @@ class MemoryCoreService:
                 return 1
             return 2
 
-        rows = sorted(rows, key=_session_rank)[:16]
+        rows = sorted(rows, key=_session_rank)
+        # Limit prompt size only for a model-based selector. Local ranking must
+        # also consider less-used patterns before choosing the best matches.
+        if use_llm and self.llm_call:
+            rows = rows[:16]
         query = self._clean_context_text(user_text)
         if recent_messages:
             recent = [
@@ -1858,15 +1863,17 @@ class MemoryCoreService:
                 mapping = {str(row["id"]): row for row in rows}
                 selected_rows = [mapping[item_id] for item_id in selected_ids if item_id in mapping]
         if not selected_rows and (not use_llm or not self.llm_call or llm_failed):
+            current_tokens = self._tokens(self._clean_context_text(user_text))
             query_tokens = self._tokens(query)
             scored = []
             for row in rows:
                 row_tokens = self._tokens(
                     f"{row.get('situation','')} {row.get('style','')} {' '.join(row.get('content_list') or [])}"
                 )
-                overlap = len(query_tokens & row_tokens) / max(1, len(query_tokens))
-                if overlap > 0:
-                    scored.append((overlap, row))
+                overlap = len(query_tokens & row_tokens)
+                if overlap:
+                    score = (overlap + 3 * len(current_tokens & row_tokens)) / math.sqrt(len(row_tokens))
+                    scored.append((score, row))
             scored.sort(key=lambda item: item[0], reverse=True)
             selected_rows = [row for _score, row in scored[:limit]]
         hints: list[str] = []
@@ -1877,6 +1884,8 @@ class MemoryCoreService:
                 hints.append(f"当{situation}时，可以{style}。")
             elif style:
                 hints.append(style)
+        logger.debug("Expression selection candidates=%d selected=%d hints=%d",
+                     len(rows), len(selected_rows), len(hints))
         if selected_rows and hasattr(self.store, "bump_expression_pattern_use"):
             selected_ids = [str(row["id"]) for row in selected_rows]
             self.store.bump_expression_pattern_use(selected_ids)

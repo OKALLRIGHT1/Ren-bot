@@ -33,7 +33,7 @@ CALLER_TASK_REGISTRY: dict[str, str] = {
     "sensor_vision_direct": "vision",
     "sensor_vision_describe": "vision",
     "tts_translate": "translation",
-    "daily_summary": "summary",
+    "daily_summary": "daily_summary",
     "profile_extract": "summary",
     "memory_rerank": "summary",
     "memory_selector": "gatekeeper",
@@ -52,7 +52,7 @@ CALLER_TASK_REGISTRY: dict[str, str] = {
     "agent_loop_utility": "default",
     "agent_loop_tool_step": "default",
     "sleep_time_consolidate": "summary",
-    "heartbeat_eval": "summary",
+    "heartbeat_eval": "heartbeat_eval",
     "heartbeat_speak": "default",
     "subagent_polish": "default",
 }

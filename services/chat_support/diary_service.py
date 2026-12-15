@@ -39,6 +39,7 @@ class DiaryService:
         app_getter: Optional[Callable[[], Any]] = None,
     ) -> None:
         self.brain = brain
+        self._archive_lock = asyncio.Lock()
         self.event_bus = event_bus
         self.presenter = presenter
         self.logger = logger
@@ -352,6 +353,13 @@ class DiaryService:
                 return label
         return "你"
 
+    def has_owner_activity(self, day: str) -> bool:
+        return bool(self._fetch_day_owner_chat_history(day).strip())
+
+    def has_archive(self, day: str, role: str) -> bool:
+        store = getattr(self.brain, "sqlite_store", None)
+        return bool(self._find_existing_daily_log_id(store, day, role))
+
     def _find_existing_daily_log_id(
         self, store: Any, date_str: str, active_char_id: str
     ) -> str:
@@ -363,11 +371,13 @@ class DiaryService:
                     """
                     SELECT id
                     FROM episodes
-                    WHERE tags_json LIKE ? AND tags_json LIKE ?
+                    WHERE status = 'active'
+                      AND instr(tags_json, '"daily_log"') > 0
+                      AND instr(tags_json, ?) > 0 AND instr(tags_json, ?) > 0
                     ORDER BY updated_at DESC
                     LIMIT 1
                     """,
-                    (f"%date:{date_str}%", f"%role:{active_char_id}%"),
+                    (json.dumps(f"date:{date_str}"), json.dumps(f"role:{active_char_id}", ensure_ascii=False)),
                 ).fetchone()
             if row:
                 return str(row["id"] or "").strip()
@@ -383,8 +393,21 @@ class DiaryService:
         target_date: date = None,
         output_profile: Optional[Dict[str, Any]] = None,
     ) -> str:
-        if not target_date:
-            target_date = datetime.now().date()
+        target_date = target_date or datetime.now().date()
+        character = self.get_active_character_context()
+        async with self._archive_lock:
+            if auto and self.has_archive(target_date.isoformat(), character[1] or "default_char"):
+                return ""
+            return await self._generate_diary(
+                report_data, raw_stats, auto, target_date, output_profile, character
+            )
+
+    async def _generate_diary(
+        self, report_data, raw_stats, auto, target_date, output_profile, character
+    ) -> str:
+        active_char_name, active_char_id, base_prompt = character
+        active_char_name = active_char_name or "当前角色"
+        active_char_id = active_char_id or "default_char"
 
         date_str = target_date.strftime("%Y-%m-%d")
         is_makeup = target_date < datetime.now().date()
@@ -464,9 +487,6 @@ class DiaryService:
                 f"NapCat history backfill skipped for {date_str}: {exc}"
             )
 
-        active_char_name, active_char_id, base_prompt = self.get_active_character_context()
-        active_char_name = active_char_name or "当前角色"
-        active_char_id = active_char_id or "default_char"
         subject_label = self._resolve_diary_subject_label()
 
         chat_history = await asyncio.to_thread(
@@ -592,10 +612,10 @@ class DiaryService:
                         "content": f"请严格根据上面的数据与要求，以 {active_char_name} 的第一人称记录你观察到的 {subject_label} 的一天，以及你和 {subject_label} 的互动。你就是 {active_char_name}，不要在正文里把自己称为 AI、助手或系统。只有 {subject_label}（本地）/{subject_label}（QQ）才是 {subject_label} 本人，OtherGroupMember/OtherQQContact 都是别人；不要把别人的发言和行为记到 {subject_label} 身上，也不要把 {subject_label} 的行为直接写成你自己亲自做的事。请优先使用“当日关键点”里的当天独有细节，不要和前一天写成同一篇，直接输出日记正文。",
                     },
                 ],
-                task_type="summary",
+                task_type="daily_summary",
                 caller="daily_summary",
-                timeout_sec=20.0,
-                total_timeout_sec=55.0,
+                timeout_sec=35.0,
+                per_model_timeout_sec=35.0,
             )
             diary_content = (diary_content or "").strip()
 

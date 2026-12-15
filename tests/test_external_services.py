@@ -499,3 +499,223 @@ def test_restart_cleanup_keeps_external_services():
         assert calls == ["stop"]
     finally:
         external_services.stop_managed_services = original
+
+
+def test_managed_service_reattaches_after_restart_and_stops_on_real_exit(
+    monkeypatch, tmp_path
+):
+    import modules.external_services as es
+
+    state_file = tmp_path / "managed_external_services.json"
+    monkeypatch.setenv("SUZU_MANAGED_SERVICES_FILE", str(state_file))
+    es._STARTED.clear()
+
+    executable = tmp_path / "NapCatWinBootMain.exe"
+    executable.write_bytes(b"")
+
+    class FakeProc:
+        pid = 4242
+
+        @staticmethod
+        def poll():
+            return None
+
+    probes = {"count": 0}
+
+    def fake_resolve(**kwargs):
+        probes["count"] += 1
+        running = probes["count"] >= 2
+        return {
+            "running": running,
+            "host": "127.0.0.1",
+            "port": 6099,
+            "health_url": "http://127.0.0.1:6099",
+            "matched_primary": True,
+            "listening_pids": [5555] if running else [],
+        }
+
+    runtime = {
+        "external_services": {
+            "napcat": {
+                "autostart_enabled": True,
+                "autostop_enabled": True,
+                "command": str(executable),
+                "host": "127.0.0.1",
+                "port": 6099,
+                "health_url": "http://127.0.0.1:6099",
+            }
+        }
+    }
+
+    monkeypatch.setattr(es, "resolve_live_endpoint", fake_resolve)
+    monkeypatch.setattr(es.subprocess, "Popen", lambda *a, **k: FakeProc())
+    monkeypatch.setattr(es, "is_port_open", lambda *a, **k: False)
+    monkeypatch.setattr(es.time, "sleep", lambda *_: None)
+
+    # 1. First session starts NapCat (real listener PID=5555).
+    started = es.start_service("napcat", runtime, force=True)
+    assert started["ok"] is True
+    assert started["started"] is True
+    assert started["pid"] == 5555
+    assert state_file.exists()
+
+    # 2. In-app restart preserves state and does NOT kill NapCat.
+    preserved = es.preserve_managed_services_for_restart()
+    assert "napcat" in preserved["preserved"]
+
+    # Simulate a brand-new core process after restart: in-memory _STARTED is empty.
+    es._STARTED.clear()
+    monkeypatch.setattr(
+        es.subprocess,
+        "Popen",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("must not relaunch already-running NapCat after restart")
+        ),
+    )
+
+    # 3. New process sees NapCat running with the exact same PID -> re-adopts it.
+    res = es.start_service("napcat", runtime, force=False)
+    assert res["ok"] is True
+    assert res["started"] is False
+    assert res["running"] is True
+    assert res["reattached"] is True
+    assert "napcat" in es._STARTED
+
+    # 4. Real exit stops the re-adopted NapCat and removes the persisted file.
+    killed_cmds = []
+
+    def fake_run(cmd, **kwargs):
+        killed_cmds.append(cmd)
+        return None
+
+    monkeypatch.setattr(es.subprocess, "run", fake_run)
+    stopped = es.stop_managed_services(runtime)
+    assert stopped["ok"] is True
+    assert stopped["results"][0]["stopped"] is True
+    assert "napcat" not in es._STARTED
+    assert not state_file.exists()
+    assert any("5555" in " ".join(str(x) for x in cmd) for cmd in killed_cmds)
+
+
+def test_real_exit_after_restart_hydrates_even_without_prior_status_check(
+    monkeypatch, tmp_path
+):
+    import modules.external_services as es
+
+    state_file = tmp_path / "managed_external_services.json"
+    monkeypatch.setenv("SUZU_MANAGED_SERVICES_FILE", str(state_file))
+    es._STARTED.clear()
+
+    es._record_managed_service(
+        "napcat",
+        {
+            "pid": 8888,
+            "launcher_pid": 4000,
+            "listener_pids": [8888],
+            "host": "127.0.0.1",
+            "port": 6099,
+        },
+    )
+    es.preserve_managed_services_for_restart()
+    es._STARTED.clear()  # Simulate fresh process after restart
+
+    monkeypatch.setattr(
+        es,
+        "resolve_live_endpoint",
+        lambda **kwargs: {
+            "running": True,
+            "host": "127.0.0.1",
+            "port": 6099,
+            "health_url": "http://127.0.0.1:6099",
+            "matched_primary": True,
+            "listening_pids": [8888],
+        },
+    )
+    killed = []
+    monkeypatch.setattr(es.subprocess, "run", lambda cmd, **k: killed.append(cmd))
+
+    runtime = {
+        "external_services": {
+            "napcat": {
+                "autostart_enabled": False,
+                "autostop_enabled": True,
+                "host": "127.0.0.1",
+                "port": 6099,
+            }
+        }
+    }
+    stopped = es.stop_managed_services(runtime)
+    assert stopped["ok"] is True
+    assert stopped["results"][0]["stopped"] is True
+    assert any("8888" in " ".join(str(x) for x in cmd) for cmd in killed)
+    assert not state_file.exists()
+
+
+def test_different_pid_after_restart_is_not_claimed_or_killed(monkeypatch, tmp_path):
+    import modules.external_services as es
+
+    state_file = tmp_path / "managed_external_services.json"
+    monkeypatch.setenv("SUZU_MANAGED_SERVICES_FILE", str(state_file))
+    es._STARTED.clear()
+
+    es._record_managed_service(
+        "napcat",
+        {
+            "pid": 8888,
+            "launcher_pid": 4000,
+            "listener_pids": [8888],
+            "host": "127.0.0.1",
+            "port": 6099,
+        },
+    )
+    es.preserve_managed_services_for_restart()
+    es._STARTED.clear()
+
+    # User manually restarted NapCat -> now listening under a different PID 9999.
+    monkeypatch.setattr(
+        es,
+        "resolve_live_endpoint",
+        lambda **kwargs: {
+            "running": True,
+            "host": "127.0.0.1",
+            "port": 6099,
+            "health_url": "http://127.0.0.1:6099",
+            "matched_primary": True,
+            "listening_pids": [9999],
+        },
+    )
+    killed = []
+    monkeypatch.setattr(es.subprocess, "run", lambda cmd, **k: killed.append(cmd))
+
+    runtime = {
+        "external_services": {
+            "napcat": {
+                "autostart_enabled": True,
+                "autostop_enabled": True,
+                "host": "127.0.0.1",
+                "port": 6099,
+            }
+        }
+    }
+    stopped = es.stop_managed_services(runtime)
+    assert stopped["ok"] is True
+    assert stopped["results"][0]["stopped"] is False
+    assert killed == []
+    assert not state_file.exists()
+
+
+def test_resolve_live_endpoint_ignores_own_process_port(monkeypatch):
+    import os
+    import modules.external_services as es
+
+    assert 8080 not in es.ALTERNATE_PORTS["napcat"]
+    monkeypatch.setattr(es, "is_port_open", lambda host, port, timeout=0.6: int(port) == 3000)
+    monkeypatch.setattr(es, "find_listening_pids", lambda port: [os.getpid()] if int(port) == 3000 else [])
+
+    res = es.resolve_live_endpoint(
+        service_id="napcat",
+        host="127.0.0.1",
+        port=6099,
+        health_url="http://127.0.0.1:6099",
+    )
+    assert res["running"] is False

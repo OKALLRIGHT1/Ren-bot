@@ -7,6 +7,8 @@ from typing import List
 
 from PySide6 import QtCore, QtWidgets
 
+from modules.gui.page_tasks import run_page_task
+
 from modules.gui.styles import get_tool_dialog_styles
 from modules.gui.utils import FlowLayout
 from modules.gui.dialogs.chat_record_import_wizard import ChatRecordImportWizardDialog
@@ -217,6 +219,8 @@ class KnowledgeManagerDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.main_app = main_app
         self.plugin_manager = getattr(main_app, "plugin_manager", None)
+        if knowledge_gui is None:
+            knowledge_gui = getattr(main_app, "knowledge_gui", None)
         if knowledge_gui is not None:
             self.knowledge_gui = knowledge_gui
         else:
@@ -689,20 +693,23 @@ class KnowledgeManagerDialog(QtWidgets.QDialog):
         self._ensure_dir_configured(target_dir)
         self._save_dirs(show_message=False)
 
-        message = f"✅ 已生成知识文档：\n{path}"
-        if payload.get("ingest_now"):
-            imported = self._gui().import_file(path)
-            if not imported.get("ok"):
-                error = str(imported.get("error") or "brain_unavailable")
-                if error == "brain_unavailable":
-                    message += "\n\n⚠️ brain 未就绪，稍后可点“一键学习”。"
+        def finished(imported=None):
+            message = f"✅ 已生成知识文档：\n{path}"
+            if imported is not None:
+                if not imported.get("ok"):
+                    error = str(imported.get("error") or "brain_unavailable")
+                    message += ("\n\n⚠️ brain 未就绪，稍后可点“一键学习”。"
+                                if error == "brain_unavailable" else f"\n\n⚠️ 自动学习失败：{error}")
                 else:
-                    message += f"\n\n⚠️ 自动学习失败：{error}"
-            else:
-                self._refresh_stats()
-                message += f"\n\n学习结果：{(imported.get('data') or {}).get('result')}"
-        self.result_box.setPlainText(message)
-        QtWidgets.QMessageBox.information(self, "知识文档", message)
+                    self._refresh_stats()
+                    message += f"\n\n学习结果：{(imported.get('data') or {}).get('result')}"
+            self.result_box.setPlainText(message)
+            QtWidgets.QMessageBox.information(self, "知识文档", message)
+
+        if payload.get("ingest_now"):
+            run_page_task(self, self._gui().import_file, finished, path)
+        else:
+            finished()
 
     def _import_chat_records(self):
         dlg = ChatRecordImportWizardDialog(
@@ -838,18 +845,18 @@ class KnowledgeManagerDialog(QtWidgets.QDialog):
         plugin = self._knowledge_plugin()
         gui = self._gui()
         if plugin is None:
-            learned = gui.learn_configured_dirs() if hasattr(gui, "learn_configured_dirs") else {}
-            if not learned.get("ok"):
-                QtWidgets.QMessageBox.warning(
-                    self,
-                    "失败",
-                    str(learned.get("error") or "知识库插件或 brain 未就绪。"),
-                )
-                return
-            data = learned.get("data") or {}
-            self.result_box.setPlainText(str(data.get("result") or data or "学习完成"))
-            self._refresh_stats()
-            QtWidgets.QMessageBox.information(self, "一键学习", "已交给大脑学习配置目录。")
+            def finished(learned):
+                if not learned.get("ok"):
+                    QtWidgets.QMessageBox.warning(
+                        self, "失败", str(learned.get("error") or "知识库插件或 brain 未就绪。")
+                    )
+                    return
+                data = learned.get("data") or {}
+                self.result_box.setPlainText(str(data.get("result") or data or "学习完成"))
+                self._refresh_stats()
+                QtWidgets.QMessageBox.information(self, "一键学习", "已交给大脑学习配置目录。")
+
+            run_page_task(self, getattr(gui, "learn_configured_dirs", dict), finished)
             return
         if gui.brain is None:
             QtWidgets.QMessageBox.warning(self, "失败", "知识库插件或 brain 未就绪。")
@@ -893,20 +900,23 @@ class KnowledgeManagerDialog(QtWidgets.QDialog):
         )
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
-        rebuilt = gui.rebuild()
-        ok = bool(rebuilt.get("ok"))
-        if ok:
-            self.result_box.setPlainText(
-                "✅ 已清空并重建知识库。现在请点「一键学习」，从配置目录重新导入。"
-            )
-            self._refresh_stats()
-            QtWidgets.QMessageBox.information(
-                self,
-                "完成",
-                "知识库已清空重建。接下来点「一键学习」才会重新导入文档。",
-            )
-        else:
-            QtWidgets.QMessageBox.warning(self, "失败", "知识库重建失败。")
+
+        def finished(rebuilt):
+            ok = bool(rebuilt.get("ok"))
+            if ok:
+                self.result_box.setPlainText(
+                    "✅ 已清空并重建知识库。现在请点「一键学习」，从配置目录重新导入。"
+                )
+                self._refresh_stats()
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "完成",
+                    "知识库已清空重建。接下来点「一键学习」才会重新导入文档。",
+                )
+            else:
+                QtWidgets.QMessageBox.warning(self, "失败", "知识库重建失败。")
+
+        run_page_task(self, gui.rebuild, finished)
 
     def _delete_selected_dirs_from_knowledge(self):
         gui = self._gui()
@@ -926,34 +936,40 @@ class KnowledgeManagerDialog(QtWidgets.QDialog):
         )
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
-        deleted = gui.delete_by_dirs(targets)
-        if not deleted.get("ok"):
-            QtWidgets.QMessageBox.warning(
-                self, "失败", str(deleted.get("error") or "delete_failed")
+
+        def finished(deleted):
+            if not deleted.get("ok"):
+                QtWidgets.QMessageBox.warning(
+                    self, "失败", str(deleted.get("error") or "delete_failed")
+                )
+                return
+            removed = int((deleted.get("data") or {}).get("removed") or 0)
+            self.result_box.setPlainText(f"✅ 已按目录删除 {removed} 条知识片段。")
+            self._refresh_stats()
+            QtWidgets.QMessageBox.information(
+                self, "完成", f"已删除 {removed} 条知识片段。"
             )
-            return
-        removed = int((deleted.get("data") or {}).get("removed") or 0)
-        self.result_box.setPlainText(f"✅ 已按目录删除 {removed} 条知识片段。")
-        self._refresh_stats()
-        QtWidgets.QMessageBox.information(
-            self, "完成", f"已删除 {removed} 条知识片段。"
-        )
+
+        run_page_task(self, gui.delete_by_dirs, finished, targets)
 
     def _search_knowledge(self):
         query = self.search_input.text().strip()
         if not query:
             QtWidgets.QMessageBox.information(self, "提示", "请先输入查询词。")
             return
-        found = self._gui().search(query, limit=5)
-        if not found.get("ok"):
-            error = str(found.get("error") or "search_failed")
-            if error == "brain_unavailable":
-                QtWidgets.QMessageBox.warning(self, "失败", "brain 未就绪。")
+
+        def finished(found):
+            if not found.get("ok"):
+                error = str(found.get("error") or "search_failed")
+                if error == "brain_unavailable":
+                    QtWidgets.QMessageBox.warning(self, "失败", "brain 未就绪。")
+                    return
+                self.result_box.setPlainText(f"❌ 搜索失败: {error}")
                 return
-            self.result_box.setPlainText(f"❌ 搜索失败: {error}")
-            return
-        results = list((found.get("data") or {}).get("results") or [])
-        if not results:
-            self.result_box.setPlainText("📭 知识库中没有找到相关内容。")
-            return
-        self.result_box.setPlainText("\n\n---\n\n".join(results))
+            results = list((found.get("data") or {}).get("results") or [])
+            if not results:
+                self.result_box.setPlainText("📭 知识库中没有找到相关内容。")
+                return
+            self.result_box.setPlainText("\n\n---\n\n".join(results))
+
+        run_page_task(self, self._gui().search, finished, query, limit=5)

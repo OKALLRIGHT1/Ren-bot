@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from modules.catalog_retarget import retarget_model_id, retarget_provider_name
+from modules.catalog_retarget import retarget_model_id, retarget_provider_name, serialized_catalog
 from modules.model_catalog import (
     MODEL_PURPOSE_OPTIONS,
     ROUTE_TASK_OPTIONS,
@@ -24,7 +25,8 @@ def _load_json(path: Path, fallback: Dict[str, Any]) -> Dict[str, Any]:
     return data if isinstance(data, dict) else dict(fallback)
 
 
-def _save_json(path: Path, data: Dict[str, Any]) -> bool:
+@serialized_catalog
+def write_catalog_file(path: Path, data: Dict[str, Any]) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -33,6 +35,36 @@ def _save_json(path: Path, data: Dict[str, Any]) -> bool:
         return True
     except Exception:
         return False
+
+
+@serialized_catalog
+def save_desktop_catalog(data, version, rename, plugin_manager):
+    """Accept a snapshot only if it still represents the file Qt edited."""
+    import config
+    from modules.catalog_retarget import retarget_model_references
+
+    if not config.CUSTOM_MODELS_ENABLED:
+        return {"ok": False, "error": "大脑未启用自定义模型配置。"}
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(k), dict) for k in ("models", "providers", "router")
+    ):
+        return {"ok": False, "error": "模型配置格式无效。"}
+    path = Path(config.CUSTOM_MODELS_PATH)
+    current = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+    if current != version:
+        return {"ok": False, "error": "配置已被其他窗口修改，已重新读取。请核对后再保存。"}
+    if rename:
+        old, new = rename
+        if not old or not new or old in data["models"] or new not in data["models"]:
+            return {"ok": False, "error": "模型重命名无效。"}
+    if not write_catalog_file(path, data):
+        return {"ok": False, "error": "模型配置写入失败，原文件已保留。"}
+    config.load_custom_models(force=True)
+    if config.CUSTOM_MODELS_VERSION != hashlib.sha256(path.read_bytes()).hexdigest():
+        return {"ok": False, "error": "文件已保存，大脑未能重新加载，请检查配置。"}
+    if rename:
+        retarget_model_references(old, new, plugin_manager=plugin_manager)
+    return {"ok": True}
 
 
 @dataclass
@@ -125,7 +157,7 @@ class ModelsCatalogService:
         return {"models": models, "router": router, "providers": providers}
 
     def _write(self, data: Dict[str, Any]) -> bool:
-        return _save_json(self.path, data)
+        return write_catalog_file(self.path, data)
 
     def list_catalog(self) -> Dict[str, Any]:
         data = self._load()
@@ -165,6 +197,7 @@ class ModelsCatalogService:
             ],
         }
 
+    @serialized_catalog
     def upsert_model(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         model_id = str(payload.get("id") or payload.get("model_id") or "").strip()
         if not model_id:
@@ -310,6 +343,7 @@ class ModelsCatalogService:
             "api_style": str(payload.get("api_style") or "").strip(),
         }
 
+    @serialized_catalog
     def delete_model(self, model_id: str) -> Dict[str, Any]:
         model_id = str(model_id or "").strip()
         if not model_id:
@@ -325,6 +359,7 @@ class ModelsCatalogService:
             return {"ok": False, "error": "write_failed"}
         return {"ok": True, "data": self.list_catalog()}
 
+    @serialized_catalog
     def upsert_provider(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         provider_id = str(payload.get("id") or payload.get("provider_id") or "").strip()
         if not provider_id:
@@ -356,6 +391,7 @@ class ModelsCatalogService:
             return {"ok": False, "error": "write_failed"}
         return {"ok": True, "data": self.list_catalog()}
 
+    @serialized_catalog
     def delete_provider(self, provider_id: str) -> Dict[str, Any]:
         provider_id = str(provider_id or "").strip()
         if not provider_id:
@@ -368,6 +404,7 @@ class ModelsCatalogService:
             return {"ok": False, "error": "write_failed"}
         return {"ok": True, "data": self.list_catalog()}
 
+    @serialized_catalog
     def save_router(self, router: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(router, dict):
             return {"ok": False, "error": "invalid_router"}
@@ -386,6 +423,10 @@ class ModelsCatalogService:
                 for item in chain
                 if str(item).strip() and str(item).strip() in known
             ]
+        # Older settings pages send only the five visible routes. A supplied [] still clears an override.
+        for task in ("daily_summary", "heartbeat_eval"):
+            if task not in cleaned and task in data["router"]:
+                cleaned[task] = data["router"][task]
         data["router"] = cleaned
         if not self._write(data):
             return {"ok": False, "error": "write_failed"}

@@ -61,6 +61,7 @@ class ChatGateway:
         self._message_handlers: List[Callable[[ChatMessageEvent], Awaitable[None]]] = []
         self._notice_handlers: List[Callable[[ChatNoticeEvent], Awaitable[None]]] = []
         self.deduplicator = MessageDeduplicator()
+        self.notice_deduplicator = MessageDeduplicator(ttl_sec=10.0, max_items=1024)
         self.outbound_tracker = OutboundTracker()
 
     def register_adapter(self, adapter: BaseChatAdapter) -> None:
@@ -81,6 +82,10 @@ class ChatGateway:
             notice = adapter.normalize_notice(payload)
             if not notice:
                 return None
+            if self.notice_deduplicator.is_duplicate(
+                self._notice_dedupe_key(adapter_name, notice, payload)
+            ):
+                return None
             for handler in self._notice_handlers:
                 await handler(notice)
             return None
@@ -89,6 +94,17 @@ class ChatGateway:
         for handler in self._message_handlers:
             await handler(event)
         return event
+
+    def _notice_dedupe_key(
+        self, adapter_name: str, notice: ChatNoticeEvent, payload: Dict[str, Any]
+    ) -> str:
+        meta = notice.metadata if isinstance(notice.metadata, dict) else {}
+        message_id = str(meta.get("message_id") or "").strip()
+        if message_id:
+            return f"{adapter_name}:notice:{notice.event_type}:{notice.session_id}:msg:{message_id}"
+        ts = str((payload or {}).get("time") or "").strip()
+        is_typing = str(meta.get("is_typing") if "is_typing" in meta else "")
+        return f"{adapter_name}:notice:{notice.event_type}:{notice.session_id}:{notice.user_id}:{ts}:{is_typing}"
 
     def _dedupe_key(self, adapter_name: str, event: ChatMessageEvent) -> str:
         meta = event.metadata if isinstance(event.metadata, dict) else {}

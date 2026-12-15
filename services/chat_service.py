@@ -283,6 +283,9 @@ class ChatService:
 
         self._last_reply_time = 0  # 记录最后一次回复的时间戳
         self._last_owner_active_time = 0.0
+        from services.desktop_presence import DesktopPresence
+
+        self.desktop_presence = DesktopPresence()
         self._last_desktop_active_time = 0.0
         self._sensor_min_reply_interval_sec = max(45, int(SCREEN_GLOBAL_COOLDOWN))
 
@@ -373,7 +376,8 @@ class ChatService:
         from core.extension_bus import ExtensionBus
         from modules.memory_core.smart_memory import SmartMemoryManager
         from services.agent_loop.runner import UnifiedAgentLoop
-        from services.companion_mind import CompanionMind, HeartbeatEngine
+        from services.companion_mind import CompanionMind
+        from services.heartbeat import HeartbeatEngine
 
         self.extension_bus = ExtensionBus(
             plugin_manager=self.plugin_manager,
@@ -419,8 +423,8 @@ class ChatService:
             last_user_active_ts_getter=lambda: float(
                 getattr(self, "_last_owner_active_time", 0.0) or 0.0
             ),
-            last_desktop_active_ts_getter=lambda: float(
-                getattr(self, "_last_desktop_active_time", 0.0) or 0.0
+            last_desktop_active_ts_getter=lambda: self.desktop_presence.recent_activity(
+                self._last_desktop_active_time
             ),
             weather_getter=self._companion_weather,
             recent_screen_summary_getter=self._recent_screen_summary_for_heartbeat,
@@ -451,10 +455,14 @@ class ChatService:
             await self.heartbeat_engine.stop()
 
     def _is_desktop_companion_online(self) -> bool:
-        app = getattr(self, "_app_ref", None)
-        if app is None:
-            return self.presenter is not None
-        return bool(getattr(app, "presenter", None) is not None or getattr(app, "qt_gui", None) is not None)
+        app = self._app_ref
+        if app is None or self.desktop_presence.locked:
+            return False
+        server = getattr(app, "gui_ws_server", None)
+        desktop = getattr(app, "desktop_chat", None)
+        return bool((desktop and desktop.connected) or (
+            server and server.has_capable_client("live2d.protocol.v1")
+        ))
 
     _PASSIVE_GROUP_LIMIT = 256
     _PASSIVE_GROUP_TTL = 2 * 3600
@@ -589,10 +597,12 @@ class ChatService:
             return ""
         try:
             obs = sensor.get_recent_observations(limit=2) or []
+            cutoff = time.time() - 30 * 60
             rows = [
                 f"{item.get('app', '')}: {item.get('window_title', '')}"
                 for item in obs
-                if isinstance(item, dict) and (item.get("app") or item.get("window_title"))
+                if isinstance(item, dict) and float(item.get("ts") or 0) >= cutoff
+                and (item.get("app") or item.get("window_title"))
             ]
             return " | ".join(rows)
         except Exception:
@@ -613,18 +623,18 @@ class ChatService:
         return result.summary if result.ok else ""
 
     async def _deliver_heartbeat_desktop(self, message: str, emotion: str) -> bool:
-        if not message:
+        if not message or not self._is_desktop_companion_online():
             return False
-        await output_coordinator.emit_assistant_ui_parts(self.event_bus, message)
+        if not await self._app_ref.deliver_heartbeat_text(message):
+            return False
         if self.presenter is not None:
-            await self.presenter.present(
-                message,
-                emotion,
-                speak=True,
-                show_bubble=True,
-                append_ui=False,
-                interrupt=False,
-            )
+            try:
+                await self.presenter.present(
+                    message, emotion, speak=True, show_bubble=True,
+                    append_ui=False, interrupt=False,
+                )
+            except Exception:
+                self.logger.exception("Heartbeat text delivered, presentation failed")
         return True
 
     async def _deliver_heartbeat_qq_private(self, owner_qq: str, message: str, emotion: str) -> bool:
@@ -1096,6 +1106,7 @@ class ChatService:
     ) -> sensor_event_service.SensorEventService:
         return sensor_event_service.SensorEventService(
             screen_sensor_ref_getter=lambda: getattr(self, "screen_sensor_ref", None),
+            desktop_locked=lambda: self.desktop_presence.locked,
             format_sensor_observations=sensor_utils.format_sensor_observations,
             build_sensor_usage_context=sensor_utils.build_sensor_usage_context,
             build_sensor_interaction_context=self._build_sensor_interaction_context,
@@ -2142,7 +2153,8 @@ class ChatService:
                 person_id=self._get_memory_person_id(ctx) or "owner",
                 use_llm=scene != "chat",
             )
-        except Exception:
+        except Exception as exc:
+            self.logger.warning("Expression selection skipped (%s)", type(exc).__name__)
             return []
 
     def _build_natural_habits_block(
@@ -3374,6 +3386,13 @@ class ChatService:
         # =========================================================================
         # 2. Direct 模式：处理“控制类”硬指令 / 待确认操作（确认/取消）
         # =========================================================================
+        if (
+            input_source in {"qq_gateway", "napcat_qq"}
+            and isinstance(channel_meta, dict)
+            and isinstance(channel_meta.get("reply"), dict)
+            and str(channel_meta["reply"].get("message_id") or "").strip()
+        ):
+            await self.qq_input_service.enrich_reply_context(ctx)
         self._dbg("检查是否为direct命令")
         # Pending ActionGate/agent confirm is handled inside AgentRuntime before plugins
         direct_outcome = await self.agent_runtime.handle_direct_text(user_text, ctx)

@@ -171,37 +171,30 @@ class GuiWebSocketServer:
             except Exception:
                 pass
 
-    async def broadcast(self, payload: Dict[str, Any]) -> None:
-        if not self._clients:
-            return
-        message = json.dumps(payload or {}, ensure_ascii=False)
-        for ws in list(self._clients):
-            try:
-                await ws.send(message)
-            except Exception:
-                try:
-                    self._clients.discard(ws)
-                    self._client_capabilities.pop(ws, None)
-                except Exception:
-                    pass
+    async def broadcast(self, payload: Dict[str, Any]) -> set[str]:
+        return await self._broadcast(payload)
 
     async def broadcast_capability(self, capability: str, payload: Dict[str, Any]) -> None:
         required = str(capability or "").strip()
-        if not required or not self._clients:
-            return
+        if required:
+            await self._broadcast(payload, required)
+
+    async def _broadcast(self, payload: Dict[str, Any], required: str = "") -> set[str]:
+        """Return capabilities of peers whose socket accepted the message."""
+        accepted = set()
         message = json.dumps(payload or {}, ensure_ascii=False)
         for ws in list(self._clients):
             capabilities = self._client_capabilities.get(ws) or set(DEFAULT_CAPABILITIES)
-            if required not in capabilities:
+            if required and required not in capabilities:
                 continue
             try:
                 await ws.send(message)
+                accepted.update(capabilities)
             except Exception:
-                try:
-                    self._clients.discard(ws)
-                    self._client_capabilities.pop(ws, None)
-                except Exception:
-                    pass
+                self._clients.discard(ws)
+                self._client_capabilities.pop(ws, None)
+                self._client_names.pop(ws, None)
+        return accepted
 
     def emit(self, payload: Dict[str, Any]) -> None:
         if self._loop is None or self._server is None:

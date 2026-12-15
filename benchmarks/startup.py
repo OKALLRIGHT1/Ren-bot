@@ -122,12 +122,16 @@ def measure(mode, start, delay, idle_only):
     async def no_listener(*args):
         pass
 
+    brain = None
+
     class BenchmarkApplication(Live2DApplication):
         def initialize(self):
+            nonlocal brain
             self._maybe_autostart_external_services = lambda: None
             self._init_display_mqtt = lambda: None
             self._skip_external_stop_on_cleanup = True
             super().initialize()
+            brain = self.brain
             schedule_warmup = getattr(self.brain, "prewarm_memory_vector_index", None)
             if schedule_warmup is not None:
                 def observe_warmup():
@@ -163,7 +167,7 @@ def measure(mode, start, delay, idle_only):
                 ui._app.processEvents()
                 time.sleep(.001)
             mark("idle", ready)
-            results["idle"]["index_open"] = "memory_vector_index" in vars(ui.brain)
+            results["idle"]["index_open"] = "memory_vector_index" in vars(brain)
         if idle_only:
             return
         append = ui._append_history_message

@@ -33,7 +33,10 @@ def make_core_fixture(root):
     (root / "modules").mkdir()
     (root / "core/__init__.py").touch()
     (root / "modules/__init__.py").touch()
-    for name in ("main.py", "boot.py", "core/process_lifecycle.py", "core/single_instance.py"):
+    for name in (
+        "main.py", "boot.py", "core/process_lifecycle.py", "core/single_instance.py",
+        "modules/chroma_runtime.py",
+    ):
         shutil.copyfile(source / name, root / name)
     (root / "config.py").write_text("def load_custom_models(): pass", encoding="utf-8")
     (root / "modules/user_data_migration.py").write_text(

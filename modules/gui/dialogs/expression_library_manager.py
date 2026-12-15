@@ -9,6 +9,8 @@ from typing import Any, Dict, List
 
 from PySide6 import QtCore, QtWidgets
 
+from modules.gui.page_tasks import run_page_task
+
 from modules.gui.styles import get_tool_dialog_styles
 from modules.gui.utils import FlowLayout
 from modules.gui.dialogs.chat_record_import_wizard import ChatRecordImportWizardDialog
@@ -1020,13 +1022,16 @@ class ExpressionLibraryManagerDialog(QtWidgets.QDialog):
         if not rows:
             QtWidgets.QMessageBox.warning(self, "表达学习库", "没有识别到可导入的学习条目。")
             return
-        stats = store.import_expression_patterns(rows, replace=False)
-        self._refresh_table()
-        QtWidgets.QMessageBox.information(
-            self,
-            "表达学习库",
-            f"导入完成：新增 {stats.get('inserted', 0)} 条，跳过 {stats.get('skipped', 0)} 条。",
-        )
+
+        def finished(stats):
+            self._refresh_table()
+            QtWidgets.QMessageBox.information(
+                self,
+                "表达学习库",
+                f"导入完成：新增 {stats.get('inserted', 0)} 条，跳过 {stats.get('skipped', 0)} 条。",
+            )
+
+        run_page_task(self, store.import_expression_patterns, finished, rows, replace=False)
 
     def _import_chat_records(self):
         dlg = ChatRecordImportWizardDialog(

@@ -335,9 +335,9 @@ class AdvancedMemorySystem:
 
     @_LazyResource
     def chroma_client(self):
-        import chromadb
+        from modules.chroma_runtime import open_chroma_client
 
-        return chromadb.PersistentClient(path=MEMORY_DB_PATH)
+        return open_chroma_client(MEMORY_DB_PATH)
 
     @_LazyResource
     def memory_collection(self):

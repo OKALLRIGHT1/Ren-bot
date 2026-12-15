@@ -929,7 +929,7 @@ async def test_stream_accounts_before_consumer_breaks(monkeypatch, reason):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interval", [5, 25, 180])
 async def test_heartbeat_honors_interval_while_checking_memory(monkeypatch, tmp_path, interval):
-    from services import companion_mind as companion
+    from services import heartbeat as companion
 
     clock = 0.0
     times = []

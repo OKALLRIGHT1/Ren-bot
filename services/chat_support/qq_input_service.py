@@ -73,12 +73,13 @@ class QqInputService:
         if not isinstance(reply, dict):
             return
         message_id = str(reply.get("message_id") or "").strip()
-        if not message_id:
+        if not message_id or reply.get("_enriched"):
             return
 
         gateway = self.gateway_getter()
         if gateway is None or not hasattr(gateway, "fetch_message_by_id"):
             return
+        reply["_enriched"] = True
         adapter = str(meta.get("adapter") or "napcat_qq").strip() or "napcat_qq"
         session_id = str(meta.get("session_id") or "").strip()
         try:

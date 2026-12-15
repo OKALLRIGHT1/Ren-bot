@@ -149,3 +149,15 @@ def test_owner_group_and_incomplete_metadata_never_join_desktop():
     assert app._chat_task_key(qq("group:7", owner=True)) != "owner_shared"
     assert app._chat_task_key({"source": "qq_gateway", "channel_meta": {"group_id": "7", "is_owner": True}}) != "owner_shared"
     assert app._chat_task_key({"source": "qq_gateway"}) != app._chat_task_key({"source": "qq_gateway"})
+
+
+@pytest.mark.asyncio
+async def test_delayed_qt_stop_cannot_cancel_a_new_owner_turn(app):
+    app.on_gui_send("first", turn_id=42)
+    await asyncio.wait_for(app.started.setdefault("first", asyncio.Event()).wait(), 1)
+    await send(app, "owner", qq("private:1", owner=True))
+    app.cancel_gui_chat(turn_id=42)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert app.cancelled == ["first"]
+    assert not app._gui_chat_task.done()

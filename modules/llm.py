@@ -681,6 +681,7 @@ def _chat_with_openai_responses(
     token_budget = _optional_positive_int(max_tokens)
     if token_budget:
         payload["max_output_tokens"] = token_budget
+    started = time.monotonic()
     resp = requests.post(url, headers=headers, json=payload, timeout=timeout, proxies={"http": None, "https": None})
     if resp.status_code >= 400:
         if any(isinstance(item.get("content"), list) for item in items):
@@ -691,8 +692,11 @@ def _chat_with_openai_responses(
         }
         if token_budget:
             fallback_payload["max_output_tokens"] = token_budget
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            raise TimeoutError("Responses payload retry budget exhausted")
         fallback_resp = requests.post(
-            url, headers=headers, json=fallback_payload, timeout=timeout, proxies={"http": None, "https": None}
+            url, headers=headers, json=fallback_payload, timeout=remaining, proxies={"http": None, "https": None}
         )
         if fallback_resp.status_code >= 400:
             raise RuntimeError(
@@ -998,6 +1002,7 @@ def chat_complete(
     tools=None,
     tool_choice="auto",
     total_timeout_sec=None,
+    per_model_timeout_sec=None,
 ) -> ChatCompletionResult:
     request_id = request_id or uuid.uuid4().hex[:8]
     caller = caller or "unknown"
@@ -1049,7 +1054,10 @@ def chat_complete(
             continue
         config = _resolve_model_config(config)
 
-        t0 = time.time()
+        # Protocol fallbacks spend this model's budget. Only a model switch resets it.
+        model_deadline = (
+            time.monotonic() + per_model_timeout_sec if per_model_timeout_sec is not None else None
+        )
         attempts = _build_attempt_order(config, key)
         preferred = get_preferred_transport(key)
         _trace_log(
@@ -1062,6 +1070,11 @@ def chat_complete(
                 attempt_timeout = min(attempt_timeout, deadline - time.monotonic())
                 if attempt_timeout <= 0:
                     return busy
+            if model_deadline is not None:
+                attempt_timeout = min(attempt_timeout, model_deadline - time.monotonic())
+                if attempt_timeout <= 0:
+                    break
+            t0 = time.time()
             use_tools = bool(tools_payload) and method == "openai"
             attempt_skipped = ""
             if tools_payload and method != "openai":
@@ -1075,7 +1088,7 @@ def chat_complete(
                         timeout_sec=attempt_timeout,
                     )
                     try:
-                        request_client = client.with_options(max_retries=0) if deadline is not None else client
+                        request_client = client.with_options(max_retries=0) if deadline is not None or model_deadline is not None else client
                         create_kwargs = {
                             "model": config["model"],
                             "messages": messages_context,
@@ -1216,7 +1229,7 @@ def chat_complete(
                     e,
                     all_transports_failed=method_idx >= len(attempts) - 1,
                 )
-                if cooldown_delay is not None:
+                if cooldown_delay is not None or (model_deadline is not None and _is_timeout_error(e)):
                     break
                 continue
 
@@ -1233,6 +1246,7 @@ def chat_with_ai(
     call_metadata=None,
     max_tokens=None,
     total_timeout_sec=None,
+    per_model_timeout_sec=None,
 ):
     result = chat_complete(
         messages_context,
@@ -1244,6 +1258,7 @@ def chat_with_ai(
         call_metadata=call_metadata,
         max_tokens=max_tokens,
         total_timeout_sec=total_timeout_sec,
+        per_model_timeout_sec=per_model_timeout_sec,
     )
     return result.text
 

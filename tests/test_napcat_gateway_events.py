@@ -229,3 +229,115 @@ def test_napcat_group_at_preserves_targets_self_metadata():
     assert event.metadata["at_me"] is True
     assert event.metadata["is_mentioned"] is True
     assert event.metadata["message_type"] == "group"
+
+
+def test_napcat_group_reply_slash_command_strips_replied_author_at():
+    """群聊回复消息发送 /去水印 时，QQ 会自动插入 reply + @原发送者；应放行并还原为 /去水印。"""
+    adapter = NapCatOneBotAdapter(
+        owner_user_ids=["10001"],
+        allow_group=True,
+        group_require_at=True,
+        filter_mode="off",
+        group_no_at_keywords=["/去水印"],
+    )
+    event = adapter.normalize_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 2594777156,
+            "user_id": 10001,
+            "group_id": 499413574,
+            "message_id": 101,
+            "message": [
+                {"type": "reply", "data": {"id": "444"}},
+                {"type": "at", "data": {"qq": "222222"}},
+                {"type": "text", "data": {"text": " /去水印"}},
+            ],
+            "sender": {"nickname": "主人", "card": ""},
+        }
+    )
+
+    assert event is not None
+    assert event.text == "/去水印"
+    assert event.metadata["reply"]["message_id"] == "444"
+
+
+def test_napcat_group_reply_cq_string_slash_command_without_keywords():
+    """CQ 字符串形式的群聊回复斜杠命令也应被 _allow_group_without_at 放行并剥离前置包装。"""
+    adapter = NapCatOneBotAdapter(
+        owner_user_ids=["10001"],
+        allow_group=True,
+        group_require_at=True,
+        filter_mode="off",
+        group_no_at_keywords=[],
+    )
+    event = adapter.normalize_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 2594777156,
+            "user_id": 10001,
+            "group_id": 499413574,
+            "message_id": 102,
+            "raw_message": "[CQ:reply,id=555][CQ:at,qq=222222] /去水印",
+            "message": "[CQ:reply,id=555][CQ:at,qq=222222] /去水印",
+            "sender": {"nickname": "主人", "card": ""},
+        }
+    )
+
+    assert event is not None
+    assert event.text == "/去水印"
+    assert event.metadata["reply"]["message_id"] == "555"
+
+
+def test_napcat_group_reply_normal_text_keeps_replied_author_at():
+    """非命令的普通群聊回复保留 @原发送者，不误改语义。"""
+    adapter = NapCatOneBotAdapter(
+        owner_user_ids=["10001"],
+        allow_group=True,
+        group_require_at=False,
+        filter_mode="off",
+    )
+    event = adapter.normalize_event(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 2594777156,
+            "user_id": 10001,
+            "group_id": 499413574,
+            "message_id": 103,
+            "message": [
+                {"type": "reply", "data": {"id": "444"}},
+                {"type": "at", "data": {"qq": "222222"}},
+                {"type": "text", "data": {"text": " 哈哈哈"}},
+            ],
+            "sender": {"nickname": "主人", "card": ""},
+        }
+    )
+
+    assert event is not None
+    assert event.text == "@222222 哈哈哈"
+
+
+def test_plugin_manager_group_no_at_keywords_skips_disabled_plugins():
+    from modules.plugin_manager import PluginManager
+
+    pm = PluginManager()
+    pm.plugin_configs = {
+        "enabled_direct": {
+            "type": "direct",
+            "aliases": ["/去水印"],
+            "access_control": {"allow_remote_qq": True, "allow_group_without_at": True},
+        },
+        "disabled_direct": {
+            "type": "direct",
+            "aliases": ["新三国"],
+            "access_control": {"allow_remote_qq": True, "allow_group_without_at": True},
+        },
+    }
+    pm.disabled_plugins = {"disabled_direct"}
+
+    keywords = pm.get_group_no_at_keywords()
+    assert "/去水印" in keywords
+    assert "新三国" not in keywords
+    assert "disabled_direct" not in keywords

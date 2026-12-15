@@ -921,6 +921,40 @@ class GuiHttpServer:
             rust_health.get("effective_state") or rust_health.get("state") or ""
         )
 
+        companion_state: Dict[str, Any] = {}
+        try:
+            import config as runtime_config
+            from modules.character_manager import character_manager
+
+            active_id = str((character_manager.data or {}).get("active_id") or "").strip()
+            active = character_manager.get_active_character() or {}
+            costumes_map = active.get("costumes") if isinstance(active.get("costumes"), dict) else {}
+            current_costume = str(
+                character_manager.get_current_costume_name(active_id)
+                if active_id
+                else active.get("current_costume") or ""
+            ).strip()
+            companion_state = {
+                "dnd": bool(getattr(runtime_config, "DND_MODE", False)),
+                "tts": bool(getattr(runtime_config, "TTS_ENABLED", False)),
+                "voice": bool(
+                    getattr(getattr(self.app_ref, "voice_sensor", None), "running", False)
+                ),
+                "character_id": active_id,
+                "character_name": str(active.get("name") or "助手").strip() or "助手",
+                "current_costume": current_costume,
+                "costumes": sorted(str(k) for k in costumes_map.keys() if str(k).strip()),
+            }
+        except Exception:
+            companion_state = {}
+
+        try:
+            from services.device_routing import get_device_routing_status
+
+            device_routing = get_device_routing_status()
+        except Exception:
+            device_routing = {}
+
         return {
             "overall": str(health_snapshot.get("overall") or "healthy"),
             "components": components,
@@ -936,6 +970,8 @@ class GuiHttpServer:
             },
             "work_session": work_session,
             "latest_rust_event": latest_rust_event,
+            "companion_state": companion_state,
+            "device_routing": device_routing,
         }
 
     def _get_event_logger_path(self, _root: str) -> Path:
@@ -2306,6 +2342,159 @@ class GuiHttpServer:
             )
         return self._json_response({"ok": True, "action": action})
 
+    async def _handle_runtime_companion(self, request: web.Request) -> web.Response:
+        payload = await self._read_payload(request)
+        action = str(payload.get("action") or "").strip().lower()
+        app_ref = self.app_ref
+        if app_ref is None:
+            return self._json_response(
+                {"ok": False, "error": "runtime_unavailable"}, status=503
+            )
+        try:
+            if action == "mode":
+                preset = str(payload.get("mode") or payload.get("preset") or "").strip()
+                if not preset:
+                    return self._json_response(
+                        {"ok": False, "error": "missing_mode"}, status=400
+                    )
+                fn = getattr(app_ref, "_apply_mode_preset", None)
+                if not callable(fn):
+                    return self._json_response(
+                        {"ok": False, "error": "mode_unavailable"}, status=409
+                    )
+                result_msg = fn(preset)
+                return self._json_response(
+                    {
+                        "ok": True,
+                        "message": str(result_msg or ""),
+                        "data": self._build_runtime_status(),
+                    }
+                )
+            if action == "dnd":
+                enabled = bool(payload.get("enabled"))
+                fn = getattr(app_ref, "set_dnd_mode", None)
+                if not callable(fn):
+                    return self._json_response(
+                        {"ok": False, "error": "dnd_unavailable"}, status=409
+                    )
+                fn(enabled)
+                return self._json_response(
+                    {"ok": True, "data": self._build_runtime_status()}
+                )
+            if action == "tts":
+                enabled = bool(payload.get("enabled"))
+                fn = getattr(app_ref, "set_tts_enabled", None)
+                if not callable(fn):
+                    return self._json_response(
+                        {"ok": False, "error": "tts_unavailable"}, status=409
+                    )
+                fn(enabled)
+                return self._json_response(
+                    {"ok": True, "data": self._build_runtime_status()}
+                )
+            if action == "costume":
+                costume_name = str(
+                    payload.get("costume") or payload.get("name") or ""
+                ).strip()
+                if not costume_name:
+                    return self._json_response(
+                        {"ok": False, "error": "missing_costume"}, status=400
+                    )
+                from modules.character_manager import character_manager
+
+                active_id = str((character_manager.data or {}).get("active_id") or "").strip()
+                if not active_id or not character_manager.set_current_costume_name(
+                    active_id, costume_name
+                ):
+                    return self._json_response(
+                        {"ok": False, "error": f"costume_not_found:{costume_name}"},
+                        status=404,
+                    )
+                sync_fn = getattr(app_ref, "sync_active_character_live2d", None)
+                if callable(sync_fn):
+                    sync_fn(force=True)
+                return self._json_response(
+                    {"ok": True, "data": self._build_runtime_status()}
+                )
+            if action == "device_target":
+                from services.device_routing import (
+                    TARGET_LABELS,
+                    set_default_device_target,
+                )
+
+                raw_target = str(payload.get("target") or "").strip()
+                try:
+                    saved = set_default_device_target(raw_target)
+                except ValueError:
+                    return self._json_response(
+                        {"ok": False, "error": "invalid_device_target"}, status=400
+                    )
+                label = TARGET_LABELS.get(saved, saved)
+                return self._json_response(
+                    {
+                        "ok": True,
+                        "message": f"默认设备已切换为：{label}",
+                        "data": self._build_runtime_status(),
+                    }
+                )
+            if action == "device_metrics":
+                from services.device_routing import (
+                    normalize_target,
+                    resolve_device_target,
+                )
+                from services.host_device_ops import (
+                    collect_host_metrics,
+                    format_metrics_report,
+                )
+
+                raw_target = str(payload.get("target") or "").strip()
+                override = normalize_target(raw_target, default="") if raw_target else None
+                if override not in {"client", "brain"}:
+                    override = None
+                scope = str(payload.get("scope") or "all").strip().lower() or "all"
+                res = resolve_device_target(override, capability="metrics")
+                if res.error:
+                    return self._json_response(
+                        {"ok": False, "error": res.error}, status=409
+                    )
+                if res.target == "client":
+                    rpc = await asyncio.to_thread(
+                        res.bridge.request_device,
+                        "metrics",
+                        {"scope": scope},
+                    )
+                    if not rpc.get("ok"):
+                        return self._json_response(
+                            {
+                                "ok": False,
+                                "error": str(rpc.get("error") or "主电脑硬件读取失败"),
+                            },
+                            status=502,
+                        )
+                    metrics = rpc.get("data") if isinstance(rpc.get("data"), dict) else {}
+                else:
+                    metrics = await asyncio.to_thread(collect_host_metrics, scope)
+                report = format_metrics_report(
+                    scope,
+                    metrics,
+                    host_label=res.host_label,
+                    fallback_note=res.fallback_note,
+                )
+                return self._json_response(
+                    {
+                        "ok": True,
+                        "message": report,
+                        "data": self._build_runtime_status(),
+                    }
+                )
+            return self._json_response(
+                {"ok": False, "error": "invalid_action"}, status=400
+            )
+        except Exception as exc:
+            return self._json_response(
+                {"ok": False, "error": str(exc)}, status=500
+            )
+
     async def _handle_settings_get(self, _request: web.Request) -> web.Response:
         root = self._find_backend_root(os.getcwd())
         if not root:
@@ -2378,12 +2567,16 @@ class GuiHttpServer:
             except (RuntimeSettingsError, OSError, ValueError, TypeError):
                 return self._json_response({"ok": False, "error": "write_failed"}, status=500)
         else:
-            current_payload = self._load_json(Path(target), {})
-            payload = self._restore_masked_secrets(payload, current_payload)
-            if not self._save_json(Path(target), payload):
-                return self._json_response(
-                    {"ok": False, "error": "write_failed"}, status=500
-                )
+            from contextlib import nullcontext
+            from modules.catalog_retarget import CATALOG_LOCK
+
+            with CATALOG_LOCK if section == "customModels" else nullcontext():
+                current_payload = self._load_json(Path(target), {})
+                payload = self._restore_masked_secrets(payload, current_payload)
+                if not self._save_json(Path(target), payload):
+                    return self._json_response(
+                        {"ok": False, "error": "write_failed"}, status=500
+                    )
 
         if self.app_ref is not None:
             try:
@@ -3583,6 +3776,30 @@ class GuiHttpServer:
             return self._json_response(result, status=self._meme_result_status(result))
         return self._json_response(result)
 
+    async def _handle_meme_file(self, request: web.Request) -> web.StreamResponse:
+        asset_id = str(request.query.get("id") or "").strip()
+        if not asset_id:
+            return self._json_response({"ok": False, "error": "missing_id"}, status=400)
+        result = self._meme_pack_gui_service().get_asset(asset_id)
+        if not result.get("ok"):
+            return self._json_response(result, status=self._meme_result_status(result))
+        data = result.get("data") or {}
+        asset = data.get("asset") if isinstance(data.get("asset"), dict) else data
+        file_path = str(asset.get("file_path") or "").strip()
+        if not file_path:
+            return self._json_response({"ok": False, "error": "file_not_found"}, status=404)
+        path = Path(file_path).expanduser()
+        if not path.is_file():
+            return self._json_response({"ok": False, "error": "file_not_found"}, status=404)
+        import mimetypes
+
+        mime, _ = mimetypes.guess_type(str(path))
+        if not str(mime or "").startswith("image/"):
+            return self._json_response({"ok": False, "error": "unsupported_media"}, status=415)
+        resp = web.FileResponse(path=path)
+        resp.headers["Cache-Control"] = "private, max-age=3600"
+        return resp
+
     async def _handle_meme_update(self, request: web.Request) -> web.Response:
         payload = await self._read_payload(request)
         result = self._meme_pack_gui_service().update_asset(payload)
@@ -3791,6 +4008,10 @@ class GuiHttpServer:
             else:
                 store.add_activity_event(payload)
                 result = {"latest": False, "historized": True}
+            chat = getattr(self.app_ref, "chat_service", None)
+            presence = getattr(chat, "desktop_presence", None)
+            if presence is not None:
+                presence.observe(payload)
             self._request_work_session_status_refresh()
             return self._json_response({"ok": True, **result})
         except Exception as exc:
@@ -4112,6 +4333,7 @@ class GuiHttpServer:
         )
         app.router.add_get(self._api_path("/meme-pack"), self._handle_meme_list)
         app.router.add_get(self._api_path("/meme-pack/get"), self._handle_meme_get)
+        app.router.add_get(self._api_path("/meme-pack/file"), self._handle_meme_file)
         app.router.add_get(self._api_path("/meme-pack/stats"), self._handle_meme_stats)
         app.router.add_post(self._api_path("/meme-pack/update"), self._handle_meme_update)
         app.router.add_post(
@@ -4191,6 +4413,9 @@ class GuiHttpServer:
             self._api_path("/info-sources/query"), self._handle_info_sources_query
         )
         # WebUI Auth, Observability Dashboard, Remote Control & Static SPA Hosting
+        app.router.add_post(
+            self._api_path("/runtime/companion"), self._handle_runtime_companion
+        )
         app.router.add_get(self._api_path("/auth/status"), self._handle_auth_status)
         app.router.add_post(
             self._api_path("/auth/local-bootstrap"), self._handle_auth_local_bootstrap

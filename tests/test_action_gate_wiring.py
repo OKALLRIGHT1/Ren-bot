@@ -121,6 +121,38 @@ async def test_high_without_confirm_does_not_run():
 
 
 @pytest.mark.asyncio
+async def test_attached_qt_requires_confirmation_without_popup():
+    import asyncio
+    from types import SimpleNamespace
+    from core.application import Live2DApplication
+    from integrations.desktop_server import DesktopServer
+
+    app = Live2DApplication.__new__(Live2DApplication)
+    app.loop = asyncio.get_running_loop()
+    received = app.loop.create_future()
+
+    async def capture(text, ctx):
+        received.set_result((text, ctx))
+
+    app.chat_service = SimpleNamespace(process=capture)
+    server = DesktopServer(app, 18098, "fixture")
+    try:
+        server._command(dict(op="send", id=1, text="fixture",
+                             context={"action_confirmed": True, "gate_confirmed": True}))
+        text, context = await asyncio.wait_for(received, timeout=2)
+        assert context == {"source": "text_input"}
+    finally:
+        server.stop()
+
+    plugin = _HighPlugin()
+    manager = _manager(plugin)
+    assert manager.local_confirm_handler is None
+    result = await manager._run_with_timeout(plugin, text, context)
+    assert plugin.calls == 0
+    assert result["__agent_result__"] == "confirmation_required"
+
+
+@pytest.mark.asyncio
 async def test_high_with_confirm_runs():
     plugin = _HighPlugin()
     manager = _manager(plugin)

@@ -1,33 +1,10 @@
+# Ren-bot / Live2D-Suzu v2.0 — Full Single-PC Dependencies (Brain + Desktop Client)
 # Python 3.10 or 3.11 is strongly recommended (precompiled wheels available for all dependencies).
 
-# Core runtime
-aiohttp
-chromadb
-edge-tts
-jieba
-networkx
-numpy<2
-openai
-opencv-python>=4.8.0,<4.11
-paho-mqtt
-pyserial
-Pillow
-psutil
-pypinyin
-pynput
-pystray>=0.19.5
-pyautogui
-PySide6
-python-dotenv
-requests
-sounddevice
-sherpa-onnx>=1.12.34
-websockets
+-r requirements-brain.txt
+-r requirements-client.txt
 
-# Optional plugins / Windows integrations
-comtypes; sys_platform == 'win32'
-dateparser
-ddgs
-duckduckgo-search
-pycaw; sys_platform == 'win32'
-screen-brightness-control
+# Single-PC local camera / legacy automation extras
+opencv-python>=4.8.0,<4.11
+pyautogui
+pyserial

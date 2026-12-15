@@ -30,7 +30,7 @@ class OpenLoopItem:
     notified_count: int = 0
 
     def is_due(self, now_ts: Optional[float] = None) -> bool:
-        if self.resolved or self.notified_count >= 2:
+        if self.resolved or self.notified_count >= 1:
             return False
         now_val = time.time() if now_ts is None else float(now_ts)
         return now_val >= float(self.check_after_ts or 0.0)
@@ -57,7 +57,7 @@ class CoreMemoryBlock:
         if self.shared_bond.strip():
             sections.append(f"【相处默契与梗】\n{self.shared_bond.strip()}")
         if is_owner:
-            active_loops = [item for item in self.open_loops if not item.resolved]
+            active_loops = [item for item in self.open_loops if not item.resolved and not item.notified_count]
             if active_loops:
                 loop_lines = [f"- {item.topic}" for item in active_loops[:4] if item.topic.strip()]
                 if loop_lines:
@@ -294,11 +294,35 @@ class SmartMemoryManager:
         )
         with self._lock:
             block = self.get_or_bootstrap_block(person_id, character_id)
-            # Deduplicate identical unresolved topic
+            new_norm = re.sub(r"[\s\W_]+", "", clean_topic.lower())
+            new_bi = {new_norm[i : i + 2] for i in range(len(new_norm) - 1)} if len(new_norm) >= 2 else ({new_norm} if new_norm else set())
+            recent_cutoff = datetime.now() - timedelta(days=7)
+
+            def _is_similar_topic(other: str) -> bool:
+                if other == clean_topic:
+                    return True
+                other_norm = re.sub(r"[\s\W_]+", "", str(other or "").lower())
+                if not new_norm or not other_norm:
+                    return False
+                if new_norm == other_norm:
+                    return True
+                other_bi = {other_norm[i : i + 2] for i in range(len(other_norm) - 1)} if len(other_norm) >= 2 else {other_norm}
+                overlap = len(new_bi & other_bi)
+                return (2.0 * overlap) / float(len(new_bi) + len(other_bi)) >= 0.45
+
+            # Deduplicate identical or paraphrased unresolved/recently-resolved topics
             for existing in block.open_loops:
-                if not existing.resolved and existing.topic == clean_topic:
+                if not _is_similar_topic(existing.topic):
+                    continue
+                if not existing.resolved:
                     existing.check_after_ts = item.check_after_ts
                     self._save()
+                    return existing
+                try:
+                    created_dt = datetime.fromisoformat(existing.created_at)
+                except Exception:
+                    created_dt = None
+                if created_dt is not None and created_dt >= recent_cutoff:
                     return existing
             block.open_loops.append(item)
             self._save()
@@ -322,10 +346,9 @@ class SmartMemoryManager:
             for item in block.open_loops:
                 if item.id == loop_id:
                     item.notified_count += 1
-                    if resolve or item.notified_count >= 2:
+                    # One notification stops proactive repeats. Resolution needs separate evidence.
+                    if resolve:
                         item.resolved = True
-                    else:
-                        item.check_after_ts = time.time() + 12 * 3600.0
                     break
             self._save()
 
@@ -560,7 +583,7 @@ class SmartMemoryManager:
                     f'  "recent_life_arc": "{speaker_tag} 近期正在经历的状态/项目/生活脉络（自动剔除已过期的旧状态，不超过220字）",\n'
                     f'  "shared_bond": "你与 {speaker_tag} 的相处氛围、默契或共同话题（不超过150字）",\n'
                     '  "superseded_topics": ["已被新近况取代的旧状态关键词，没有则空数组"],\n'
-                    '  "resolved_loop_ids": ["已在对话中聊完闭环的挂念ID"],\n'
+                    '  "resolved_loop_ids": ["用户已明确完成或取消的挂念ID，仅询问过不算完成"],\n'
                     '  "new_open_loops": [{"topic":"值得过几小时或明天顺口关心的一件事","after_hours":12,"tone":"gentle"}]\n'
                     "}\n\n"
                     f"【现有核心记忆】\n"

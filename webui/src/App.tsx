@@ -2,17 +2,22 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
+  BookMarked,
   BookOpen,
+  Brain,
   Compass,
   Cpu,
   FileText,
   HeartPulse,
   Home,
   LogOut,
+  MessageSquare,
   Palette,
   Puzzle,
   RefreshCw,
   Shield,
+  Sliders,
+  Smile,
   Sparkles,
   Users,
   Wifi,
@@ -40,16 +45,26 @@ import { UsageTab } from "./components/UsageTab";
 import { RequestsTab } from "./components/RequestsTab";
 import { LogsTab } from "./components/LogsTab";
 import { SecurityTab } from "./components/SecurityTab";
+import { MemoryTab } from "./components/MemoryTab";
+import { KnowledgeTab } from "./components/KnowledgeTab";
+import { QqGatewayTab } from "./components/QqGatewayTab";
+import { SensorsRulesTab } from "./components/SensorsRulesTab";
+import { ExpressionMemeTab } from "./components/ExpressionMemeTab";
 
 type TabId =
   | "dashboard"
   | "heartbeat"
   | "diary"
+  | "memory"
+  | "knowledge"
+  | "expression_meme"
   | "gacha_hub"
   | "info_center"
   | "plugins"
   | "models"
   | "characters"
+  | "qq_gateway"
+  | "sensors_rules"
   | "usage"
   | "requests"
   | "security";
@@ -81,6 +96,9 @@ const NAV_GROUPS: Array<{
     items: [
       { id: "dashboard", label: "陪伴首页", icon: Home },
       { id: "heartbeat", label: "主动陪伴与心跳", icon: HeartPulse },
+      { id: "memory", label: "记忆中心", icon: Brain },
+      { id: "knowledge", label: "知识库", icon: BookMarked },
+      { id: "expression_meme", label: "表达与表情包", icon: Smile },
       { id: "gacha_hub", label: "抽卡分析中心", icon: Sparkles },
       { id: "info_center", label: "信息查询中心", icon: Compass },
       { id: "plugins", label: "插件与能力", icon: Puzzle },
@@ -91,6 +109,8 @@ const NAV_GROUPS: Array<{
     items: [
       { id: "models", label: "模型与 5 槽位路由", icon: Cpu },
       { id: "characters", label: "角色与外部服务", icon: Users },
+      { id: "qq_gateway", label: "QQ 网关与档案", icon: MessageSquare },
+      { id: "sensors_rules", label: "久坐、规则与感知", icon: Sliders },
     ],
   },
   {
@@ -504,6 +524,9 @@ export const App: React.FC = () => {
                   themeId={themeId}
                 />
               )}
+              {tab === "memory" && <MemoryTab />}
+              {tab === "knowledge" && <KnowledgeTab />}
+              {tab === "expression_meme" && <ExpressionMemeTab />}
               {tab === "gacha_hub" && (overview.capabilities?.gacha_hub || overview.capabilities?.hsr_gacha) && <GachaHubTab />}
               {tab === "info_center" && (
                 <InfoCenterTab onOverviewRefresh={() => setRefreshSeq((s) => s + 1)} />
@@ -520,6 +543,8 @@ export const App: React.FC = () => {
               {tab === "characters" && (
                 <CharactersServicesTab onOverviewRefresh={() => setRefreshSeq((s) => s + 1)} />
               )}
+              {tab === "qq_gateway" && <QqGatewayTab />}
+              {tab === "sensors_rules" && <SensorsRulesTab />}
               {tab === "usage" && (
                 <UsageTab overview={overview} onRefresh={() => setRefreshSeq((s) => s + 1)} />
               )}

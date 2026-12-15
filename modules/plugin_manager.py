@@ -765,6 +765,8 @@ class PluginManager:
     def get_group_no_at_keywords(self) -> List[str]:
         keywords: List[str] = []
         for trigger, config in self.plugin_configs.items():
+            if trigger in self.disabled_plugins:
+                continue
             access = self._normalize_access_control(config.get("access_control"))
             if not access.get("allow_group_without_at"):
                 continue
@@ -1952,7 +1954,7 @@ class PluginManager:
                     import traceback
 
                     traceback.print_exc()
-                    return True, f"⚠️ 视觉模块异常: {e}"
+                    return True, f"⚠️ 插件「{plugin_name}」执行异常: {e}"
 
         if denied_message and has_command_prefix:
             _safe_print(f"🔌 [Direct] 命令被拒绝: {denied_message}")

@@ -1033,6 +1033,202 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // Runtime status & companion controls
+  getRuntimeStatus: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/runtime/status"),
+  runCompanionAction: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; message?: string; data?: Record<string, unknown>; error?: string }>(
+      "/gui/runtime/companion",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  // Memory Center
+  listCoreMemory: (category = "", person = "", keyword = "") => {
+    const q = new URLSearchParams();
+    if (category && category !== "all") q.set("category", category);
+    if (person) q.set("person", person);
+    if (keyword) q.set("q", keyword);
+    const qs = q.toString();
+    return reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>(
+      `/gui/memory/core${qs ? `?${qs}` : ""}`
+    );
+  },
+  upsertCoreMemory: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/memory/core/upsert", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteCoreMemory: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/memory/core/delete", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getMemoryVectorStatus: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/memory/vector/status"),
+  rebuildMemoryVector: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/memory/vector/rebuild", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  getMemoryEmbedding: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/memory/embedding"),
+  saveMemoryEmbedding: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/memory/embedding", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  testMemoryEmbedding: (payload: Record<string, unknown> = {}) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/memory/embedding/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listMemoryEpisodes: (limit = 50) =>
+    reqJson<{ ok: boolean; data?: { episodes?: Array<Record<string, unknown>> }; error?: string }>(
+      `/gui/memory/episodes?limit=${limit}`
+    ),
+  deleteMemoryEpisode: (id: string | number) =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/memory/episodes/delete", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  listTranscript: (limit = 80) =>
+    reqJson<{ ok: boolean; data?: { rows?: Array<Record<string, unknown>> }; error?: string }>(
+      `/gui/memory/transcript?limit=${limit}`
+    ),
+  deleteTranscriptRow: (id: string | number) =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/memory/transcript/delete", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  clearTranscript: () =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/memory/transcript/clear", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  // Knowledge Base
+  getKnowledge: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/knowledge"),
+  saveKnowledgeDirs: (dirs: string[]) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/knowledge/dirs", {
+      method: "POST",
+      body: JSON.stringify({ dirs }),
+    }),
+  importKnowledge: (payload: Record<string, unknown> = {}) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/knowledge/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  rebuildKnowledge: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/knowledge/rebuild", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  createKnowledgeDoc: (payload: { title?: string; filename?: string; content: string; learn?: boolean }) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/knowledge/create-doc", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  searchKnowledge: (query: string, top_k = 6) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/knowledge/search", {
+      method: "POST",
+      body: JSON.stringify({ query, top_k }),
+    }),
+
+  // QQ Gateway & Profiles
+  getQqGateway: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/qq/gateway"),
+  saveQqGateway: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/qq/gateway", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listQqProfiles: () =>
+    reqJson<{ ok: boolean; data?: { profiles?: Array<Record<string, unknown>> }; error?: string }>(
+      "/gui/qq/profiles"
+    ),
+  saveQqProfile: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/qq/profiles/upsert", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteQqProfile: (id: string) =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/qq/profiles/delete", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+
+  // Sedentary, App Rules, ASR & Sensor Prompts
+  getSedentary: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/sedentary"),
+  saveSedentary: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/sedentary", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  previewSedentary: () =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/sedentary/preview", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  getAppRules: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/app-rules"),
+  saveAppRules: (rules: Array<Record<string, unknown>>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/app-rules", {
+      method: "POST",
+      body: JSON.stringify({ rules }),
+    }),
+  testAppRules: (app_name: string, window_title = "") =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/app-rules/test", {
+      method: "POST",
+      body: JSON.stringify({ app_name, window_title }),
+    }),
+  getAsr: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/asr"),
+  saveAsr: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/asr", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getSensorPrompts: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/sensor-prompts"),
+  saveSensorPrompts: (prompts: Record<string, string>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/sensor-prompts", {
+      method: "POST",
+      body: JSON.stringify({ prompts }),
+    }),
+
+  // Expression Library & Meme Pack
+  listExpressionLibrary: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/expression-library"),
+  toggleExpressionItem: (id: string, enabled: boolean) =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/expression-library/set-enabled", {
+      method: "POST",
+      body: JSON.stringify({ id, enabled }),
+    }),
+  deleteExpressionItem: (id: string) =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/expression-library/delete", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  saveExpressionRuntime: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/expression-library/runtime", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listMemePack: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/meme-pack"),
+  toggleMemeItem: (id: string, enabled: boolean) =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/meme-pack/set-enabled", {
+      method: "POST",
+      body: JSON.stringify({ id, enabled }),
+    }),
+  deleteMemeItem: (id: string) =>
+    reqJson<{ ok: boolean; error?: string }>("/gui/meme-pack/delete", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
 };
 
 export function fmtCompact(n: number): string {

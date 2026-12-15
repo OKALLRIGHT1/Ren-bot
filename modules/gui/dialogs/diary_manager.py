@@ -13,7 +13,7 @@ from modules.memory_sqlite import get_memory_store
 class DiaryManagerDialog(QtWidgets.QDialog):
     """View and maintain daily diary episodes in their own window."""
 
-    def __init__(self, parent=None, embedded: bool = False):
+    def __init__(self, parent=None, embedded: bool = False, *, store=None):
         super().__init__(parent)
         self.embedded = bool(embedded)
         if self.embedded:
@@ -28,7 +28,7 @@ class DiaryManagerDialog(QtWidgets.QDialog):
                 | QtCore.Qt.WindowType.WindowMinMaxButtonsHint
                 | QtCore.Qt.WindowType.WindowCloseButtonHint
             )
-        self.store = get_memory_store()
+        self.store = store if store is not None else get_memory_store()
         self._rows: List[Dict[str, Any]] = []
         self._standalone_window = None
 
@@ -207,7 +207,7 @@ class DiaryManagerDialog(QtWidgets.QDialog):
         QtWidgets.QMessageBox.information(self, "导出完成", path)
 
     def _open_standalone(self) -> None:
-        self._standalone_window = DiaryManagerDialog(embedded=False)
+        self._standalone_window = DiaryManagerDialog(embedded=False, store=self.store)
         self._standalone_window.show()
         self._standalone_window.raise_()
         self._standalone_window.activateWindow()

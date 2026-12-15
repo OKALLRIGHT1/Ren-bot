@@ -20,11 +20,11 @@ class QqHumanizeConfig:
     mark_read: bool = True
     typing: bool = True
     set_online_on_connect: bool = True
-    ms_per_char: float = 90.0
-    min_delay_sec: float = 0.45
-    max_delay_sec: float = 2.2
-    part_gap_min_sec: float = 0.45
-    part_gap_max_sec: float = 1.05
+    ms_per_char: float = 145.0
+    min_delay_sec: float = 0.65
+    max_delay_sec: float = 4.2
+    part_gap_min_sec: float = 0.65
+    part_gap_max_sec: float = 1.35
 
     @classmethod
     def from_env(cls) -> "QqHumanizeConfig":

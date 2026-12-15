@@ -44,8 +44,8 @@ async def test_silent_heartbeat_prepares_persona_day_without_sending(tmp_path, m
     scenes = dict(morning="捡到一片叶子", daytime="改了一行歌词", evening="收好笔记本", late_night="翻了两页书")
     respond = AsyncMock(return_value=json.dumps({"action": "SILENT", "day_scenes": scenes}))
     deliver = AsyncMock()
-    from services import companion_mind
-    monkeypatch.setattr(companion_mind.config, "DND_MODE", False)
+    from services import heartbeat
+    monkeypatch.setattr(heartbeat.config, "DND_MODE", False)
     engine = HeartbeatEngine(
         mind=CompanionMind(state_path=mind_path), smart_memory=None,
         character_context_getter=lambda: ("灯", "tomori", "喜欢写诗"), is_desktop_online_fn=lambda: True,
@@ -190,3 +190,75 @@ def test_native_transport_delivers_image_and_records_its_own_usage(monkeypatch, 
     result = llm.chat_with_ai(messages, caller="sensor_vision_talk", task_type="sensor_vision_talk", model_keys_override=["fixture"])
     assert len(seen) == 1 and result == "fixture reply"
     assert metrics[-1]["success"] and metrics[-1]["total_tokens"] == 10
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_blocks_repetitive_proactive_topics_and_notifies_loop_once(tmp_path, monkeypatch):
+    from services import heartbeat
+
+    monkeypatch.setattr(heartbeat.config, "DND_MODE", False)
+    mem = SmartMemoryManager(memory_core_getter=lambda: None, storage_path=tmp_path / "core.json")
+    loop_item = mem.add_open_loop(
+        person_id="owner",
+        character_id="tomori",
+        topic="那张图如果还想要可以再试一次，不想画就看抽卡统计",
+        check_after_hours=0.2,
+    )
+    # Paraphrased duplicate should not create a second loop
+    dup = mem.add_open_loop(
+        person_id="owner",
+        character_id="tomori",
+        topic="若还想要那张图可再试一次，不想画就改看抽卡统计",
+        check_after_hours=0.2,
+    )
+    assert dup.id == loop_item.id
+
+    t1 = datetime(2026, 12, 5, 11, 0)
+    t2 = datetime(2026, 12, 6, 10, 45)
+    loop_item.check_after_ts = t1.timestamp() - 60
+
+    msg1 = "Master……那张图如果还想要，我可以再试一次。不想画的话，就看抽卡统计也行。"
+    msg2 = "Master……那张图上次还是没发出去。还想要的话我再试一次；不想画的话，抽卡统计也还在。"
+    llm_mock = AsyncMock(
+        side_effect=[
+            json.dumps({"action": "SPEAK", "emotion": "shy", "loop_id": "", "message": msg1}),
+            json.dumps({"action": "SPEAK", "emotion": "shy", "loop_id": "", "message": msg2}),
+        ]
+    )
+    deliver_qq = AsyncMock(return_value=True)
+    engine = HeartbeatEngine(
+        mind=CompanionMind(state_path=tmp_path / "mind.json"),
+        smart_memory=mem,
+        character_context_getter=lambda: ("高松灯", "tomori", "安静温柔"),
+        is_desktop_online_fn=lambda: False,
+        last_user_active_ts_getter=lambda: (t1 - timedelta(hours=5)).timestamp(),
+        deliver_qq_private_fn=deliver_qq,
+        llm_async_fn=llm_mock,
+        state_path=tmp_path / "hb.json",
+    )
+    monkeypatch.setattr(
+        engine,
+        "get_settings",
+        lambda: CompanionSettings(
+            heartbeat_enabled=True,
+            heartbeat_desktop_enabled=False,
+            heartbeat_qq_fallback_enabled=True,
+            heartbeat_qq_owner_id="10001",
+        ),
+    )
+
+    first = await engine.evaluate_and_maybe_speak(now=t1)
+    assert first.should_speak is True
+    assert deliver_qq.await_count == 1
+    # One notification suppresses repeats without inventing a resolution.
+    assert loop_item.notified_count == 1 and not loop_item.resolved
+    assert not mem.get_due_open_loops(person_id="owner", character_id="tomori", now_ts=t2.timestamp())
+
+    second = await engine.evaluate_and_maybe_speak(now=t2)
+    assert second.should_speak is False
+    assert second.reason == "repetitive_topic"
+    assert deliver_qq.await_count == 1
+    # Prompt on second evaluation must include recent proactive message warning
+    second_prompt = llm_mock.await_args_list[1].args[0][0]["content"]
+    assert "近期已发过的主动搭话" in second_prompt
+    assert "那张图如果还想要" in second_prompt

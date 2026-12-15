@@ -38,6 +38,8 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+launch_mode.json
+*.key
 profile.json
 hardware/**/local_secrets.h
 
@@ -130,6 +132,10 @@ tmp_magic_daily/
 .release-docs-cleanup.bundle
 .superpowers/
 .zcode/
+.agents/
+.claude/
+deploy/m720q/
+tests/test_m720q_*.py
 
 # 仅跟踪 5 个核心底座插件，其他作为本地扩展插件被忽略
 plugins/*/

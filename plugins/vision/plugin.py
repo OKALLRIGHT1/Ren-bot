@@ -1,7 +1,11 @@
 import asyncio
+import base64
 import re
+import tempfile
+from pathlib import Path
 from typing import Optional
 
+from modules.vision.device_policy import local_capture_allowed
 from modules.vision.capture import (
     get_active_window_title,
     get_display_regions,
@@ -11,6 +15,8 @@ from modules.vision.capture import (
 )
 from plugins.composite_plugin import setting_value
 from services.capability_manager import ToolCapability, ToolCapabilityMatch
+from services.device_routing import parse_device_override, resolve_device_target
+from services.host_device_ops import capture_host_screenshot
 
 QQ_SCREENSHOT_HINTS = (
     "截图发我",
@@ -75,6 +81,15 @@ REMOTE_SEND_HINTS = (
     "传给我",
     "给我发",
 )
+
+
+def _save_jpeg_base64_temp(jpeg_b64: str, prefix: str = "live2d_screen_") -> str:
+    raw = base64.b64decode(jpeg_b64)
+    temp_dir = Path(tempfile.gettempdir()) / "live2d_llm_media"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix=prefix, suffix=".jpg", delete=False, dir=temp_dir) as tmp:
+        tmp.write(raw)
+        return tmp.name
 
 
 class RemoteScreenshotHandler:
@@ -142,32 +157,69 @@ class RemoteScreenshotHandler:
             return "如果你想让我把当前屏幕发到 QQ，请直接说“截图发我”或“给我看看屏幕”。"
 
         target, monitor_index, include_window_title = self._resolve_capture_options(text)
-        displays = get_display_regions()
-        display_count = len(displays)
-        if target == "monitor" and display_count and monitor_index > display_count:
-            return f"当前只检测到 {display_count} 块屏，没找到第 {monitor_index} 块。"
-
-        image_path = await asyncio.to_thread(
-            take_screenshot_file,
-            1600,
-            "JPEG",
-            target,
-            monitor_index,
+        ctx_dict = context if isinstance(context, dict) else {}
+        override = parse_device_override(
+            text,
+            ctx_dict.get("raw_text"),
+            ctx_dict.get("user_text"),
+            ctx_dict.get("original_text"),
         )
-        if not image_path:
-            return "截图失败了，可能是当前系统环境不允许截图。"
+        res = resolve_device_target(override, capability="screen")
+        if res.error:
+            return f"⚠️ {res.error}"
+
+        if res.target == "client":
+            rpc = await asyncio.to_thread(
+                res.bridge.request_device,
+                "screenshot",
+                {
+                    "target": target,
+                    "monitor_index": monitor_index,
+                    "max_size": 1600,
+                    "include_window_title": include_window_title,
+                },
+            )
+            if not rpc.get("ok"):
+                return f"⚠️ {res.host_label} 截屏失败：{rpc.get('error') or '未知错误'}"
+            data = rpc.get("data") if isinstance(rpc.get("data"), dict) else {}
+            jpeg_b64 = str(data.get("jpeg") or "")
+            if not jpeg_b64:
+                return f"⚠️ {res.host_label} 未返回有效截图数据。"
+            image_path = await asyncio.to_thread(_save_jpeg_base64_temp, jpeg_b64)
+            display_count = int(data.get("display_count") or 1)
+            active_title = str(data.get("active_title") or "") if include_window_title else ""
+        else:
+            cap = await asyncio.to_thread(
+                capture_host_screenshot,
+                target=target,
+                monitor_index=monitor_index,
+                max_size=1600,
+                include_window_title=include_window_title,
+                allow_brain_host=True,
+                require_interactive=False,
+            )
+            if not cap.get("ok"):
+                note = f"（{res.fallback_note}）" if res.fallback_note else ""
+                return f"⚠️ {res.host_label} 截屏失败：{cap.get('error') or '当前环境无法截屏。'}{note}"
+            image_path = await asyncio.to_thread(_save_jpeg_base64_temp, str(cap.get("jpeg") or ""))
+            display_count = int(cap.get("display_count") or 1)
+            active_title = str(cap.get("active_title") or "") if include_window_title else ""
 
         target_label = self._build_target_label(target, monitor_index, display_count or 1)
-        active_title = get_active_window_title() if include_window_title else ""
-        caption = f"当前活跃窗口：{active_title}" if active_title else ""
-        success_text = f"🖼️ 已把{target_label}截图发给你了。"
+        caption_parts = [f"设备：{res.host_label}"]
+        if active_title:
+            caption_parts.append(f"当前活跃窗口：{active_title}")
+        if res.fallback_note:
+            caption_parts.append(res.fallback_note)
+        caption = "\n".join(caption_parts)
+        success_text = f"🖼️ 已把 {res.host_label} 的{target_label}截图发给你了。"
 
         return {
             "__type__": "gateway_image",
             "image_path": image_path,
             "caption": caption,
             "success_text": success_text,
-            "fallback_text": f"{target_label}已经截好了，但回发到 QQ 失败了。",
+            "fallback_text": f"{res.host_label} {target_label}已经截好了，但回发到 QQ 失败了。",
         }
 
 
@@ -199,24 +251,28 @@ class Plugin:
         return False
 
     def get_capabilities(self):
-        return [
+        caps = [
             ToolCapability(
                 id="vision.screen",
                 plugin="vision",
                 trigger_mode="natural",
                 match=lambda text, ctx: self._match_mode(text, "screen"),
-                description="Capture and inspect the current screen.",
-                examples=["帮我看看屏幕", "分析一下当前截图"],
-            ),
-            ToolCapability(
-                id="vision.camera",
-                plugin="vision",
-                trigger_mode="natural",
-                match=lambda text, ctx: self._match_mode(text, "camera"),
-                description="Capture and inspect the camera image.",
-                examples=["看看摄像头", "拍一张照片"],
+                description="Capture and inspect the current screen on the configured default PC (or specified client/brain host).",
+                examples=["帮我看看屏幕", "分析一下当前截图", "看看主电脑屏幕", "看看小主机屏幕"],
             ),
         ]
+        if local_capture_allowed():
+            caps.append(
+                ToolCapability(
+                    id="vision.camera",
+                    plugin="vision",
+                    trigger_mode="natural",
+                    match=lambda text, ctx: self._match_mode(text, "camera"),
+                    description="Capture and inspect the camera image.",
+                    examples=["看看摄像头", "拍一张照片"],
+                )
+            )
+        return caps
 
     def _match_mode(self, text: str, expected_mode: str) -> Optional[ToolCapabilityMatch]:
         raw = str(text or "").strip()
@@ -264,14 +320,69 @@ class Plugin:
             print(f"[Vision] 开始获取图像 (模式: {mode})...")
 
             if mode == "camera":
+                if not local_capture_allowed():
+                    return "独立大脑不使用主机摄像头。请直接发来图片。"
                 img_b64 = await asyncio.to_thread(take_camera_photo_base64)
                 prompt_text = "用户让你看摄像头拍到的画面（可能是用户本人）。"
+                if not img_b64:
+                    return "图像获取失败（可能是摄像头未连接或权限受限）。"
+                return {
+                    "__type__": "image_payload",
+                    "image_base64": img_b64,
+                    "text": prompt_text,
+                    "mode": mode,
+                }
+
+            target, monitor_index, include_window_title = self._screenshot._resolve_capture_options(args)
+            ctx_dict = context if isinstance(context, dict) else {}
+            override = parse_device_override(
+                args,
+                ctx_dict.get("raw_text"),
+                ctx_dict.get("user_text"),
+                ctx_dict.get("original_text"),
+            )
+            res = resolve_device_target(override, capability="screen")
+            if res.error:
+                return f"⚠️ {res.error}"
+
+            if res.target == "client":
+                rpc = await asyncio.to_thread(
+                    res.bridge.request_device,
+                    "screenshot",
+                    {
+                        "target": target,
+                        "monitor_index": monitor_index,
+                        "max_size": 1280,
+                        "include_window_title": include_window_title,
+                    },
+                )
+                if not rpc.get("ok"):
+                    return f"⚠️ {res.host_label} 截屏失败：{rpc.get('error') or '未知错误'}"
+                data = rpc.get("data") if isinstance(rpc.get("data"), dict) else {}
+                img_b64 = str(data.get("jpeg") or "")
+                active_title = str(data.get("active_title") or "")
             else:
-                img_b64 = await asyncio.to_thread(take_screenshot_base64)
-                prompt_text = "用户让你看当前的屏幕截图。"
+                cap = await asyncio.to_thread(
+                    capture_host_screenshot,
+                    target=target,
+                    monitor_index=monitor_index,
+                    max_size=1280,
+                    include_window_title=include_window_title,
+                    allow_brain_host=True,
+                    require_interactive=False,
+                )
+                if not cap.get("ok"):
+                    note = f"（{res.fallback_note}）" if res.fallback_note else ""
+                    return f"⚠️ {res.host_label} 截屏失败：{cap.get('error') or '当前环境无法截屏。'}{note}"
+                img_b64 = str(cap.get("jpeg") or "")
+                active_title = str(cap.get("active_title") or "")
 
             if not img_b64:
-                return "图像获取失败（可能是摄像头未连接或截图权限受限）。"
+                return f"⚠️ {res.host_label} 图像获取失败。"
+
+            title_hint = f"（当前窗口：{active_title}）" if active_title else ""
+            fallback_hint = f"（{res.fallback_note}）" if res.fallback_note else ""
+            prompt_text = f"用户让你看 {res.host_label} 当前的屏幕截图{title_hint}{fallback_hint}。"
 
             return {
                 "__type__": "image_payload",

@@ -355,6 +355,11 @@ def test_command_match_and_empty_usage():
     plugin = Plugin()
     match = plugin._match_command(f"{COMMAND} https://v.douyin.com/abc/", {})
     assert match is not None and match.args["url"].startswith("https://")
+    no_space = plugin._match_command(f"{COMMAND}https://v.douyin.com/abc/", {})
+    assert no_space is not None and no_space.args["url"].startswith("https://")
+    newline_cmd = plugin._match_command(f"{COMMAND}\nhttps://v.douyin.com/abc/", {})
+    assert newline_cmd is not None and newline_cmd.args["url"].startswith("https://")
+    assert plugin._match_command("/下载文件", {}) is None
     assert plugin._match_command("看看 https://v.douyin.com/abc/", {}) is None
     assert plugin._match_natural("只有链接 https://v.douyin.com/abc/", {}) is None
     explicit = plugin._match_natural("帮我把这个去水印下载 https://v.douyin.com/abc/", {})

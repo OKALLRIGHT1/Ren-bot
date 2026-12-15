@@ -6,6 +6,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
+from services.background_policy import activity_key, window_key
+from modules.vision.device_policy import local_capture_allowed
 from modules.sensor_prompts import format_sensor_prompt, join_prompt_parts
 from services.chat_support.emotion_reply_service import live2d_emo_tag_choices
 from services.chat_support.sensor_event_guard import (
@@ -56,6 +58,7 @@ class SensorEventService:
         compress_sensor_text: Callable[..., str],
         logger: Any = None,
         conversation_event_service: Any = None,
+        desktop_locked: Callable[[], bool] = lambda: False,
     ) -> None:
         self.screen_sensor_ref_getter = screen_sensor_ref_getter
         self.format_sensor_observations = format_sensor_observations
@@ -68,14 +71,20 @@ class SensorEventService:
         self.compress_sensor_text = compress_sensor_text
         self.logger = logger
         self.conversation_event_service = conversation_event_service
+        self.desktop_locked = desktop_locked
+        self.client_capture = None
         # (display_app -> (monotonic_ts, last_rejected)) —— gatekeeper 同应用
         # 冷却表，避免同一窗口几分钟内反复问 LLM（答案几乎全是 NO）。
         self._gatekeeper_cache: dict[str, tuple[float, bool]] = {}
         self._gatekeeper_cooldown_sec = 30 * 60
+        self._recent_windows: dict[str, float] = {}
+        self._pending_windows: set[str] = set()
 
     def _active_window_title(self) -> str:
         sensor_ref = self.screen_sensor_ref_getter()
         rust_title = str(getattr(sensor_ref, "last_window_title", "") or "").strip()
+        if self.client_capture is not None or not local_capture_allowed():
+            return rust_title
         try:
             from modules.vision.capture import get_active_window_title
 
@@ -109,6 +118,12 @@ class SensorEventService:
             last_reply_time=last_reply_time,
             min_reply_interval_sec=min_reply_interval_sec,
         )
+        if self.client_capture is not None or not local_capture_allowed():
+            import config
+            if config.DND_MODE:
+                return False
+            use_vision = bool(use_vision and reason == "duration" and self.client_capture
+                              and self.client_capture.capture_enabled)
         clean_title = guard.clean_title
         display_app = guard.display_app
         if guard.reason == "system_window":
@@ -342,7 +357,7 @@ class SensorEventService:
     ) -> str:
         return format_sensor_prompt(
             "gatekeeper",
-            context_block=context.context_block,
+            context_block=context.context_block[-800:],
             clean_title=clean_title,
             category=category,
             count=count,
@@ -365,19 +380,24 @@ class SensorEventService:
 
         # 同一应用冷却期内不重复问 LLM：切屏来回在几分钟内触发多次，
         # 每次 gatekeeper 都是一整轮 LLM 调用，实测几乎全是 NO。
-        cache_key = str(display_app or clean_title or category or "?")
+        cache_key = window_key(str(display_app or clean_title or category or "?"))
         now = time.monotonic()
         cached = self._gatekeeper_cache.get(cache_key)
         if cached is not None and now - cached[0] < self._gatekeeper_cooldown_sec:
             self._log_info(f"🛑 [Sensor Gatekeeper] 冷却中沿用上次拒绝 ({cache_key})")
             return SensorGatekeeperResult(allowed=False, reason="gatekeeper_cooldown")
 
+        key = activity_key(cache_key, category, window_key(clean_title))
+        self._recent_windows = {k: t for k, t in self._recent_windows.items() if now - t < 300}
+        if key in self._pending_windows or key in self._recent_windows:
+            return SensorGatekeeperResult(allowed=False, reason="duplicate_window")
         prompt = self.build_gatekeeper_prompt(
             context=context,
             clean_title=clean_title,
             category=category,
             count=count,
         )
+        self._pending_windows.add(key)
         try:
             decision = await asyncio.to_thread(
                 chat_with_ai,
@@ -400,6 +420,7 @@ class SensorEventService:
                     decision=decision_text,
                 )
             self._gatekeeper_cache.pop(cache_key, None)
+            self._recent_windows[key] = time.monotonic()
             return SensorGatekeeperResult(
                 allowed=True,
                 reason="gatekeeper_allowed",
@@ -408,6 +429,8 @@ class SensorEventService:
         except Exception as exc:
             self._log_warning(f"⚠️ [Sensor Gatekeeper] 调用失败，默认放行: {exc}")
             return SensorGatekeeperResult(allowed=True, reason="gatekeeper_failed")
+        finally:
+            self._pending_windows.discard(key)
 
     def _log_info(self, message: str) -> None:
         if self.logger is None:
@@ -473,7 +496,7 @@ class SensorEventService:
                 observation_event_id=observation_event_id,
             )
         except Exception as exc:
-            self._log_warning(f"Vision direct failed: {exc}")
+            self._log_warning(f"Vision direct failed: {type(exc).__name__}")
             return SensorReplyGenerationResult(reason="failed", branch="vision_direct")
 
     def build_vision_description_prompt(self, *, self_awareness_hint: str) -> str:
@@ -591,7 +614,7 @@ class SensorEventService:
                 observation_event_id=observation_event_id,
             )
         except Exception as exc:
-            self._log_warning(f"Vision separate failed: {exc}")
+            self._log_warning(f"Vision separate failed: {type(exc).__name__}")
             return SensorReplyGenerationResult(reason="failed", branch="vision_separate")
 
     def _rust_focus_titles(self) -> list[str]:
@@ -654,32 +677,35 @@ class SensorEventService:
                     branch="guard",
                 )
 
-            capture_target = self._sensor_vision_capture_target()
-            if take_screenshot_base64 is None:
-                from modules.vision.capture import (
-                    take_screenshot_base64 as capture_screenshot_base64,
-                )
-
-                def _default_capture(max_size=1024, target=capture_target, monitor_index=1):
-                    return capture_screenshot_base64(
-                        max_size=max_size, target=target, monitor_index=monitor_index
-                    )
-
-                take_screenshot_base64 = _default_capture
-
-            print(f"📸 [Sensor] 正在视觉采样... target={capture_target}")
-            try:
-                image_base64 = await asyncio.to_thread(
-                    take_screenshot_base64, 1024, capture_target
-                )
-            except TypeError:
-                # Backward-compatible fakes / older callables without target args.
-                image_base64 = await asyncio.to_thread(take_screenshot_base64)
-            if not image_base64:
-                return SensorReplyGenerationResult(
-                    reason="empty_screenshot",
-                    branch="vision",
-                )
+            if self.desktop_locked():
+                return SensorReplyGenerationResult(reason="desktop_locked", branch="guard")
+            if self.client_capture is not None or not local_capture_allowed():
+                # A missing/denied client frame must never probe this computer, or send
+                # sensitive window titles to the fallback LLM after a privacy rejection.
+                if not self.client_capture or not self.client_capture.capture_enabled:
+                    return SensorReplyGenerationResult(reason="client_unavailable", branch="guard")
+                try:
+                    image_base64 = await asyncio.to_thread(self.client_capture.request_capture, clean_title)
+                except Exception as exc:
+                    self._log_warning(f"Client capture failed: {type(exc).__name__}")
+                    image_base64 = ""
+                if not image_base64 or not self.client_capture.capture_enabled:
+                    self._log_info("[Sensor] Client capture skipped")
+                    return SensorReplyGenerationResult(reason="client_unavailable", branch="guard")
+                self._log_info("[Sensor] Received paired foreground window")
+            else:
+                capture_target = self._sensor_vision_capture_target()
+                if take_screenshot_base64 is None:
+                    from modules.vision.capture import take_screenshot_base64
+                try:
+                    image_base64 = await asyncio.to_thread(take_screenshot_base64, 1024, capture_target)
+                except TypeError:
+                    # Older local adapters without target arguments.
+                    image_base64 = await asyncio.to_thread(take_screenshot_base64)
+                if not image_base64:
+                    return SensorReplyGenerationResult(reason="empty_screenshot", branch="vision")
+            if self.desktop_locked():
+                return SensorReplyGenerationResult(reason="desktop_locked", branch="guard")
 
             focus_after = revalidate_focus_for_sensor(
                 event_title=clean_title,
@@ -718,7 +744,7 @@ class SensorEventService:
                 branch="vision",
             )
         except Exception as exc:
-            self._log_warning(f"Vision failed: {exc}")
+            self._log_warning(f"Vision failed: {type(exc).__name__}")
             return SensorReplyGenerationResult(reason="failed", branch="vision")
 
     def build_text_prompt(
@@ -803,6 +829,8 @@ class SensorEventService:
         active_title_getter: Optional[Callable[[], str]] = None,
         take_screenshot_base64: Optional[Callable[..., str]] = None,
     ) -> SensorReplyGenerationResult:
+        if self.desktop_locked():
+            return SensorReplyGenerationResult(reason="desktop_locked", branch="guard")
         # 非自身窗口：生成前先确认焦点还在事件窗口，避免串台。
         if category != "self":
             focus = revalidate_focus_for_sensor(
@@ -870,7 +898,7 @@ class SensorEventService:
                 )
                 if vision_generation.reply:
                     return vision_generation
-                if vision_generation.reason == "focus_mismatch":
+                if vision_generation.branch == "guard":
                     return vision_generation
                 self._log_info(
                     f"ℹ️ [Sensor] 视觉生成未产出回复，回退文本: reason={vision_generation.reason}"

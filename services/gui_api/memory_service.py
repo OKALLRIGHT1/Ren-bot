@@ -754,12 +754,12 @@ class MemoryGuiService:
         query: str = "",
         limit: int = 30,
     ) -> Dict[str, Any]:
-        collection = self._legacy_vector_collection()
-        if collection is None:
-            return {"ok": False, "error": "legacy_vector_unavailable"}
         query = str(query or "").strip()
         limit = max(1, int(limit or 30))
         try:
+            collection = self._legacy_vector_collection()
+            if collection is None:
+                return {"ok": False, "error": "legacy_vector_unavailable"}
             if query:
                 result = collection.query(
                     query_texts=[query],
@@ -807,7 +807,7 @@ class MemoryGuiService:
         if cached is not None:
             return cached
         try:
-            import chromadb
+            from modules.chroma_runtime import open_chroma_client
 
             from config import EMBEDDING_CONFIG, MEMORY_DB_PATH, MODELS
             from modules.embeddings import (
@@ -824,7 +824,7 @@ class MemoryGuiService:
                 runtime_settings=load_runtime_settings(),
                 legacy_config=EMBEDDING_CONFIG,
             )
-        client = chromadb.PersistentClient(path=MEMORY_DB_PATH)
+        client = open_chroma_client(MEMORY_DB_PATH)
         collection = client.get_or_create_collection(
             name="waifu_memory_advanced",
             embedding_function=ChromaEmbeddingFunction(service),

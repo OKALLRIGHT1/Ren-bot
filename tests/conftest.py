@@ -3,6 +3,11 @@ import os
 
 import pytest
 
+from modules.chroma_runtime import prepare_windows_runtime
+
+# Test modules can import PySide6 during collection, before fixtures run.
+prepare_windows_runtime()
+
 
 @pytest.fixture(scope="session", autouse=True)
 def qt_application_lifetime():
