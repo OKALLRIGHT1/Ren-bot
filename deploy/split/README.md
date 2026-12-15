@@ -32,7 +32,7 @@
    .venv\Scripts\python.exe boot.py --init-desktop-key
    ```
 4. 启动独立大脑：
-   - **EXE 方式**：直接双击 `Live2D-Suzu-Brain.exe`（或 `Live2D-Suzu.exe --mode brain`）
+   - **EXE 方式（推荐）**：从 [GitHub Releases (v2.0.0)](https://github.com/OKALLRIGHT1/Ren-bot/releases/latest) 下载 `Live2D-Suzu-Brain.exe` 放入根目录并双击（或 `Live2D-Suzu.exe --mode brain`）
    - **命令行方式**：
      ```powershell
      .\deploy\split\split.ps1 -Mode Brain -Python .venv\Scripts\python.exe
@@ -50,7 +50,7 @@
 2. 将大脑生成的 `desktop.key` 通过安全通道（如 `scp`）复制到主力电脑的 `data/desktop.key`。
 3. 配置到大脑主机的 SSH 免密登录（在 `~/.ssh/config` 中配置别名，如 `my-brain-host`）。
 4. 启动远程桌面客户端：
-   - **EXE 方式（推荐）**：直接双击 `Live2D-Suzu-Client.exe`（首次未配置 SSH 别名时会自动弹出图形化设置向导，填完保存即可）
+   - **EXE 方式（推荐）**：从 [GitHub Releases (v2.0.0)](https://github.com/OKALLRIGHT1/Ren-bot/releases/latest) 下载 `Live2D-Suzu-Client.exe`、`Live2D-Suzu-Setup.exe` 与 `live2d-enhanced.exe`，先运行 `Live2D-Suzu-Setup.exe` 填好 SSH 别名，之后直接双击 `Live2D-Suzu-Client.exe`
    - **命令行方式**：
      ```powershell
      .\deploy\split\split.ps1 -Mode Client -Target my-brain-host -WithLive2D -Python .venv\Scripts\python.exe

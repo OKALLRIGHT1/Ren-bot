@@ -2,10 +2,17 @@
 
 接手只看**当前事实**。接线与收敛批次以 `docs/architecture/README.md` 为准。安全未闭环见 `docs/SECURITY_REMEDIATION_PLAN.md`。
 
-## 当前结构
+## 当前结构（v2.0）
 
-- Python 推荐入口：`main.py` 守护进程 → `boot.py` → `core/application.py`；`boot.py` 仅用于临时调试核心进程。
-- Windows 一键安装/启动：`setup_env.py`（`安装环境.bat` / `启动.bat` / `启动-无窗口.vbs`）；就绪标记 `.suzu-ready`。
+- **启动与分发（单机 / 跨机统一架构）**：
+  - 入口：`boot.py` 支持 4 种模式——单机一体（默认）、单机双进程（`--split-qt`）、独立 24×7 无头大脑（`--brain-server`）、独立远程桌面客户端（`--connect-qt --with-live2d`）；`main.py` 仍可作守护入口。
+  - Windows EXE 启动器：`launcher.py` + `Live2D-Suzu.spec` + `build_launchers.ps1` 同源构建 4 个角色化无黑框 EXE（`Live2D-Suzu.exe` / `Live2D-Suzu-Brain.exe` / `Live2D-Suzu-Client.exe` / `Live2D-Suzu-Setup.exe`，支持 `launch_mode.json` 图形化切换模式；成品发布于 GitHub Releases `v2.0.0`）。
+  - 依赖分层：`requirements.txt`（单机全家桶）、`requirements-brain.txt`（无 PySide6 独立大脑）、`requirements-client.txt`（无 ChromaDB 轻量客户端）。
+- **跨机大脑 / 客户端与设备路由**：
+  - 配对通道：`integrations/desktop_server.py` ↔ `modules/gui/attached_chat.py`（127.0.0.1:18098，HMAC-SHA256 双向认证，跨机经 `deploy/split/client_supervisor.py` 维护 SSH 隧道）。
+  - 客户端能力：`modules/gui/attached_tray.py` 集成 `RemoteBrainBridge`（健康、久坐、模式、换装、徽章）、本地 Sherpa-ONNX 麦克风语音输入、Live2D 自动拉起、一键 **`🔄 重启客户端`**（不断开 SSH 与 Live2D）与 **`🧠 重启远程大脑`**。
+  - 跨机全局设备路由：`services/device_routing.py` + `services/host_device_ops.py` + `modules/gui/client_device.py`；机器数据、音量/亮度/锁屏控制、主动截屏共用全局默认目标（`auto` / `client` / `brain`，持久化于 `data/device_routing.json`），支持对话单次覆盖、持久化客户端授权开关、锁屏/勿扰跳过与空白黑屏过滤。
+  - 独立大脑 Live2D 休眠：无 Live2D 连接时大脑自动抑制渲染/动作推送与无效语音播报，主电脑关机后 QQ 与后台任务照常运行。
 - 默认桌面和 QQ 对话由 `ChatService.process()` 进入 `UnifiedAgentLoop`。传感器或关闭 V2 时走兼容编排。当前接线见 [V2 总览](docs/architecture/V2_SYSTEM_OVERVIEW_AND_RESUME.md)。
 - 插件系统：`modules/plugin_manager.py` 和 `plugins/`。窄口：`knowledge` / `gateway` / `tts` / `app`；`brain` 仍在。**不再**注入 `ctx["chat_service"]` 或 `ctx["skills"]`。
 - Qt 桌面设置中心：`modules/gui/`；记忆/知识页走 `services/gui_api/`。
@@ -28,7 +35,7 @@
 - 近史 Task 12 Planner 未做：`docs/superpowers/plans/2026-08-05-conversation-continuity.md`。
 - 工具轮部分 function call（兼容路径默认 dual；P4b 已撤 `ctx["chat_service"]`；第三波 schema 见计划 P7）：`docs/superpowers/plans/2026-08-21-tool-calling-function-call.md`。
 - 灾害预警属于可选插件计划，验收入口为 `plugins/disaster_warning/plugin.py`，当前审查的安装未包含该插件。
-- Web 控制台位于 `/webui/`：内置 5 套主题（默认清新浅色「晴空水波」），动态展示当前角色徽章、角色日记手账、主动陪伴与心跳（Master QQ 统一同步自 QQ 网关配置）、独立「信息查询中心」（`/gui/info-sources/*`）、模型 5 槽位路由与 Token 可观测面板；抽卡能力随兼容插件的安装和启停显示。
+- Web 控制台位于 `/webui/`：内置 5 套主题（默认清新浅色「晴空水波」），覆盖角色日记手账、陪伴与心跳、信息查询中心、**核心记忆与向量管理**（`MemoryTab`）、**本地知识库**（`KnowledgeTab`）、**QQ 网关配置**（`QqGatewayTab`）、**感知规则与跨机默认电脑路由**（`SensorsRulesTab`）、**表达库与表情包缩略图管理**（`ExpressionMemeTab` + `/gui/meme-pack/file`）、模型 5 槽位路由与 Token 可观测面板。
 - 视觉与陪伴闭环：屏幕视觉查岗显式走 `multimodal_chat_chain()`（跳过纯文本旧缓存，`openai_responses` 透传 `input_image`）；`SmartMemoryManager` 待反刍对话持久化到 `_sleep_queue`（重启不丢、单轮空闲 1 小时可整理）；`CompanionMind` + `HeartbeatEngine` 支持按角色/星期/实况天气生成每日 4 时段独立小日常（`day_scenes`）、首次轻问候、跨端 QQ 离席衔接与表情包联动；久坐弹窗与主动提醒融入当前角色口吻。
 - 启动隔离：静音模式下不探测 GPT-SoVITS；已禁用插件仅暴露元数据、不加载执行代码；每日日记生成带分段与总超时保护（20s / 55s）。
 - 减重规则：`docs/architecture/project_slimdown.md`。体量请现测，不要信旧表。
@@ -37,7 +44,8 @@
 
 ### 用户 / 运维
 
-- `README.md`：介绍与启动
+- `README.md`：v2.0 介绍、单机/跨机模式与 Releases 下载
+- `deploy/split/README.md`：跨机分离部署指南（独立大脑 + 远程客户端）
 - `MCP_QQ_SETUP_GUIDE.md`：QQ / NapCat / MCP
 - `docs/TROUBLESHOOTING.md`：排查
 - `docs/ESP32_TFT_QUICKSTART.md` / `docs/EMBEDDED_ASSISTANT_PLAN.md`：硬件（暂缓，保留）

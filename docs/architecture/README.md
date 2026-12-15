@@ -31,11 +31,18 @@
 
 `VISION_MODE` 默认 `separate`（先描述再说话）。一次看图就说：环境变量 `VISION_MODE=direct`。
 
-### 独立运行的大脑和主动连接的 Qt
+### 独立运行的大脑和主动连接的 Qt（v2.0）
 
-可选入口与下文的同机托管模式并存。大脑端运行 `python boot.py --init-desktop-key` 生成配对文件，再用 `python boot.py --brain-server` 启动。客户端用同一份配对文件执行 `python boot.py --connect-qt`。默认端口为 127.0.0.1:18098，跨机使用 SSH 隧道。具体步骤、文件位置、验收和回退见 [Windows M720q 接入任务单](../../deploy/m720q/README.md)。
+可选入口与下文的同机托管模式并存。大脑端运行 `python boot.py --init-desktop-key` 生成配对文件，再用 `python boot.py --brain-server`（或双击 `Live2D-Suzu-Brain.exe`）启动。客户端用同一份配对文件执行 `python boot.py --connect-qt --with-live2d`（或经 `deploy/split/client_supervisor.py` / `Live2D-Suzu-Client.exe` 自动维护 SSH 隧道）。默认端口为 `127.0.0.1:18098`（配对桌面流）、`127.0.0.1:8097`（WebUI / HTTP 控制）、`127.0.0.1:18096`（Live2D 通道）。完整跨机部署步骤见 [跨机分离部署指南](../../deploy/split/README.md)。
 
-客户端保留原生悬浮球和文字聊天，支持停止、开启新话题和断线重连。独立大脑由运行它的电脑管理，退出 Qt 不会关闭大脑。独立通道不接受设置写入、设备指令或进程管理操作。没有迁移现有数据、QQ 或 Live2D。接入测试使用 `python -m pytest -q tests/test_attached_qt.py tests/test_qt_split.py`。
+- **客户端功能**：保留原生悬浮球、文字聊天、停止生成、新话题与断线重连；接入 `RemoteBrainBridge`（健康状态、久坐计时、角色徽章、模式、勿扰、TTS、换装与 WebUI 入口）、本机 Sherpa-ONNX 麦克风语音输入、可选自动拉起本机 `live2d-enhanced.exe`，并支持 **`🔄 重启客户端`**（不断开 SSH 隧道与 Live2D）及 **`🧠 重启远程大脑`**（独立 `--brain-server` 支持退出码 `100` 原地自拉起）。
+- **Live2D 休眠**：远程客户端与 Live2D 断开后，大脑自动抑制渲染推送与本地无效语音播报，QQ 机器人、记忆与定时任务保持 24×7 运行。
+- **跨机全局设备路由与客户端代理**：
+  - 由 `services/device_routing.py`、`services/host_device_ops.py` 与客户端 `modules/gui/client_device.py` 协同实现，复用 `18098` HMAC 加密通道发送一次性、不入回放历史队列的 `device_request` / `device_response`。
+  - 硬件监控（`system_monitor`）、音量/亮度/锁屏控制、主动截屏（`vision` / `qq_screenshot`）共用一个持久化全局默认目标（`auto` / `client` / `brain`，存于 `data/device_routing.json`），并支持对话/QQ 单次指定覆盖。
+  - 客户端提供持久化权限开关（硬件与控制、远程主动截屏），主动截屏在锁屏、非交互桌面或勿扰模式下自动跳过；大脑端本机默认 `local_capture_allowed()` 仍为关闭，仅在显式路由至 `brain` 时按需截屏并自动过滤全黑/空白帧。
+  - 后台停留视觉查岗仍由 `modules/gui/authorized_capture.py` 保持独立的一次性前台窗口单次运行授权。
+- **回归测试**：`python -m pytest -q tests/test_attached_qt.py tests/test_qt_split.py tests/test_desktop_capture.py tests/test_device_routing.py tests/test_launcher.py`。
 
 ### 同一台电脑上的 Qt 和大脑
 

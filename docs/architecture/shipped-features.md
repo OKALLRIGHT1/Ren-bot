@@ -70,3 +70,11 @@
 - 增强版已连接时不再本地抢弹；稍后/关闭 `POST /gui/sedentary/ack`，与 Python `_sedentary_user_suppressed_until` 对齐。未连接时 Rust 仍可独立弹窗，Python 无前端则 Qt 兜底。
 - 弹窗正文只用模板，不用 LLM。角色口头提醒仍走 `send_active_alert` → 气泡 + TTS。
 - 顶部工作时长文案为「工作了多久」。控制中心连上后端后以 `GET/POST /gui/sedentary` 为准。
+
+## v2.0 跨机大脑 / 客户端分离、统一 EXE 与跨机设备路由（2026-12-15）
+
+- **单仓库四模式 & 统一 EXE 启动器**：`launcher.py` + `build_launchers.ps1` 同源打包 `Live2D-Suzu.exe`（单机一体默认）、`Live2D-Suzu-Brain.exe`（独立大脑）、`Live2D-Suzu-Client.exe`（远程客户端 + SSH 监督）、`Live2D-Suzu-Setup.exe`（图形化模式向导，写入 `launch_mode.json`）；依赖拆分为 `requirements.txt` / `requirements-brain.txt` / `requirements-client.txt`。
+- **远程客户端完备化与双向重启**：`modules/gui/attached_tray.py` 通过 `RemoteBrainBridge` 补齐健康中心、久坐计时、角色徽章、模式、勿扰、TTS、换装、本地 Sherpa-ONNX 语音输入与 Live2D 自动拉起；`deploy/split/client_supervisor.py` 监听退出码 `100` 实现客户端无缝重启且不断开 SSH 隧道；独立 `--brain-server` 支持原地自拉起重启。
+- **跨机全局设备路由**：`services/device_routing.py`、`services/host_device_ops.py`、`modules/gui/client_device.py` 与 `integrations/desktop_server.py` 扩展 `device_capabilities` / `device_request` / `device_response`（不入回放历史、按 `SUZU_VISION_CLIENT_HOST` 绑定与会话 grant 校验）。硬件查询、音量/亮度/锁屏、主动截屏共用持久化全局默认目标（`auto` / `client` / `brain`）并支持对话临时覆盖；客户端托盘和 WebUI 均可一键切换与实时查询硬件状态。
+- **Web 控制台 v2.0 补全**：新增记忆管理（`MemoryTab`）、知识库（`KnowledgeTab`）、QQ 网关（`QqGatewayTab`）、感知规则与跨机设备路由（`SensorsRulesTab`）、表达库与表情包缩略图墙（`ExpressionMemeTab` + `/gui/meme-pack/file`）。
+- **Live2D 离线休眠**：`modules/live2d_transport.py`、`modules/emotion_controller.py` 与 `core/application.py` 在无 Live2D 客户端连接时自动抑制动作/渲染推送与无效语音播报，避免后台报错与空耗。
