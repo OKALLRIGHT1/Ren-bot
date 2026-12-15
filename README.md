@@ -10,6 +10,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/OKALLRIGHT1/Ren-bot/releases/latest"><strong>📦 前往 Releases 下载 v2.0.0 EXE 启动器与 Live2D 桌宠渲染器</strong></a>
+</p>
+
+<p align="center">
   <img src="assets/readme/desktop.png" width="360" alt="Live2D 桌面形象预览">
 </p>
 
@@ -86,10 +90,12 @@ flowchart LR
    copy .env.example .env
    ```
    编辑 `.env` 填入至少一个 OpenAI 兼容模型密钥（如 DeepSeek / OpenAI / Gemini / Ollama）；也可留空，首次启动后直接在图形化设置中心 / Web 控制台填写并一键测速。
-3. **（可选）放置 Live2D 桌面渲染器**：
-   将 `live2d-enhanced.exe` 放在项目根目录（或 `frontend/` 目录，或在 `.env` 中设置 `SUZU_LIVE2D_EXE`）。未放置时程序照常运行聊天、WebUI 与 QQ 机器人。
+3. **下载 EXE 启动器与 Live2D 桌面渲染器（无需自行编译）**：
+   前往 [GitHub Releases (v2.0.0)](https://github.com/OKALLRIGHT1/Ren-bot/releases/latest) 直接下载：
+   - **启动器**：下载 `Live2D-Suzu.exe`（以及按需下载 `Live2D-Suzu-Setup.exe`）放入项目根目录；
+   - **Live2D 桌面渲染器（可选）**：下载 `live2d-enhanced.exe` 放入项目根目录或 `frontend/` 目录（也可在 `.env` 中通过 `SUZU_LIVE2D_EXE` 指定路径）。未放置时程序照常运行聊天、WebUI 与 QQ 机器人。
 4. **启动程序**：
-   - **Windows EXE 启动（推荐）**：直接双击 **`Live2D-Suzu.exe`**（首次从源码编译见下方「编译 EXE 启动器」）
+   - **Windows EXE 启动（推荐）**：直接双击 **`Live2D-Suzu.exe`**（如需自己重新编译 EXE，见下方「方式三」）
    - **命令行启动**：
      ```bash
      .venv\Scripts\python.exe boot.py
@@ -104,11 +110,12 @@ flowchart LR
    - 安装精简后端依赖（无需 PySide6）：`pip install -r requirements-brain.txt`
    - 复制配置模板：`copy deploy\split\brain.env.example .env`
    - 生成唯一配对密钥：`python boot.py --init-desktop-key`（生成 `data/desktop.key`，请勿泄露）
-   - 双击 **`Live2D-Suzu-Brain.exe`** 启动独立大脑。
+   - 从 [GitHub Releases](https://github.com/OKALLRIGHT1/Ren-bot/releases/latest) 下载 **`Live2D-Suzu-Brain.exe`** 放入根目录并双击启动独立大脑。
 2. **客户端（主力电脑）**：
    - 安装轻量客户端依赖（无需 ChromaDB / Playwright）：`pip install -r requirements-client.txt`
    - 将大脑生成的 `data/desktop.key` 安全复制到主力电脑的 `data/desktop.key`
    - 配置到大脑主机的 SSH 免密登录（`~/.ssh/config`）
+   - 从 [GitHub Releases](https://github.com/OKALLRIGHT1/Ren-bot/releases/latest) 下载 **`Live2D-Suzu-Client.exe`**、**`Live2D-Suzu-Setup.exe`** 与 **`live2d-enhanced.exe`**（放根目录或 `frontend/`）
    - 运行 **`Live2D-Suzu-Setup.exe`** 选择「独立远程客户端」并填入 SSH 别名，之后每次双击 **`Live2D-Suzu-Client.exe`** 即可自动拉起加密隧道、Qt 遥控窗与 Live2D 桌宠。
 
 完整跨机步骤、端口说明与排障指南详见 [deploy/split/README.md](deploy/split/README.md)。
