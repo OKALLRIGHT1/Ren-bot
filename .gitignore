@@ -121,10 +121,12 @@ _review_scan.py
 # =========================
 # Local-only project areas / Plugins
 # =========================
+PROJECT_STATUS.md
 /docs/*
+!/docs/TROUBLESHOOTING.md
 !/docs/architecture/
 /docs/architecture/*
-!/docs/architecture/V2_SYSTEM_OVERVIEW_AND_RESUME.md
+!/docs/architecture/V2_SYSTEM_OVERVIEW.md
 scripts/
 dev_scripts/
 tmp_magic_daily/

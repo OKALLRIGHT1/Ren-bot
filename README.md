@@ -180,11 +180,11 @@ live2d-llm/
 ├── plugins/                 # 5 个内置核心插件（search / web_reader / memory_tools / vision / meme_pack）
 ├── webui/                   # Companion Web 控制台前端（React + TypeScript + Vite）
 ├── deploy/split/            # 跨机分离通用部署模板与 SSH 客户端监督器
-├── docs/architecture/       # 系统架构文档（V2_SYSTEM_OVERVIEW_AND_RESUME.md）
+├── docs/architecture/       # 系统架构文档（V2_SYSTEM_OVERVIEW.md）
 └── tests/                   # 自动化单元测试套件
 ```
 
-更多底层架构细节请参阅 [V2 系统总览](docs/architecture/V2_SYSTEM_OVERVIEW_AND_RESUME.md)。
+更多底层架构细节请参阅 [V2 系统总览](docs/architecture/V2_SYSTEM_OVERVIEW.md)。
 
 ---
 

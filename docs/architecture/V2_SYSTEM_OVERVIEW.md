@@ -1,6 +1,6 @@
-# Live2D AI Companion V2 系统架构与运作全景（含简历/面试指南）
+﻿# Live2D-Suzu (Ren-bot) V2 系统架构与运作全景
 
-> 本文档完整说明当前 V2 微内核架构下，系统如何完成「桌面 + QQ 多端实时交互、高缓存命中多模型推理、插件/MCP/副脑扩展、智能记忆 2.0、连续情感与自主心跳陪伴」的全链路运作，并在文末提供可直接用于简历与技术面试的表达模板。
+> 本文档说明当前 V2 微内核架构下，系统如何完成「单机/跨机多端交互、高缓存命中多模型推理、插件/MCP 扩展、智能记忆 2.0、连续情感与自主心跳陪伴」的全链路运作。
 
 ---
 
@@ -219,45 +219,16 @@ sequenceDiagram
    - **强防打扰护栏**：本地快速门槛 + 每日上限 + 最短冷却 + 免打扰模式（`DND_MODE`）+ 夜间静默时段；并在 **生成前检查资格，最终投递前复核状态**（含渠道变更检测 `channel_changed`、开关、夜间静默与是否刚开口说话）。
    - **统一配置**：Master QQ 自动同步自 QQ 网关配置（单一数据源）；所有心跳策略可在 WebUI「主动陪伴与心跳」及桌面设置页实时热生效。
 
----
-
-## 6. 简历写法与面试准备指南
-
-### 6.1 简历项目描述（精简版 · 适合一页简历）
-
-> **多端 AI 陪伴与插件化 Agent 系统（Live2D Companion & QQ Bot）** | 独立设计与架构重构  
-> **技术栈**：Python (`asyncio`, `httpx`, `PySide6`, `SQLite`)、OpenAI Chat / Responses / Gemini Native、Function Calling、MCP、Live2D
-> - **微内核 Agent 架构重构**：设计并落地单一事件驱动 `UnifiedAgentLoop` 与 `ExtensionBus` 扩展总线，统一纳管外部插件库、MCP Server 工具与异步 SubAgent 副脑，将工具注册、失效和会话调用集中到扩展总线；引入渐进式工具发现（`tool_search`）、只读工具 `asyncio.gather` 并发执行及高危操作 `ActionGate` 权限确认。
-> - **多协议异步推理、路由降本与可观测性**：基于 `httpx` HTTP/2 连接池统一封装 OpenAI Chat、OpenAI Responses 与 Gemini Native 三协议流式/非流式传输，支持 5 槽位任务路由（主对话 / 轻量后台 / 识图 / 搜索 / 画图）与无损多级旧路由回退；设计 4 层字节稳定 `PromptComposer` 保障 KV Prefix Cache 命中率，并落地 SQLite Token 账本与开发者监控面板（支持全协议 `cached_tokens` 命中率、按模型/场景成本归因与单价省钱估算）。
-> - **智能记忆 2.0 与自主陪伴引擎**：实现常驻核心记忆块、双时间线状态失效（`valid_until` / `superseded`）与后台空闲期 Sleep-Time 增量记忆反刍（零聊天延迟、并发写保护）；构建连续情感状态机与自主心跳引擎，支持离桌自动路由至 QQ 私聊、多层免打扰防误触及 GUI 实时配置；建立基于 `ActorContext` 的多人身份与桌面同步隔离体系，配套 255+ 自动化单元测试保障核心链路稳定性。
 
 ---
 
-### 6.2 简历项目描述（详细展开版 · 适合 AI Agent / 后端开发岗）
+## 6. v2.0 跨机大脑 / 客户端分离与设备路由
 
-> 可在精简版基础上补充以下量化/细节表述（均对应真实代码与测试）：
-> - **流式体验与容错**：实现流式首字情绪标签解析实时驱动 Live2D 表情、多气泡（`||`）自然切分、同会话抢话取消（`asyncio.Event`）及中途断流安全中止（防止截断半句污染记忆与情感状态），并在流结束前完成精准 Token 用量记账（兼容 `prompt_tokens` 与 Responses API `input_tokens`）。
-> - **多端安全与隐私隔离**：通过 `ActorContext` + `ChannelProfile` 精细区分本地桌面、Master QQ 私聊、Master 群聊与外部联系人/群成员，做到“群聊与私聊一致的自然交互与按人区分记忆，同时严格限定仅 Master 同步桌面状态、待办与高危副脑”。
-> - **工程化与质量保障**：主仓库与外部插件仓库解耦维护，编写 253 项自动化单测覆盖多协议转换、并发工具调度、双时间线记忆失效、Sleep-Time 并发增量整理、多人隔离、断流中止及心跳路由调度。
+核心文件：`boot.py`、`launcher.py`、`integrations/desktop_server.py`、`modules/gui/attached_tray.py`、`modules/gui/client_device.py`、`services/device_routing.py`、`services/host_device_ops.py`
 
----
-
-### 6.3 面试官高频追问 & 答题要点（可直接背诵思路）
-
-1. **Q：你的 4 层 Prompt 设计是怎么提升 KV Prefix Cache 命中率的？踩过什么坑？**
-   - **答法**：把时间、实时心情、RAG 召回全部从 System 顶部剥离，L0/L1 保持字节稳定；**真实踩坑点**是早期把 L3 动态快照做成尾随 `role: system`，结果发现 Gemini Native (`systemInstruction`) 和 OpenAI Responses (`instructions`) 会把所有 `system` 消息统一提顶，直接击穿前缀缓存，且 DeepSeek 严格网关对中后段 `system` 易报 400。最终将 L3 内嵌到最后一条 `user` 消息头部，并在传输层限制只提顶开头连续的 `system`，彻底解决跨厂商缓存与协议兼容问题。
-
-2. **Q：插件和 MCP 工具一多，全塞进 `tools` 参数里上下文爆炸、模型选错怎么办？**
-   - **答法**：采用 Progressive Discovery（渐进式发现）：每轮仅常驻 4–5 个高频核心工具（记忆、搜索、`tool_search`、副脑），其余插件与 MCP 工具折叠成一行目录提示；模型通过 `tool_search`（支持英文关键词 + 中文 2-gram 模糊打分）按需解锁目标工具，下一 Step 动态加入 `tools` 列表并执行。同时对 MCP 工具名做 `mcp__server__tool` 正则清洗以满足不同厂商的严格函数名校验。
-
-3. **Q：后台 Sleep-Time 整理记忆时，如果用户刚好发新消息进来，会不会被覆盖或丢失？**
-   - **答法**：早期粗暴清空整个缓冲队列确实会丢消息。后来改造成**有界增量批处理**：每次只取队列最早 20 条送去异步摘要，加锁记录该批对象引用 `id(turn)`，待模型返回并成功写回 L1 核心记忆后，仅通过集合差集移除已处理的这批记录，期间新到达的对话和剩余排队消息完整保留到下一批；如果模型异常或返回非法 JSON 则保留队列并进入冷却退避，避免死循环刷接口。
-
-4. **Q：你们如何同时做好“群聊/他人私聊都能自然交互”和“主人隐私与高危操作绝对不泄露”？**
-   - **答法**：把「交互模式」和「主体权限」解耦。用统一的 `ActorContext` 识别主体身份（`LOCAL` / `QQ_OWNER` / `QQ_OTHER`）与渠道（桌面 / 私聊 / 群聊），按 `person_id` 隔离记忆，按 `has_owner_task_access` 守住 Master 私有边界（本地桌面传感器上下文、Master 待办、高危 `SubAgent`、`ActionGate` 权限以及 `CompanionMind` 全局状态与桌面活跃计时）。这样既能让她在群里和他人私聊里分清每个人、保持自然人设，又能保证只有 Master 的消息才同步桌面且绝不在公开群聊泄露隐私。
-
-5. **Q：流式请求在多模型路由下有哪些容易忽略的边界 Bug？**
-   - **答法**：举 3 个亲手修过的真实坑：① **消费端提前 `break` 导致漏记账**——把冷却清理、成功统计与 `usage` 登记前置到 `yield finish` 之前，且取消的请求不记成功；② **流式函数名分片截断**——某些代理会把工具名拆成多个 SSE delta，需要安全拼接同时防部分非标代理重复回传全名；③ **中途断流污染记忆**——已吐出部分文本后断网时显式发出 `finish(finish_reason="error")`，主循环将其判为中断，关闭 UI 流并跳过记忆/情感写入。
-
-6. **Q：你怎么验证你的 Prefix Cache 优化和模型路由降本真的有效？**
-   - **答法**：在内核统一调用层落地了持久化 SQLite Token 账本（`TokenUsageStore`）与开发者监控面板，统一提取三大协议的缓存命中字段（OpenAI `prompt_tokens_details.cached_tokens`、DeepSeek `prompt_cache_hit_tokens`、Responses `input_tokens_details.cached_tokens`、Gemini `cachedContentTokenCount`），按模型、按 `caller`（陪聊 / 心跳 / 反刍 / 看门人）和按日聚合展示真实缓存命中率与估算节省金额；同时把高频低复杂度后台任务（心跳、看门人、记忆反刍、摘要）统一归口到「轻量/后台（`summary`）」便宜模型路由，并通过多级回退链兼容所有历史插件，实现可量化的成本治理。
+1. **单机 / 跨机统一部署**：
+   - 同一仓库支持单机一体（`Live2D-Suzu.exe`）、单机双进程（`--split-qt`）、独立 24×7 无头大脑（`Live2D-Suzu-Brain.exe` / `--brain-server`）与独立远程桌面客户端（`Live2D-Suzu-Client.exe` / `--connect-qt --with-live2d`）。
+   - 远程客户端与大脑经 `127.0.0.1:18098` HMAC-SHA256 双向认证配对通道和 SSH 隧道通信；主电脑关机后大脑自动进入 Live2D 休眠，QQ 机器人与记忆任务继续 24 小时运行。
+2. **跨机全局设备路由与客户端代理**：
+   - 硬件状态查询、音量/亮度/锁屏控制、主动截屏共用持久化全局默认目标（`auto` / `client` / `brain`，存于 `data/device_routing.json`），支持对话单次覆盖。
+   - 主电脑客户端提供持久化授权开关与锁屏/勿扰/全黑画面跳过保护，同时支持托盘一键「重启客户端」（不断开 SSH 隧道与 Live2D）及「重启远程大脑」。
