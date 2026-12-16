@@ -722,6 +722,11 @@ class AttachedTray(QtChatTrayApp):
         proc = launch_live2d_renderer(self._root, gui_http_url=self._gui_http_url)
         if proc is not None:
             self._live2d_proc = proc
+            if self._remote_bridge is not None:
+                # Live2D renderer typically finishes booting & WS handshake in 4-10s;
+                # refresh status promptly so the health dot turns green without waiting 30s.
+                QtCore.QTimer.singleShot(4500, self._remote_bridge.refresh_status_async)
+                QtCore.QTimer.singleShot(10000, self._remote_bridge.refresh_status_async)
             if notify:
                 self.append("system", "已启动本机 Live2D 桌宠（渲染模式）。")
         elif notify:

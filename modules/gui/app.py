@@ -209,6 +209,8 @@ class QtChatTrayApp(QtCore.QObject):
         self.screen_sensor = None
         self._runtime_health_dialog = None
         self._last_health_rows = None  # 首次快照只记录基线，不补发历史故障
+        self._health_started_at = time.monotonic()
+        self._announced_health_failures: set[str] = set()
 
         # --- 内部状态 ---
         self._is_ball_mode = True
@@ -797,45 +799,69 @@ class QtChatTrayApp(QtCore.QObject):
         )
         self._notify_health_transitions(rows)
 
+    _STARTUP_FRONTEND_COMPONENTS = frozenset({"live2d_ws", "rust_activity"})
+    _STARTUP_FRONTEND_GRACE_SEC = 25.0
+
     def _notify_health_transitions(self, rows: list) -> None:
         """对比上次快照，只在组件进入/脱离异常态时各提示一次。"""
         fail_states = {"offline", "degraded"}
         current = {row["component"]: row for row in rows if row["state"] != "disabled"}
         last = self._last_health_rows
-        self._last_health_rows = current
         if last is None:
+            # 远程客户端首帧拉取完成前 snapshot 为空；等拿到首批真实组件后再记基线。
+            if not current:
+                return
+            self._last_health_rows = current
             return
+        self._last_health_rows = current
         if last == current:
             return
         now = time.time()
+        in_startup_grace = (
+            time.monotonic() - float(getattr(self, "_health_started_at", 0.0))
+            < self._STARTUP_FRONTEND_GRACE_SEC
+        )
+        announced_failures = getattr(self, "_announced_health_failures", None)
+        if announced_failures is None:
+            announced_failures = self._announced_health_failures = set()
         for key, row in current.items():
             was_failing = last.get(key, {}).get("state") in fail_states
             if row["state"] in fail_states and not was_failing:
+                if in_startup_grace and key in self._STARTUP_FRONTEND_COMPONENTS:
+                    continue
                 self._announce_health(row, recovered=False, now=now)
             elif row["state"] == "healthy" and was_failing:
-                self._announce_health(row, recovered=True, now=now)
+                if key in announced_failures:
+                    self._announce_health(row, recovered=True, now=now)
         # 上次异常、这次消失的组件视为已恢复（比如被 clear 掉）
         for key, prev in last.items():
             if prev.get("state") in fail_states and key not in current:
-                self._announce_health(prev, recovered=True, now=now)
+                if key in announced_failures:
+                    self._announce_health(prev, recovered=True, now=now)
 
     def _announce_health(self, row: dict, *, recovered: bool, now: float | None = None) -> None:
         component = str(row.get("component") or "")
         component_label = row.get("component_label") or component or "组件"
         now_ts = time.time() if now is None else float(now)
         last_at = float((self._last_health_announce_at or {}).get(component) or 0.0)
+        announced_failures = getattr(self, "_announced_health_failures", None)
+        if announced_failures is None:
+            announced_failures = self._announced_health_failures = set()
         # rust 活动抖动很常见：同一组件 15 分钟内最多弹一次；闪断恢复不弹。
         min_gap = 15 * 60 if component == "rust_activity" else 3 * 60
         if recovered and component == "rust_activity":
+            announced_failures.discard(component)
             return
-        if last_at and now_ts - last_at < min_gap:
+        if not recovered and last_at and now_ts - last_at < min_gap:
             return
         self._last_health_announce_at[component] = now_ts
         if recovered:
+            announced_failures.discard(component)
             text = f"{component_label}已恢复"
             icon = QtWidgets.QSystemTrayIcon.MessageIcon.Information
             prefix = "✅"
         else:
+            announced_failures.add(component)
             summary = row.get("summary") or "状态异常"
             text = f"{component_label}异常：{summary}"
             icon = QtWidgets.QSystemTrayIcon.MessageIcon.Warning

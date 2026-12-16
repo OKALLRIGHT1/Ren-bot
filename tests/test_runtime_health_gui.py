@@ -286,3 +286,89 @@ def test_runtime_health_accessible_while_settings_open_and_in_settings_nav(monke
     gui._win.close()
     app.processEvents()
 
+
+def test_startup_empty_snapshot_and_live2d_grace_suppress_false_alerts():
+    import time
+    from modules.gui.app import QtChatTrayApp
+    from modules.gui.config import QtGuiConfig
+
+    class DynamicHealth:
+        def __init__(self):
+            self.data = {}
+
+        def snapshot(self):
+            return self.data
+
+    health = DynamicHealth()
+    gui = QtChatTrayApp(
+        lambda *_args, **_kwargs: None,
+        runtime_health=health,
+        cfg=QtGuiConfig(start_minimized_to_tray=True),
+    )
+    events = []
+    gui._announce_health = lambda row, *, recovered, now=None: (
+        gui._announced_health_failures.discard(row["component"])
+        if recovered
+        else gui._announced_health_failures.add(row["component"]),
+        events.append((row["component"], recovered)),
+    )
+
+    try:
+        # 1. Empty pre-fetch snapshot must not lock in `{}` as baseline.
+        assert gui._last_health_rows is None
+
+        # 2. First real snapshot arrives while live2d-enhanced.exe is still booting: no alert!
+        health.data = {
+            "overall": "degraded",
+            "components": {
+                "live2d_ws": {"state": "offline", "summary": "等待增强版 Live2D 事件通道"},
+                "rust_activity": {"state": "offline", "summary": "等待前端窗口活动事件"},
+                "tts": {"state": "healthy", "summary": "ok"},
+            },
+        }
+        gui.refresh_runtime_health_status()
+        assert events == []
+
+        # 3. Live2D finishes booting and connects: no spurious "已恢复" toast either.
+        health.data = {
+            "overall": "healthy",
+            "components": {
+                "live2d_ws": {"state": "healthy", "summary": "已连接"},
+                "rust_activity": {"state": "healthy", "summary": "正常"},
+                "tts": {"state": "healthy", "summary": "ok"},
+            },
+        }
+        gui.refresh_runtime_health_status()
+        assert events == []
+
+        # 4. After startup grace window, a real mid-session disconnect alerts and recovery alerts.
+        gui._health_started_at = time.monotonic() - 60.0
+        health.data = {
+            "overall": "degraded",
+            "components": {
+                "live2d_ws": {"state": "offline", "summary": "连接断开"},
+                "rust_activity": {"state": "healthy", "summary": "正常"},
+                "tts": {"state": "healthy", "summary": "ok"},
+            },
+        }
+        gui.refresh_runtime_health_status()
+        assert events == [("live2d_ws", False)]
+
+        health.data = {
+            "overall": "healthy",
+            "components": {
+                "live2d_ws": {"state": "healthy", "summary": "已连接"},
+                "rust_activity": {"state": "healthy", "summary": "正常"},
+                "tts": {"state": "healthy", "summary": "ok"},
+            },
+        }
+        gui.refresh_runtime_health_status()
+        assert events == [("live2d_ws", False), ("live2d_ws", True)]
+    finally:
+        gui._tray.hide()
+        gui._win.close()
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.processEvents()
+
+
