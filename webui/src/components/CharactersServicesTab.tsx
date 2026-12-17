@@ -1,6 +1,47 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { CheckCircle2, Play, RefreshCw, Save, Server, Sparkles, Square, Users, Volume2, VolumeX } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Server,
+  Sparkles,
+  Square,
+  Trash2,
+  Users,
+  Volume2,
+} from "lucide-react";
 import { api, type CharacterItem, type ExternalServiceItem } from "../api";
+
+interface TtsSourceItem {
+  id: string;
+  name: string;
+  type: "edge" | "openai_compatible" | "fish_audio" | "gptsovits" | "custom_http";
+  enabled: boolean;
+  voice?: string;
+  rate?: string;
+  api_base?: string;
+  api_key?: string;
+  api_key_masked?: string;
+  has_api_key?: boolean;
+  model?: string;
+  speed?: number;
+  method?: string;
+  headers_json?: string;
+  body_template?: string;
+}
+
+const SOURCE_TYPE_LABELS: Record<TtsSourceItem["type"], string> = {
+  openai_compatible: "OpenAI 兼容 / CosyVoice",
+  fish_audio: "Fish Audio",
+  edge: "Edge-TTS",
+  gptsovits: "GPT-SoVITS",
+  custom_http: "自定义 HTTP",
+};
 
 interface Props {
   onOverviewRefresh: () => void;
@@ -13,23 +54,16 @@ export const CharactersServicesTab: React.FC<Props> = ({ onOverviewRefresh }) =>
   const [busyId, setBusyId] = useState("");
   const [msg, setMsg] = useState("");
 
-  // TTS Dual Switches & Provider Config
+  // TTS Dual Switches & Ordered Source Chain
   const [ttsCfg, setTtsCfg] = useState<Record<string, unknown>>({
     desktop_tts_enabled: false,
     qq_voice_reply_enabled: false,
     qq_voice_reply_probability: 5,
-    provider: "auto",
-    edge_voice: "zh-CN-XiaoyiNeural",
-    edge_rate: "+0%",
-    cloud_api_base: "https://api.siliconflow.cn/v1",
-    cloud_api_key_masked: "",
-    has_cloud_api_key: false,
-    cloud_model: "FunAudioLLM/CosyVoice2-0.5B",
-    cloud_voice: "",
-    cloud_speed: 1.0,
-    gpt_api_base: "",
+    status: {},
   });
-  const [cloudKeyInput, setCloudKeyInput] = useState("");
+  const [ttsSources, setTtsSources] = useState<TtsSourceItem[]>([]);
+  const [editingSource, setEditingSource] = useState<TtsSourceItem | null>(null);
+  const [isNewSource, setIsNewSource] = useState(false);
   const [testText, setTestText] = useState("你好呀，这是当前语音合成模型的测试声音。");
   const [testAudioUrl, setTestAudioUrl] = useState("");
   const [testMeta, setTestMeta] = useState("");
@@ -50,11 +84,106 @@ export const CharactersServicesTab: React.FC<Props> = ({ onOverviewRefresh }) =>
       }
       if (ttsRes.ok && ttsRes.data) {
         setTtsCfg((prev) => ({ ...prev, ...ttsRes.data }));
+        if (Array.isArray(ttsRes.data.sources)) {
+          setTtsSources(ttsRes.data.sources as TtsSourceItem[]);
+        }
       }
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const persistSources = async (nextList: TtsSourceItem[], successMsg: string) => {
+    setBusyId("tts:save");
+    setMsg("");
+    try {
+      const res = await api.saveTtsConfig({
+        desktop_tts_enabled: Boolean(ttsCfg.desktop_tts_enabled),
+        qq_voice_reply_enabled: Boolean(ttsCfg.qq_voice_reply_enabled),
+        qq_voice_reply_probability: Number(ttsCfg.qq_voice_reply_probability ?? 5),
+        sources: nextList,
+      });
+      if (res.ok && res.data) {
+        setTtsCfg((prev) => ({ ...prev, ...res.data }));
+        if (Array.isArray(res.data.sources)) {
+          setTtsSources(res.data.sources as TtsSourceItem[]);
+        }
+        setMsg(successMsg);
+        onOverviewRefresh();
+      } else {
+        setMsg(`保存失败：${res.error || "未知错误"}`);
+      }
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  const runTtsTest = async (sourceId?: string) => {
+    setBusyId(sourceId ? `tts:test:${sourceId}` : "tts:test");
+    setTestMeta("");
+    setTestAudioUrl("");
+    setMsg("");
+    try {
+      const res = await api.testTts(testText, sourceId);
+      if (res.ok && res.data?.audio_data_url) {
+        setTestAudioUrl(String(res.data.audio_data_url));
+        const fallbackNote = res.data.reason ? ` · 已回退（${String(res.data.reason)}）` : "";
+        setTestMeta(
+          `合成成功 · 来源「${String(res.data.backend || "")}」· 耗时 ${String(res.data.elapsed_ms || 0)}ms · 时长 ${String(res.data.duration_sec || 0)}s${fallbackNote}`
+        );
+      } else {
+        setMsg(`试听失败：${res.error || "未知错误"}`);
+      }
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  const openNewSourceTemplate = (preset: "siliconflow" | "fish" | "edge" | "gptsovits" | "custom") => {
+    const uid = `tts_${Date.now().toString(36)}`;
+    const base: TtsSourceItem = {
+      id: uid,
+      name: "",
+      type: "openai_compatible",
+      enabled: true,
+      voice: "",
+      rate: "+0%",
+      api_base: "",
+      api_key: "",
+      model: "",
+      speed: 1.0,
+      method: "POST",
+      headers_json: "",
+      body_template: "",
+    };
+    if (preset === "siliconflow") {
+      base.name = "SiliconFlow CosyVoice2";
+      base.type = "openai_compatible";
+      base.api_base = "https://api.siliconflow.cn/v1";
+      base.model = "FunAudioLLM/CosyVoice2-0.5B";
+    } else if (preset === "fish") {
+      base.name = "Fish Audio";
+      base.type = "fish_audio";
+      base.api_base = "https://api.fish.audio";
+      base.model = "s1";
+    } else if (preset === "edge") {
+      base.name = "Edge-TTS";
+      base.type = "edge";
+      base.voice = "zh-CN-XiaoyiNeural";
+      base.rate = "+0%";
+    } else if (preset === "gptsovits") {
+      base.name = "GPT-SoVITS 服务";
+      base.type = "gptsovits";
+      base.api_base = "http://127.0.0.1:9880";
+    } else {
+      base.name = "自定义 TTS 接口";
+      base.type = "custom_http";
+      base.api_base = "http://127.0.0.1:8000/tts";
+      base.body_template = '{"text": "{text}", "voice": "{voice}"}';
+    }
+    setIsNewSource(true);
+    setEditingSource(base);
+  };
 
   useEffect(() => {
     load();
@@ -277,230 +406,479 @@ export const CharactersServicesTab: React.FC<Props> = ({ onOverviewRefresh }) =>
           </div>
         </div>
 
-        {/* Provider & Model Config Form */}
-        <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setBusyId("tts:save");
-            setMsg("");
-            try {
-              const payload: Record<string, unknown> = {
-                desktop_tts_enabled: Boolean(ttsCfg.desktop_tts_enabled),
-                qq_voice_reply_enabled: Boolean(ttsCfg.qq_voice_reply_enabled),
-                qq_voice_reply_probability: Number(ttsCfg.qq_voice_reply_probability ?? 5),
-                provider: String(ttsCfg.provider || "auto"),
-                edge_voice: String(ttsCfg.edge_voice || ""),
-                edge_rate: String(ttsCfg.edge_rate || "+0%"),
-                cloud_api_base: String(ttsCfg.cloud_api_base || ""),
-                cloud_model: String(ttsCfg.cloud_model || ""),
-                cloud_voice: String(ttsCfg.cloud_voice || ""),
-                cloud_speed: Number(ttsCfg.cloud_speed ?? 1.0),
-                gpt_api_base: String(ttsCfg.gpt_api_base || ""),
-              };
-              if (cloudKeyInput.trim()) {
-                payload.cloud_api_key = cloudKeyInput.trim();
-              }
-              const res = await api.saveTtsConfig(payload);
-              if (res.ok && res.data) {
-                setTtsCfg((prev) => ({ ...prev, ...res.data }));
-                setCloudKeyInput("");
-                setMsg("✅ TTS 模型与双端开关配置已保存并热生效");
-                onOverviewRefresh();
-              } else {
-                setMsg(`保存失败：${res.error || "未知错误"}`);
-              }
-            } finally {
-              setBusyId("");
-            }
-          }}
-          className="soft-panel rounded-2xl p-4 space-y-3"
-        >
+        {/* Ordered TTS Source Chain */}
+        <div className="soft-panel rounded-2xl p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="text-xs font-semibold text-main">TTS 引擎模式</label>
+            <div>
+              <div className="text-xs font-semibold text-main">
+                TTS 来源列表与优先级顺序（从上到下依次尝试，失败自动回退下一项）
+              </div>
+              <div className="text-[11px] text-sub mt-0.5">
+                自由添加来源、勾选启用哪些、用上下按钮调整优先级，修改后立即保存生效
+              </div>
+            </div>
             <div className="flex flex-wrap gap-1.5 text-[11px]">
               <button
                 type="button"
-                onClick={() =>
-                  setTtsCfg((p) => ({
-                    ...p,
-                    provider: "openai_compatible",
-                    cloud_api_base: "https://api.siliconflow.cn/v1",
-                    cloud_model: "FunAudioLLM/CosyVoice2-0.5B",
-                  }))
-                }
-                className="px-2.5 py-1 rounded-lg soft-panel text-sub hover:text-main"
+                onClick={() => openNewSourceTemplate("siliconflow")}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl soft-panel text-main hover:opacity-90"
               >
-                预设：SiliconFlow CosyVoice2
+                <Plus className="w-3 h-3" />
+                SiliconFlow / OpenAI
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setTtsCfg((p) => ({
-                    ...p,
-                    provider: "fish_audio",
-                    cloud_api_base: "https://api.fish.audio",
-                    cloud_model: "s1",
-                  }))
-                }
-                className="px-2.5 py-1 rounded-lg soft-panel text-sub hover:text-main"
+                onClick={() => openNewSourceTemplate("fish")}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl soft-panel text-main hover:opacity-90"
               >
-                预设：Fish Audio
+                <Plus className="w-3 h-3" />
+                Fish Audio
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setTtsCfg((p) => ({
-                    ...p,
-                    provider: "edge",
-                    edge_voice: "zh-CN-XiaoyiNeural",
-                    edge_rate: "+0%",
-                  }))
-                }
-                className="px-2.5 py-1 rounded-lg soft-panel text-sub hover:text-main"
+                onClick={() => openNewSourceTemplate("edge")}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl soft-panel text-main hover:opacity-90"
               >
-                预设：Edge-TTS 免费中文
+                <Plus className="w-3 h-3" />
+                Edge-TTS
+              </button>
+              <button
+                type="button"
+                onClick={() => openNewSourceTemplate("gptsovits")}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl soft-panel text-main hover:opacity-90"
+              >
+                <Plus className="w-3 h-3" />
+                GPT-SoVITS
+              </button>
+              <button
+                type="button"
+                onClick={() => openNewSourceTemplate("custom")}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl accent-pill font-semibold hover:opacity-90"
+              >
+                <Plus className="w-3 h-3" />
+                自定义 HTTP
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div>
-              <label className="block text-[11px] text-sub mb-1">合成引擎</label>
-              <select
-                value={String(ttsCfg.provider || "auto")}
-                onChange={(e) => setTtsCfg((p) => ({ ...p, provider: e.target.value }))}
-                className="w-full px-3 py-2 rounded-xl themed-input text-xs"
-              >
-                <option value="auto">自动（优先角色 GPT-SoVITS，不可用回退 Edge）</option>
-                <option value="edge">Edge-TTS（微软云端免费，0 算力）</option>
-                <option value="openai_compatible">OpenAI 兼容 / SiliconFlow CosyVoice（云端克隆）</option>
-                <option value="fish_audio">Fish Audio（云端克隆）</option>
-                <option value="gptsovits">GPT-SoVITS（本地 / 远端服务）</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-[11px] text-sub mb-1">Edge 兜底音色</label>
-              <input
-                type="text"
-                value={String(ttsCfg.edge_voice || "")}
-                onChange={(e) => setTtsCfg((p) => ({ ...p, edge_voice: e.target.value }))}
-                placeholder="zh-CN-XiaoyiNeural"
-                className="w-full px-3 py-2 rounded-xl themed-input text-xs font-mono"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[11px] text-sub mb-1">Edge 语速</label>
-              <input
-                type="text"
-                value={String(ttsCfg.edge_rate || "+0%")}
-                onChange={(e) => setTtsCfg((p) => ({ ...p, edge_rate: e.target.value }))}
-                placeholder="+0% / +10% / -5%"
-                className="w-full px-3 py-2 rounded-xl themed-input text-xs font-mono"
-              />
-            </div>
-          </div>
-
-          {(ttsCfg.provider === "openai_compatible" || ttsCfg.provider === "fish_audio") && (
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 pt-1">
-              <div>
-                <label className="block text-[11px] text-sub mb-1">API Base URL</label>
-                <input
-                  type="text"
-                  value={String(ttsCfg.cloud_api_base || "")}
-                  onChange={(e) => setTtsCfg((p) => ({ ...p, cloud_api_base: e.target.value }))}
-                  placeholder={
-                    ttsCfg.provider === "fish_audio"
-                      ? "https://api.fish.audio"
-                      : "https://api.siliconflow.cn/v1"
-                  }
-                  className="w-full px-3 py-2 rounded-xl themed-input text-xs font-mono"
-                />
+          <div className="space-y-2">
+            {ttsSources.length === 0 && (
+              <div className="text-xs text-muted py-4 text-center">
+                暂无 TTS 来源，请点击右上角按钮添加。
               </div>
-
-              <div>
-                <label className="block text-[11px] text-sub mb-1">
-                  API Key{" "}
-                  {Boolean(ttsCfg.has_cloud_api_key) && (
-                    <span className="text-emerald-400 font-mono">
-                      （已保存：{String(ttsCfg.cloud_api_key_masked || "***")}）
+            )}
+            {ttsSources.map((src, idx) => {
+              const summaryParts = [
+                src.model ? `模型 ${src.model}` : "",
+                src.voice ? `音色 ${src.voice}` : "",
+                src.api_base ? src.api_base : "",
+                src.has_api_key ? `Key ${src.api_key_masked || "***"}` : "",
+              ].filter(Boolean);
+              return (
+                <div
+                  key={src.id}
+                  className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 transition ${
+                    src.enabled ? "surface-card" : "soft-panel opacity-65"
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <span className="px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold soft-panel text-main shrink-0">
+                      #{idx + 1}
                     </span>
-                  )}
-                </label>
-                <input
-                  type="password"
-                  value={cloudKeyInput}
-                  onChange={(e) => setCloudKeyInput(e.target.value)}
-                  placeholder={
-                    ttsCfg.has_cloud_api_key ? "留空保持已保存密钥不变" : "填入你的 API Key"
-                  }
-                  className="w-full px-3 py-2 rounded-xl themed-input text-xs font-mono"
-                />
+                    <input
+                      type="checkbox"
+                      checked={Boolean(src.enabled)}
+                      disabled={busyId !== ""}
+                      onChange={() => {
+                        const next = ttsSources.map((s, i) =>
+                          i === idx ? { ...s, enabled: !s.enabled } : s
+                        );
+                        setTtsSources(next);
+                        void persistSources(
+                          next,
+                          `${!src.enabled ? "✅ 已启用" : "⏸ 已停用"} TTS 来源「${src.name}」`
+                        );
+                      }}
+                      className="w-4 h-4 accent-sky-500 cursor-pointer shrink-0"
+                      title="勾选启用/停用此来源"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-main truncate">{src.name}</span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] soft-panel text-sub">
+                          {SOURCE_TYPE_LABELS[src.type] || src.type}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-sub font-mono truncate mt-0.5">
+                        {summaryParts.join(" · ") || "默认参数"}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={idx === 0 || busyId !== ""}
+                      onClick={() => {
+                        if (idx === 0) return;
+                        const next = [...ttsSources];
+                        [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                        setTtsSources(next);
+                        void persistSources(next, `⬆️ 已将「${src.name}」上移至第 ${idx} 位`);
+                      }}
+                      className="p-1.5 rounded-lg soft-panel text-sub hover:text-main disabled:opacity-35"
+                      title="上移优先级"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === ttsSources.length - 1 || busyId !== ""}
+                      onClick={() => {
+                        if (idx >= ttsSources.length - 1) return;
+                        const next = [...ttsSources];
+                        [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                        setTtsSources(next);
+                        void persistSources(next, `⬇️ 已将「${src.name}」下移至第 ${idx + 2} 位`);
+                      }}
+                      className="p-1.5 rounded-lg soft-panel text-sub hover:text-main disabled:opacity-35"
+                      title="下移优先级"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId !== ""}
+                      onClick={() => void runTtsTest(src.id)}
+                      className="px-2 py-1 rounded-lg soft-panel text-[11px] text-main hover:opacity-90 disabled:opacity-40"
+                      title="单独试听此来源"
+                    >
+                      {busyId === `tts:test:${src.id}` ? "试听中..." : "试听"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId !== ""}
+                      onClick={() => {
+                        setIsNewSource(false);
+                        setEditingSource({ ...src, api_key: "" });
+                      }}
+                      className="p-1.5 rounded-lg soft-panel text-sub hover:text-main"
+                      title="编辑此来源"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyId !== ""}
+                      onClick={() => {
+                        const next = ttsSources.filter((s) => s.id !== src.id);
+                        setTtsSources(next);
+                        void persistSources(next, `🗑️ 已删除 TTS 来源「${src.name}」`);
+                      }}
+                      className="p-1.5 rounded-lg soft-panel text-rose-400 hover:opacity-90"
+                      title="删除此来源"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Inline Add / Edit Source Editor */}
+          {editingSource && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const cleanItem: TtsSourceItem = {
+                  ...editingSource,
+                  name: editingSource.name.trim() || SOURCE_TYPE_LABELS[editingSource.type],
+                };
+                const next = isNewSource
+                  ? [...ttsSources, cleanItem]
+                  : ttsSources.map((s) => (s.id === cleanItem.id ? cleanItem : s));
+                setTtsSources(next);
+                setEditingSource(null);
+                await persistSources(
+                  next,
+                  isNewSource ? `✅ 已添加 TTS 来源「${cleanItem.name}」` : `✅ 已更新 TTS 来源「${cleanItem.name}」`
+                );
+              }}
+              className="rounded-2xl border p-4 space-y-3 surface-card"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-main">
+                  {isNewSource ? "新增 TTS 来源" : `编辑 TTS 来源：${editingSource.name}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEditingSource(null)}
+                  className="text-xs text-sub hover:text-main"
+                >
+                  取消
+                </button>
               </div>
 
-              <div>
-                <label className="block text-[11px] text-sub mb-1">模型名（Model）</label>
-                <input
-                  type="text"
-                  value={String(ttsCfg.cloud_model || "")}
-                  onChange={(e) => setTtsCfg((p) => ({ ...p, cloud_model: e.target.value }))}
-                  placeholder={
-                    ttsCfg.provider === "fish_audio" ? "s1" : "FunAudioLLM/CosyVoice2-0.5B"
-                  }
-                  className="w-full px-3 py-2 rounded-xl themed-input text-xs font-mono"
-                />
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] text-sub mb-1">来源名称</label>
+                  <input
+                    type="text"
+                    required
+                    value={editingSource.name}
+                    onChange={(e) => setEditingSource({ ...editingSource, name: e.target.value })}
+                    placeholder="例如：SiliconFlow 高松灯"
+                    className="w-full px-3 py-1.5 rounded-xl themed-input text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-sub mb-1">协议类型</label>
+                  <select
+                    value={editingSource.type}
+                    onChange={(e) =>
+                      setEditingSource({
+                        ...editingSource,
+                        type: e.target.value as TtsSourceItem["type"],
+                      })
+                    }
+                    className="w-full px-3 py-1.5 rounded-xl themed-input text-xs"
+                  >
+                    <option value="openai_compatible">OpenAI 兼容 / SiliconFlow CosyVoice</option>
+                    <option value="fish_audio">Fish Audio</option>
+                    <option value="edge">Edge-TTS（微软云端免费）</option>
+                    <option value="gptsovits">GPT-SoVITS</option>
+                    <option value="custom_http">自定义 HTTP（任意 JSON/GET 接口）</option>
+                  </select>
+                </div>
+                <div className="flex items-end pb-1">
+                  <label className="flex items-center gap-2 text-xs text-main cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editingSource.enabled}
+                      onChange={(e) => setEditingSource({ ...editingSource, enabled: e.target.checked })}
+                      className="w-4 h-4 accent-sky-500"
+                    />
+                    启用此来源
+                  </label>
+                </div>
               </div>
 
-              <div className="md:col-span-2">
-                <label className="block text-[11px] text-sub mb-1">
-                  {ttsCfg.provider === "fish_audio"
-                    ? "参考音色 Reference ID（Fish Audio Voice ID）"
-                    : "音色 / 克隆 Voice URI（如 speech:your-voice:... 或预设音色）"}
-                </label>
-                <input
-                  type="text"
-                  value={String(ttsCfg.cloud_voice || "")}
-                  onChange={(e) => setTtsCfg((p) => ({ ...p, cloud_voice: e.target.value }))}
-                  placeholder={
-                    ttsCfg.provider === "fish_audio"
-                      ? "填入在 Fish Audio 创建的 Reference ID"
-                      : "填入 SiliconFlow 预设或上传参考音频生成的 voice URI"
-                  }
-                  className="w-full px-3 py-2 rounded-xl themed-input text-xs font-mono"
-                />
-              </div>
+              {editingSource.type === "edge" && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">Edge 音色</label>
+                    <input
+                      type="text"
+                      value={editingSource.voice || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, voice: e.target.value })}
+                      placeholder="zh-CN-XiaoyiNeural / ja-JP-NanamiNeural"
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">语速</label>
+                    <input
+                      type="text"
+                      value={editingSource.rate || "+0%"}
+                      onChange={(e) => setEditingSource({ ...editingSource, rate: e.target.value })}
+                      placeholder="+0% / +10% / -5%"
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                </div>
+              )}
 
-              <div>
-                <label className="block text-[11px] text-sub mb-1">语速倍率 (0.5–2.0)</label>
-                <input
-                  type="number"
-                  step="0.05"
-                  min={0.5}
-                  max={2.0}
-                  value={Number(ttsCfg.cloud_speed ?? 1.0)}
-                  onChange={(e) => setTtsCfg((p) => ({ ...p, cloud_speed: Number(e.target.value) || 1.0 }))}
-                  className="w-full px-3 py-2 rounded-xl themed-input text-xs font-mono"
-                />
+              {editingSource.type === "gptsovits" && (
+                <div>
+                  <label className="block text-[11px] text-sub mb-1">GPT-SoVITS API 地址</label>
+                  <input
+                    type="text"
+                    value={editingSource.api_base || ""}
+                    onChange={(e) => setEditingSource({ ...editingSource, api_base: e.target.value })}
+                    placeholder="http://127.0.0.1:9880"
+                    className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                  />
+                </div>
+              )}
+
+              {(editingSource.type === "openai_compatible" || editingSource.type === "fish_audio") && (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">API Base URL</label>
+                    <input
+                      type="text"
+                      value={editingSource.api_base || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, api_base: e.target.value })}
+                      placeholder={
+                        editingSource.type === "fish_audio"
+                          ? "https://api.fish.audio"
+                          : "https://api.siliconflow.cn/v1"
+                      }
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">
+                      API Key{" "}
+                      {editingSource.has_api_key && (
+                        <span className="text-emerald-400 font-mono">
+                          （已存 {editingSource.api_key_masked || "***"}）
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      value={editingSource.api_key || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, api_key: e.target.value })}
+                      placeholder={editingSource.has_api_key ? "留空保持原密钥不变" : "填入 API Key"}
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">模型名（Model）</label>
+                    <input
+                      type="text"
+                      value={editingSource.model || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, model: e.target.value })}
+                      placeholder={
+                        editingSource.type === "fish_audio" ? "s1 / s3-pro-free" : "FunAudioLLM/CosyVoice2-0.5B"
+                      }
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] text-sub mb-1">
+                      {editingSource.type === "fish_audio"
+                        ? "Reference ID（Fish Audio Voice ID）"
+                        : "Voice / 克隆音色 URI"}
+                    </label>
+                    <input
+                      type="text"
+                      value={editingSource.voice || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, voice: e.target.value })}
+                      placeholder={
+                        editingSource.type === "fish_audio"
+                          ? "填入 Reference ID"
+                          : "如 speech:your-voice:... 或预设音色"
+                      }
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">语速倍率 (0.5–2.0)</label>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min={0.5}
+                      max={2.0}
+                      value={Number(editingSource.speed ?? 1.0)}
+                      onChange={(e) =>
+                        setEditingSource({ ...editingSource, speed: Number(e.target.value) || 1.0 })
+                      }
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {editingSource.type === "custom_http" && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] text-sub mb-1">完整请求 URL（返回 MP3/WAV 音频流）</label>
+                    <input
+                      type="text"
+                      required
+                      value={editingSource.api_base || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, api_base: e.target.value })}
+                      placeholder="https://your-tts-server.example/tts"
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">HTTP 方法</label>
+                    <select
+                      value={editingSource.method || "POST"}
+                      onChange={(e) => setEditingSource({ ...editingSource, method: e.target.value })}
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs"
+                    >
+                      <option value="POST">POST (JSON)</option>
+                      <option value="GET">GET (Query Params)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">
+                      Bearer Token（可选）
+                      {editingSource.has_api_key && (
+                        <span className="text-emerald-400 font-mono">
+                          （已存 {editingSource.api_key_masked || "***"}）
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      value={editingSource.api_key || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, api_key: e.target.value })}
+                      placeholder="可选，留空不改"
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">音色参数（填进模板 {"{voice}"}）</label>
+                    <input
+                      type="text"
+                      value={editingSource.voice || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, voice: e.target.value })}
+                      placeholder="可选"
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-sub mb-1">额外 Headers JSON（可选）</label>
+                    <input
+                      type="text"
+                      value={editingSource.headers_json || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, headers_json: e.target.value })}
+                      placeholder='{"X-API-Key": "..."}'
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] text-sub mb-1">
+                      POST JSON Body 模板（可用占位符：{"{text}"}、{"{voice}"}、{"{model}"}、{"{emotion}"}、{"{speed}"}）
+                    </label>
+                    <input
+                      type="text"
+                      value={editingSource.body_template || ""}
+                      onChange={(e) => setEditingSource({ ...editingSource, body_template: e.target.value })}
+                      placeholder='{"text": "{text}", "voice": "{voice}"}'
+                      className="w-full px-3 py-1.5 rounded-xl themed-input text-xs font-mono"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setEditingSource(null)}
+                  className="px-3 py-1.5 rounded-xl text-xs soft-panel text-sub hover:text-main"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyId !== ""}
+                  className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold accent-btn disabled:opacity-50"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  保存来源
+                </button>
               </div>
-            </div>
+            </form>
           )}
 
-          {(ttsCfg.provider === "auto" || ttsCfg.provider === "gptsovits") && (
-            <div>
-              <label className="block text-[11px] text-sub mb-1">
-                GPT-SoVITS 服务地址（留空则走默认 `127.0.0.1:9880`，未启动时自动回退 Edge-TTS）
-              </label>
-              <input
-                type="text"
-                value={String(ttsCfg.gpt_api_base || "")}
-                onChange={(e) => setTtsCfg((p) => ({ ...p, gpt_api_base: e.target.value }))}
-                placeholder="http://127.0.0.1:9880"
-                className="w-full px-3 py-2 rounded-xl themed-input text-xs font-mono"
-              />
-            </div>
-          )}
-
+          {/* Chain Test Bar */}
           <div className="pt-2 border-t themed-divider flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
               <input
@@ -513,39 +891,13 @@ export const CharactersServicesTab: React.FC<Props> = ({ onOverviewRefresh }) =>
               <button
                 type="button"
                 disabled={busyId !== ""}
-                onClick={async () => {
-                  setBusyId("tts:test");
-                  setTestMeta("");
-                  setTestAudioUrl("");
-                  try {
-                    const res = await api.testTts(testText);
-                    if (res.ok && res.data?.audio_data_url) {
-                      setTestAudioUrl(String(res.data.audio_data_url));
-                      setTestMeta(
-                        `合成成功 · 后端 ${String(res.data.backend || "")} · 耗时 ${String(res.data.elapsed_ms || 0)}ms · 时长 ${String(res.data.duration_sec || 0)}s`
-                      );
-                    } else {
-                      setMsg(`试听失败：${res.error || "未知错误"}`);
-                    }
-                  } finally {
-                    setBusyId("");
-                  }
-                }}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold soft-panel text-main hover:opacity-90 disabled:opacity-50"
+                onClick={() => void runTtsTest()}
+                className="flex items-center gap-1 px-3.5 py-1.5 rounded-xl text-xs font-semibold accent-btn hover:opacity-90 disabled:opacity-50"
               >
                 <Play className="w-3.5 h-3.5" />
-                {busyId === "tts:test" ? "合成中..." : "试听测试"}
+                {busyId === "tts:test" ? "合成中..." : "按当前顺序试听测试"}
               </button>
             </div>
-
-            <button
-              type="submit"
-              disabled={busyId !== ""}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold accent-btn disabled:opacity-50"
-            >
-              <Save className="w-3.5 h-3.5" />
-              {busyId === "tts:save" ? "保存中..." : "保存 TTS 配置"}
-            </button>
           </div>
 
           {testAudioUrl && (
@@ -554,7 +906,7 @@ export const CharactersServicesTab: React.FC<Props> = ({ onOverviewRefresh }) =>
               <span className="text-[11px] text-sub">{testMeta}</span>
             </div>
           )}
-        </form>
+        </div>
       </section>
 
       {/* External Services Section */}

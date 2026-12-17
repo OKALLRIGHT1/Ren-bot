@@ -1051,10 +1051,16 @@ export const api = {
       "/gui/tts/config",
       { method: "POST", body: JSON.stringify(payload) }
     ),
-  testTts: (text?: string) =>
+  testTts: (text?: string, sourceId?: string) =>
     reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>(
       "/gui/tts/test",
-      { method: "POST", body: JSON.stringify(text ? { text } : {}) }
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...(text ? { text } : {}),
+          ...(sourceId ? { source_id: sourceId } : {}),
+        }),
+      }
     ),
 
   // Memory Center

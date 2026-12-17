@@ -1394,9 +1394,13 @@ class Live2DApplication:
         )
         self.tts.enabled = self.tts_enabled
         try:
-            saved_tts_cfg = self._load_runtime_settings().get("tts_config")
-            if isinstance(saved_tts_cfg, dict) and saved_tts_cfg:
-                self.tts.apply_provider_config(saved_tts_cfg)
+            saved_sources = self._load_tts_sources()
+            if saved_sources:
+                self.tts.apply_sources_config(saved_sources)
+            else:
+                saved_tts_cfg = self._load_runtime_settings().get("tts_config")
+                if isinstance(saved_tts_cfg, dict) and saved_tts_cfg:
+                    self.tts.apply_provider_config(saved_tts_cfg)
         except Exception:
             pass
         try:
@@ -3845,6 +3849,91 @@ class Live2DApplication:
             )
         return {"enabled": want_enabled, "probability": prob}
 
+    def _default_tts_sources(self) -> list[Dict[str, Any]]:
+        return [
+            {
+                "id": "gptsovits_local",
+                "name": "GPT-SoVITS（角色本地权重）",
+                "type": "gptsovits",
+                "enabled": False,
+                "api_base": os.environ.get("GPTSOVITS_BASE", "http://127.0.0.1:9880"),
+                "voice": "",
+                "rate": "+0%",
+                "api_key": "",
+                "model": "",
+                "speed": 1.0,
+                "method": "POST",
+                "headers_json": "",
+                "body_template": "",
+            },
+            {
+                "id": "edge_default",
+                "name": "微软 Edge-TTS（免费云端）",
+                "type": "edge",
+                "enabled": True,
+                "voice": VOICE_NAME or "zh-CN-XiaoyiNeural",
+                "rate": TTS_RATE or "+0%",
+                "api_base": "",
+                "api_key": "",
+                "model": "",
+                "speed": 1.0,
+                "method": "POST",
+                "headers_json": "",
+                "body_template": "",
+            },
+        ]
+
+    def _load_tts_sources(self) -> list[Dict[str, Any]]:
+        settings = self._load_runtime_settings()
+        raw = settings.get("tts_sources")
+        if isinstance(raw, list) and raw:
+            return [dict(item) for item in raw if isinstance(item, dict)]
+        # Migrate legacy single-provider tts_config if present
+        legacy = settings.get("tts_config")
+        defaults = self._default_tts_sources()
+        if isinstance(legacy, dict) and legacy:
+            prov = str(legacy.get("provider") or "auto").strip().lower()
+            for item in defaults:
+                if item["type"] == "edge":
+                    if legacy.get("edge_voice"):
+                        item["voice"] = str(legacy["edge_voice"])
+                    if legacy.get("edge_rate"):
+                        item["rate"] = str(legacy["edge_rate"])
+                elif item["type"] == "gptsovits":
+                    if legacy.get("gpt_api_base"):
+                        item["api_base"] = str(legacy["gpt_api_base"])
+                    item["enabled"] = prov in {"auto", "gptsovits"}
+            if prov in {"openai_compatible", "fish_audio"}:
+                defaults.insert(
+                    0,
+                    {
+                        "id": f"cloud_{prov}",
+                        "name": "Fish Audio" if prov == "fish_audio" else "OpenAI 兼容 / SiliconFlow",
+                        "type": prov,
+                        "enabled": True,
+                        "api_base": str(legacy.get("cloud_api_base") or ""),
+                        "api_key": str(legacy.get("cloud_api_key") or ""),
+                        "model": str(legacy.get("cloud_model") or ""),
+                        "voice": str(legacy.get("cloud_voice") or ""),
+                        "speed": float(legacy.get("cloud_speed") or 1.0),
+                        "rate": "+0%",
+                        "method": "POST",
+                        "headers_json": "",
+                        "body_template": "",
+                    },
+                )
+        return defaults
+
+    def _public_tts_sources(self, sources: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+        out: list[Dict[str, Any]] = []
+        for item in sources:
+            entry = dict(item)
+            raw_key = str(entry.pop("api_key", "") or "").strip()
+            entry["has_api_key"] = bool(raw_key)
+            entry["api_key_masked"] = self._mask_secret(raw_key)
+            out.append(entry)
+        return out
+
     def get_tts_settings_snapshot(self) -> Dict[str, Any]:
         settings = self._load_runtime_settings()
         raw_cfg = settings.get("tts_config")
@@ -3854,10 +3943,12 @@ class Live2DApplication:
         status = tts_obj.tts_status() if tts_obj is not None and hasattr(tts_obj, "tts_status") else {}
         edge_voice = str(cfg.get("edge_voice") or status.get("edge_voice") or VOICE_NAME)
         edge_rate = str(cfg.get("edge_rate") or status.get("edge_rate") or TTS_RATE or "+0%")
+        sources = self._load_tts_sources()
         return {
             "desktop_tts_enabled": bool(self.tts_enabled),
             "qq_voice_reply_enabled": bool(settings.get("napcat_voice_reply_enabled", False)),
             "qq_voice_reply_probability": int(settings.get("napcat_voice_reply_probability", 5) or 0),
+            "sources": self._public_tts_sources(sources),
             "provider": str(cfg.get("provider") or status.get("provider") or "auto"),
             "edge_voice": edge_voice,
             "edge_rate": edge_rate,
@@ -3874,8 +3965,6 @@ class Live2DApplication:
     def save_tts_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         data = dict(payload or {})
         settings = self._load_runtime_settings()
-        prev_cfg = settings.get("tts_config")
-        next_cfg = dict(prev_cfg) if isinstance(prev_cfg, dict) else {}
 
         if "desktop_tts_enabled" in data:
             self.set_tts_enabled(bool(data["desktop_tts_enabled"]))
@@ -3892,6 +3981,61 @@ class Live2DApplication:
             )
             self.set_qq_voice_reply_enabled(qq_enabled, qq_prob)
 
+        if isinstance(data.get("sources"), list):
+            prev_by_id = {
+                str(item.get("id") or ""): item
+                for item in self._load_tts_sources()
+                if isinstance(item, dict)
+            }
+            valid_types = {"edge", "openai_compatible", "fish_audio", "gptsovits", "custom_http"}
+            next_sources: list[Dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for idx, raw_item in enumerate(data["sources"]):
+                if not isinstance(raw_item, dict):
+                    continue
+                src_type = str(raw_item.get("type") or "edge").strip().lower()
+                if src_type not in valid_types:
+                    continue
+                src_id = str(raw_item.get("id") or f"tts_{idx}").strip() or f"tts_{idx}"
+                if src_id in seen_ids:
+                    src_id = f"{src_id}_{idx}"
+                seen_ids.add(src_id)
+                prev = prev_by_id.get(src_id) or {}
+                incoming_key = str(raw_item.get("api_key") or "").strip()
+                if raw_item.get("clear_api_key"):
+                    final_key = ""
+                elif incoming_key and "***" not in incoming_key:
+                    final_key = incoming_key
+                else:
+                    final_key = str(prev.get("api_key") or "")
+                try:
+                    speed_val = max(0.5, min(2.0, float(raw_item.get("speed") or 1.0)))
+                except Exception:
+                    speed_val = 1.0
+                next_sources.append(
+                    {
+                        "id": src_id,
+                        "name": str(raw_item.get("name") or src_id).strip() or src_id,
+                        "type": src_type,
+                        "enabled": bool(raw_item.get("enabled", True)),
+                        "voice": str(raw_item.get("voice") or "").strip(),
+                        "rate": str(raw_item.get("rate") or "+0%").strip() or "+0%",
+                        "api_base": str(raw_item.get("api_base") or "").strip(),
+                        "api_key": final_key,
+                        "model": str(raw_item.get("model") or "").strip(),
+                        "speed": speed_val,
+                        "method": str(raw_item.get("method") or "POST").strip().upper(),
+                        "headers_json": str(raw_item.get("headers_json") or "").strip(),
+                        "body_template": str(raw_item.get("body_template") or "").strip(),
+                    }
+                )
+            self._save_runtime_settings({"tts_sources": next_sources})
+            if getattr(self, "tts", None) is not None and hasattr(self.tts, "apply_sources_config"):
+                self.tts.apply_sources_config(next_sources)
+            return self.get_tts_settings_snapshot()
+
+        prev_cfg = settings.get("tts_config")
+        next_cfg = dict(prev_cfg) if isinstance(prev_cfg, dict) else {}
         if "provider" in data:
             prov = str(data.get("provider") or "auto").strip().lower()
             if prov in {"auto", "edge", "openai_compatible", "fish_audio", "gptsovits"}:
@@ -3906,7 +4050,6 @@ class Live2DApplication:
                 next_cfg["cloud_speed"] = 1.0
         if "cloud_api_key" in data:
             incoming_key = str(data.get("cloud_api_key") or "").strip()
-            # Keep existing saved key if UI sends empty or masked placeholder; explicit clear via clear_cloud_api_key
             if incoming_key and "***" not in incoming_key:
                 next_cfg["cloud_api_key"] = incoming_key
         if data.get("clear_cloud_api_key"):

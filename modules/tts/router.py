@@ -124,6 +124,10 @@ class TTSRouter:
         self.gpt = None
         self.cloud: Optional[CloudTTS] = None
         self.provider_config: dict = {"provider": "auto"}
+        self.sources: list[dict] = []
+        self._source_backends: dict[str, CloudTTS] = {}
+        self._last_used_source: str = ""
+        self._last_source_error: str = ""
         self._active = "edge"
         self.role_tts_config = {}
         self._probe_interval_sec = 300.0
@@ -256,6 +260,177 @@ class TTSRouter:
             }.get(backend, backend)
             print(f"🔁 [TTS] 切换后端 -> {label} ({reason})")
 
+    def apply_sources_config(self, sources: Optional[list[dict]]) -> dict:
+        """Hot-apply an ordered list of TTS sources (priority = list order)."""
+        cleaned: list[dict] = []
+        backends: dict[str, CloudTTS] = {}
+        valid_types = {"edge", "openai_compatible", "fish_audio", "gptsovits", "custom_http"}
+        for idx, item in enumerate(sources or []):
+            if not isinstance(item, dict):
+                continue
+            src_type = str(item.get("type") or "edge").strip().lower()
+            if src_type not in valid_types:
+                continue
+            src_id = str(item.get("id") or f"tts_{idx}").strip() or f"tts_{idx}"
+            entry = {
+                "id": src_id,
+                "name": str(item.get("name") or src_id).strip() or src_id,
+                "type": src_type,
+                "enabled": bool(item.get("enabled", True)),
+                "voice": str(item.get("voice") or "").strip(),
+                "rate": str(item.get("rate") or "+0%").strip() or "+0%",
+                "api_base": str(item.get("api_base") or "").strip(),
+                "api_key": str(item.get("api_key") or "").strip(),
+                "model": str(item.get("model") or "").strip(),
+                "speed": float(item.get("speed") or 1.0),
+                "method": str(item.get("method") or "POST").strip().upper(),
+                "headers_json": str(item.get("headers_json") or "").strip(),
+                "body_template": str(item.get("body_template") or "").strip(),
+            }
+            cleaned.append(entry)
+            if src_type in {"openai_compatible", "fish_audio", "custom_http"}:
+                backends[src_id] = CloudTTS(
+                    provider=src_type,
+                    api_base=entry["api_base"],
+                    api_key=entry["api_key"],
+                    model=entry["model"],
+                    voice=entry["voice"],
+                    speed=entry["speed"],
+                    method=entry["method"],
+                    headers_json=entry["headers_json"],
+                    body_template=entry["body_template"],
+                    max_chars=getattr(self.edge, "max_chars", 250),
+                    player_delegate=self.edge,
+                )
+            elif src_type == "edge" and entry["enabled"]:
+                if entry["voice"]:
+                    self.edge.voice = entry["voice"]
+                if entry["rate"]:
+                    self.edge.rate = entry["rate"]
+            elif src_type == "gptsovits" and entry["enabled"] and entry["api_base"]:
+                import os as _os
+
+                _os.environ["GPTSOVITS_BASE"] = entry["api_base"]
+        self.sources = cleaned
+        self._source_backends = backends
+        first_enabled = next((s for s in cleaned if s["enabled"]), None)
+        if first_enabled:
+            target = (
+                "gpt"
+                if first_enabled["type"] == "gptsovits"
+                else ("edge" if first_enabled["type"] == "edge" else "cloud")
+            )
+            self._switch_to(target, f"主来源: {first_enabled['name']}")
+        return self.tts_status()
+
+    async def _synthesize_from_source(
+        self,
+        source: dict,
+        clean_text: str,
+        emotion: Optional[str] = None,
+        *,
+        allow_gpt_probe: bool = True,
+    ) -> tuple[Optional[str], float, Optional[object], str]:
+        src_type = source.get("type")
+        src_id = source.get("id", "")
+        src_name = source.get("name", src_id)
+
+        if src_type == "edge":
+            prev_voice, prev_rate = self.edge.voice, self.edge.rate
+            try:
+                if source.get("voice"):
+                    self.edge.voice = str(source["voice"])
+                if source.get("rate"):
+                    self.edge.rate = str(source["rate"])
+                path, dur = await self.edge.synthesize(clean_text)
+                if path:
+                    return path, dur, self.edge, ""
+                return None, 0.0, None, f"{src_name}: Edge-TTS 合成失败"
+            finally:
+                self.edge.voice, self.edge.rate = prev_voice, prev_rate
+
+        if src_type in {"openai_compatible", "fish_audio", "custom_http"}:
+            backend = self._source_backends.get(src_id)
+            if backend is None:
+                return None, 0.0, None, f"{src_name}: 后端未初始化"
+            if not backend.ready:
+                return None, 0.0, None, f"{src_name}: 缺少 API Key 或接口配置"
+            path, dur = await backend.synthesize(clean_text, emotion)
+            if path:
+                return path, dur, backend, ""
+            return None, 0.0, None, f"{src_name}: {backend.last_error or '合成失败'}"
+
+        if src_type == "gptsovits":
+            if source.get("api_base"):
+                import os as _os
+
+                _os.environ["GPTSOVITS_BASE"] = str(source["api_base"])
+            if allow_gpt_probe and self.role_tts_config:
+                prev_enabled = self.enabled
+                try:
+                    self.enabled = True
+                    self.probe_role_tts()
+                finally:
+                    self.enabled = prev_enabled
+            if self.gpt and getattr(self.gpt, "ready", False):
+                text_to_speak = clean_text
+                if (
+                    TTS_AUTO_TRANSLATE
+                    and len(clean_text) > 1
+                    and self._current_prompt_lang() in {"ja", "jp", "japanese"}
+                ):
+                    jp = await self._translate_to_jp(clean_text)
+                    if jp and len(jp) > 1:
+                        text_to_speak = jp
+                path, dur = await self.gpt.synthesize(text_to_speak, emotion)
+                if path:
+                    return path, dur, self.gpt, ""
+                return None, 0.0, None, f"{src_name}: GPT-SoVITS 合成失败"
+            return None, 0.0, None, f"{src_name}: {self._last_probe_error or 'GPT-SoVITS 服务未运行'}"
+
+        return None, 0.0, None, f"{src_name}: 未知来源类型 {src_type}"
+
+    async def _synthesize_via_sources_chain(
+        self,
+        clean_text: str,
+        emotion: Optional[str] = None,
+        *,
+        source_id: Optional[str] = None,
+    ) -> tuple[Optional[str], float, Optional[object]]:
+        self._last_source_error = ""
+        if source_id:
+            target = next((s for s in self.sources if s["id"] == source_id), None)
+            if target is None:
+                self._last_source_error = f"未找到指定 TTS 来源: {source_id}"
+                return None, 0.0, None
+            path, dur, backend, err = await self._synthesize_from_source(
+                target, clean_text, emotion
+            )
+            if path:
+                self._last_used_source = target["name"]
+                return path, dur, backend
+            self._last_source_error = err
+            return None, 0.0, None
+
+        errors: list[str] = []
+        enabled_list = [s for s in self.sources if s.get("enabled")]
+        if not enabled_list:
+            self._last_source_error = "当前没有启用的 TTS 来源"
+            return None, 0.0, None
+
+        for src in enabled_list:
+            path, dur, backend, err = await self._synthesize_from_source(
+                src, clean_text, emotion
+            )
+            if path:
+                self._last_used_source = src["name"]
+                self._last_fallback_reason = "；".join(errors) if errors else ""
+                return path, dur, backend
+            if err:
+                errors.append(err)
+        self._last_source_error = "；".join(errors) or "所有已启用的 TTS 来源均合成失败"
+        return None, 0.0, None
+
     def apply_provider_config(self, cfg: Optional[dict] = None) -> dict:
         """Hot-apply user-selected TTS provider & model configuration."""
         raw = dict(cfg) if isinstance(cfg, dict) else {}
@@ -382,14 +557,16 @@ class TTSRouter:
             "enabled": enabled,
             "provider": provider,
             "backend": backend,
-            "display": "edge(fallback)" if fallback else backend,
+            "display": self._last_used_source or ("edge(fallback)" if fallback else backend),
             "gpt_ready": gpt_ready,
             "cloud_ready": cloud_ready,
-            "cloud_error": str(getattr(self.cloud, "last_error", "") or ""),
+            "cloud_error": str(self._last_source_error or getattr(self.cloud, "last_error", "") or ""),
+            "last_used_source": self._last_used_source,
+            "enabled_sources_count": sum(1 for s in self.sources if s.get("enabled")),
             "edge_voice": str(getattr(self.edge, "voice", "") or ""),
             "edge_rate": str(getattr(self.edge, "rate", "+0%") or "+0%"),
-            "reason": self._last_fallback_reason if fallback else "",
-            "last_error": self._last_probe_error,
+            "reason": self._last_fallback_reason if (fallback or self._last_fallback_reason) else "",
+            "last_error": self._last_source_error or self._last_probe_error,
             "last_probe_at": self._last_probe_at,
         }
 
@@ -466,12 +643,19 @@ Output:
         emotion: Optional[str] = None,
         *,
         ignore_desktop_mute: bool = False,
+        source_id: Optional[str] = None,
     ) -> tuple[Optional[str], float]:
         if not self.enabled and not ignore_desktop_mute:
             return None, 0.0
         clean = self._sanitize_tts_text(text)
         if not clean:
             return None, 0.0
+
+        if self.sources:
+            path, duration, _backend = await self._synthesize_via_sources_chain(
+                clean, emotion, source_id=source_id
+            )
+            return path, duration
 
         provider = str((self.provider_config or {}).get("provider") or "auto").strip().lower()
 
@@ -679,44 +863,53 @@ Output:
                     audio_path = None
                     duration = 0.0
                     backend = None
-                    provider = str((self.provider_config or {}).get("provider") or "auto").strip().lower()
-
-                    # 尝试云端 TTS
-                    if (
-                        provider in {"openai_compatible", "fish_audio"}
-                        and self.cloud
-                        and self.cloud.ready
-                    ):
-                        path, dur = await self.cloud.synthesize(seg, item.emotion)
-                        if path:
-                            audio_path = path
-                            duration = dur
-                            backend = self.cloud
-                        else:
-                            self._last_fallback_reason = self.cloud.last_error or "云端TTS合成失败"
-
-                    # 尝试 GPT
-                    if not audio_path and provider in {"auto", "gptsovits"} and self.gpt and self._active == "gpt":
-                        path, dur = await self.gpt.synthesize(
-                            text_to_speak, item.emotion
+                    if self.sources:
+                        path, dur, used_backend = await self._synthesize_via_sources_chain(
+                            seg, item.emotion
                         )
-                        if path:
+                        if path and used_backend is not None:
                             audio_path = path
                             duration = dur
-                            backend = self.gpt
-                        else:
-                            self._switch_to("edge", "GPT生成失败")
-                            text_to_speak = seg  # 回退中文
+                            backend = used_backend
+                    else:
+                        provider = str((self.provider_config or {}).get("provider") or "auto").strip().lower()
 
-                    # 尝试 Edge
-                    if not audio_path and (not self._interrupt_event.is_set()):
-                        if self._active != "edge":
-                            self._switch_to("edge")
-                        path, dur = await self.edge.synthesize(seg)  # Edge读中文
-                        if path:
-                            audio_path = path
-                            duration = dur
-                            backend = self.edge
+                        # 尝试云端 TTS
+                        if (
+                            provider in {"openai_compatible", "fish_audio"}
+                            and self.cloud
+                            and self.cloud.ready
+                        ):
+                            path, dur = await self.cloud.synthesize(seg, item.emotion)
+                            if path:
+                                audio_path = path
+                                duration = dur
+                                backend = self.cloud
+                            else:
+                                self._last_fallback_reason = self.cloud.last_error or "云端TTS合成失败"
+
+                        # 尝试 GPT
+                        if not audio_path and provider in {"auto", "gptsovits"} and self.gpt and self._active == "gpt":
+                            path, dur = await self.gpt.synthesize(
+                                text_to_speak, item.emotion
+                            )
+                            if path:
+                                audio_path = path
+                                duration = dur
+                                backend = self.gpt
+                            else:
+                                self._switch_to("edge", "GPT生成失败")
+                                text_to_speak = seg  # 回退中文
+
+                        # 尝试 Edge
+                        if not audio_path and (not self._interrupt_event.is_set()):
+                            if self._active != "edge":
+                                self._switch_to("edge")
+                            path, dur = await self.edge.synthesize(seg)  # Edge读中文
+                            if path:
+                                audio_path = path
+                                duration = dur
+                                backend = self.edge
 
                     # 健康上报：合成成功或失败（用户主动打断不算失败）
                     if audio_path:

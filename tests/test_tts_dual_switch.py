@@ -83,3 +83,83 @@ def test_fish_audio_endpoint_resolution():
     )
     assert fish.ready is True
     assert fish._resolve_endpoint() == "https://api.fish.audio/v1/tts"
+
+
+def test_ordered_tts_sources_priority_skip_disabled_and_fallback():
+    router = _make_router()
+    router.enabled = False
+    router.edge.synthesize = AsyncMock(return_value=("edge_ok.mp3", 1.1))
+
+    router.apply_sources_config(
+        [
+            {
+                "id": "disabled_first",
+                "name": "停用的第一来源",
+                "type": "openai_compatible",
+                "enabled": False,
+                "api_base": "https://api.siliconflow.cn/v1",
+                "api_key": "sk-1",
+                "model": "FunAudioLLM/CosyVoice2-0.5B",
+            },
+            {
+                "id": "cloud_primary",
+                "name": "主云端来源",
+                "type": "fish_audio",
+                "enabled": True,
+                "api_base": "https://api.fish.audio",
+                "api_key": "fa-1",
+                "model": "s1",
+                "voice": "ref-abc",
+            },
+            {
+                "id": "edge_fallback",
+                "name": "Edge 兜底",
+                "type": "edge",
+                "enabled": True,
+                "voice": "zh-CN-XiaoyiNeural",
+                "rate": "+0%",
+            },
+        ]
+    )
+    router._source_backends["disabled_first"].synthesize = AsyncMock(
+        side_effect=AssertionError("disabled source must not be called")
+    )
+    router._source_backends["cloud_primary"].synthesize = AsyncMock(
+        return_value=("fish_ok.mp3", 2.0)
+    )
+
+    # 1. Uses first enabled source (#2)
+    path, dur = asyncio.run(router.synthesize_once("测试顺序", ignore_desktop_mute=True))
+    assert path == "fish_ok.mp3" and dur == 2.0
+    assert router.tts_status()["last_used_source"] == "主云端来源"
+
+    # 2. When #2 fails, automatically falls back to #3 (Edge)
+    router._source_backends["cloud_primary"].synthesize = AsyncMock(return_value=(None, 0.0))
+    router._source_backends["cloud_primary"].last_error = "HTTP 429"
+    path2, dur2 = asyncio.run(router.synthesize_once("测试回退", ignore_desktop_mute=True))
+    assert path2 == "edge_ok.mp3" and dur2 == 1.1
+    assert router.tts_status()["last_used_source"] == "Edge 兜底"
+    assert "HTTP 429" in router.tts_status()["reason"]
+
+    # 3. Single-source test targets only the requested source_id
+    path3, _ = asyncio.run(
+        router.synthesize_once("单源测试", ignore_desktop_mute=True, source_id="cloud_primary")
+    )
+    assert path3 is None
+    assert "HTTP 429" in router.tts_status()["last_error"]
+
+
+def test_custom_http_template_rendering():
+    custom = CloudTTS(
+        provider="custom_http",
+        api_base="http://127.0.0.1:8000/tts",
+        voice="tomori",
+        body_template='{"text": "{text}", "speaker": "{voice}", "emo": "{emotion}"}',
+    )
+    assert custom.ready is True
+    rendered = custom._render_custom_template(
+        {"text": "{text}", "speaker": "{voice}", "emo": "{emotion}"},
+        {"text": "你好", "voice": "tomori", "emotion": "happy"},
+    )
+    assert rendered == {"text": "你好", "speaker": "tomori", "emo": "happy"}
+

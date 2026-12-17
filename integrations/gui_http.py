@@ -3906,18 +3906,19 @@ class GuiHttpServer:
         sample_text = str(
             payload.get("text") or "你好呀，这是当前语音合成模型的测试声音。"
         ).strip()[:120]
+        source_id = str(payload.get("source_id") or "").strip() or None
         if not sample_text:
             return self._json_response({"ok": False, "error": "empty_text"}, status=400)
         t0 = time.monotonic()
         audio_path = None
         try:
             audio_path, duration = await tts_obj.synthesize_once(
-                sample_text, ignore_desktop_mute=True
+                sample_text, ignore_desktop_mute=True, source_id=source_id
             )
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             if not audio_path or not os.path.isfile(audio_path):
                 status = tts_obj.tts_status() if hasattr(tts_obj, "tts_status") else {}
-                err = status.get("cloud_error") or status.get("reason") or "语音合成未返回音频"
+                err = status.get("last_error") or status.get("cloud_error") or status.get("reason") or "语音合成未返回音频"
                 return self._json_response({"ok": False, "error": str(err)}, status=502)
             import base64 as _base64
 
@@ -3935,7 +3936,7 @@ class GuiHttpServer:
                         "elapsed_ms": elapsed_ms,
                         "size_bytes": len(raw),
                         "provider": status.get("provider") or "auto",
-                        "backend": status.get("backend") or "edge",
+                        "backend": status.get("last_used_source") or status.get("backend") or "edge",
                         "reason": status.get("reason") or "",
                     },
                 }

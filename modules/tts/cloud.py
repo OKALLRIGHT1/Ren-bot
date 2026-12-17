@@ -5,6 +5,7 @@ and delegates Live2D playback to the shared EdgeTTS player implementation.
 """
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from typing import Any, Optional, Tuple
@@ -36,6 +37,9 @@ class CloudTTS:
         speed: float = 1.0,
         max_chars: int = 250,
         timeout_sec: float = 25.0,
+        method: str = "POST",
+        headers_json: str = "",
+        body_template: str = "",
         player_delegate: Any = None,
     ):
         self.provider = str(provider or "openai_compatible").strip().lower()
@@ -43,6 +47,11 @@ class CloudTTS:
         self.api_key = str(api_key or "").strip()
         self.model = str(model or "").strip()
         self.voice = str(voice or "").strip()
+        self.method = str(method or "POST").strip().upper()
+        if self.method not in {"POST", "GET"}:
+            self.method = "POST"
+        self.headers_json = str(headers_json or "").strip()
+        self.body_template = str(body_template or "").strip()
         try:
             self.speed = max(0.5, min(2.0, float(speed or 1.0)))
         except Exception:
@@ -54,6 +63,8 @@ class CloudTTS:
 
     @property
     def ready(self) -> bool:
+        if self.provider == "custom_http":
+            return bool(self.api_base)
         if not self.api_key:
             return False
         if self.provider == "fish_audio":
@@ -84,6 +95,8 @@ class CloudTTS:
         return max(1.2, min(25.0, len(text) / 5.0))
 
     def _resolve_endpoint(self) -> str:
+        if self.provider == "custom_http":
+            return self.api_base
         if self.provider == "fish_audio":
             base = self.api_base or "https://api.fish.audio"
             if base.endswith("/v1/tts") or base.endswith("/tts"):
@@ -98,27 +111,80 @@ class CloudTTS:
             return f"{base}/audio/speech"
         return f"{base}/v1/audio/speech"
 
+    def _render_custom_template(self, obj: Any, values: dict[str, Any]) -> Any:
+        if isinstance(obj, str):
+            out = obj
+            for k, v in values.items():
+                out = out.replace("{" + k + "}", str(v))
+            return out
+        if isinstance(obj, list):
+            return [self._render_custom_template(item, values) for item in obj]
+        if isinstance(obj, dict):
+            return {k: self._render_custom_template(v, values) for k, v in obj.items()}
+        return obj
+
     async def synthesize(
         self, text: str, emotion: Optional[str] = None
     ) -> Tuple[Optional[str], float]:
-        del emotion
         self.last_error = ""
         clean = self._clip(text)
         if not clean:
             return None, 0.0
-        if not self.api_key:
+        if self.provider != "custom_http" and not self.api_key:
             self.last_error = "未配置云端 TTS API Key"
+            return None, 0.0
+        if not self.api_base and self.provider == "custom_http":
+            self.last_error = "未配置自定义 TTS 接口 URL"
             return None, 0.0
 
         url = self._resolve_endpoint()
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        if self.provider == "fish_audio":
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.headers_json:
+            try:
+                extra_headers = json.loads(self.headers_json)
+                if isinstance(extra_headers, dict):
+                    for hk, hv in extra_headers.items():
+                        headers[str(hk)] = str(hv)
+            except Exception as exc:
+                self.last_error = f"自定义 Headers JSON 无效: {exc}"
+                return None, 0.0
+
+        params: Optional[dict[str, str]] = None
+        body: Optional[dict[str, Any]] = None
+        if self.provider == "custom_http":
+            tpl_values = {
+                "text": clean,
+                "voice": self.voice,
+                "model": self.model,
+                "emotion": str(emotion or "neutral"),
+                "speed": self.speed,
+            }
+            if self.method == "GET":
+                params = {"text": clean}
+                if self.voice:
+                    params["voice"] = self.voice
+                if self.model:
+                    params["model"] = self.model
+                headers.pop("Content-Type", None)
+            elif self.body_template:
+                try:
+                    parsed = json.loads(self.body_template)
+                    body = self._render_custom_template(parsed, tpl_values)
+                except Exception as exc:
+                    self.last_error = f"自定义 Body JSON 模板无效: {exc}"
+                    return None, 0.0
+            else:
+                body = {"text": clean}
+                if self.voice:
+                    body["voice"] = self.voice
+                if self.model:
+                    body["model"] = self.model
+        elif self.provider == "fish_audio":
             if self.model:
                 headers["model"] = self.model
-            body: dict[str, Any] = {
+            body = {
                 "text": clean,
                 "format": "mp3",
             }
@@ -140,7 +206,14 @@ class CloudTTS:
         try:
             timeout = aiohttp.ClientTimeout(total=self.timeout_sec)
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, headers=headers, json=body) as resp:
+                req_kwargs: dict[str, Any] = {"headers": headers}
+                if self.method == "GET" and self.provider == "custom_http":
+                    req_kwargs["params"] = params
+                    ctx = session.get(url, **req_kwargs)
+                else:
+                    req_kwargs["json"] = body
+                    ctx = session.post(url, **req_kwargs)
+                async with ctx as resp:
                     raw = await resp.read()
                     if resp.status >= 400:
                         detail = raw.decode("utf-8", errors="ignore").strip()[:240]
@@ -158,6 +231,14 @@ class CloudTTS:
                         except OSError:
                             pass
                         return None, 0.0
+                    # Detect WAV header and rename extension so playback & MIME detection stay accurate
+                    if raw[:4] == b"RIFF":
+                        wav_path = out_path[:-4] + ".wav"
+                        try:
+                            os.remove(out_path)
+                        except OSError:
+                            pass
+                        out_path = wav_path
                     with open(out_path, "wb") as fp:
                         fp.write(raw)
             duration = self._estimate_duration_sec(out_path, clean)
