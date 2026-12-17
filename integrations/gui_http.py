@@ -3919,10 +3919,12 @@ class GuiHttpServer:
                 status = tts_obj.tts_status() if hasattr(tts_obj, "tts_status") else {}
                 err = status.get("cloud_error") or status.get("reason") or "语音合成未返回音频"
                 return self._json_response({"ok": False, "error": str(err)}, status=502)
+            import base64 as _base64
+
             raw = Path(audio_path).read_bytes()
             ext = Path(audio_path).suffix.lower()
             mime = "audio/wav" if ext == ".wav" else "audio/mpeg"
-            b64 = base64.b64encode(raw).decode("ascii")
+            b64 = _base64.b64encode(raw).decode("ascii")
             status = tts_obj.tts_status() if hasattr(tts_obj, "tts_status") else {}
             return self._json_response(
                 {
