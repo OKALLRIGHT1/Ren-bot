@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Callable, Awaitable
 
+from modules.tts.cloud import CloudTTS
 from modules.tts.edge import EdgeTTS
 from modules.state_machine import AgentStateMachine, AgentState
 from modules.tts.stream_utils import StreamSentenceBuffer
@@ -121,6 +122,8 @@ class TTSRouter:
         )
 
         self.gpt = None
+        self.cloud: Optional[CloudTTS] = None
+        self.provider_config: dict = {"provider": "auto"}
         self._active = "edge"
         self.role_tts_config = {}
         self._probe_interval_sec = 300.0
@@ -246,13 +249,80 @@ class TTSRouter:
             return
         self._active = backend
         if self.verbose:
-            print(
-                f"🔁 [TTS] 切换后端 -> {'GPT-SoVITS' if backend == 'gpt' else 'Edge-TTS'} ({reason})"
+            label = {
+                "gpt": "GPT-SoVITS",
+                "cloud": f"Cloud-TTS({(self.provider_config or {}).get('provider', 'cloud')})",
+                "edge": "Edge-TTS",
+            }.get(backend, backend)
+            print(f"🔁 [TTS] 切换后端 -> {label} ({reason})")
+
+    def apply_provider_config(self, cfg: Optional[dict] = None) -> dict:
+        """Hot-apply user-selected TTS provider & model configuration."""
+        raw = dict(cfg) if isinstance(cfg, dict) else {}
+        provider = str(raw.get("provider") or "auto").strip().lower()
+        if provider not in {"auto", "edge", "openai_compatible", "fish_audio", "gptsovits"}:
+            provider = "auto"
+        self.provider_config = dict(raw, provider=provider)
+
+        edge_voice = str(raw.get("edge_voice") or "").strip()
+        if edge_voice:
+            self.edge.voice = edge_voice
+        edge_rate = str(raw.get("edge_rate") or "").strip()
+        if edge_rate:
+            self.edge.rate = edge_rate
+
+        if provider in {"openai_compatible", "fish_audio"}:
+            default_base = (
+                "https://api.fish.audio"
+                if provider == "fish_audio"
+                else "https://api.siliconflow.cn/v1"
             )
+            default_model = (
+                "s1" if provider == "fish_audio" else "FunAudioLLM/CosyVoice2-0.5B"
+            )
+            self.cloud = CloudTTS(
+                provider=provider,
+                api_base=str(raw.get("cloud_api_base") or default_base).strip(),
+                api_key=str(raw.get("cloud_api_key") or "").strip(),
+                model=str(raw.get("cloud_model") or default_model).strip(),
+                voice=str(raw.get("cloud_voice") or "").strip(),
+                speed=float(raw.get("cloud_speed") or 1.0),
+                max_chars=getattr(self.edge, "max_chars", 250),
+                player_delegate=self.edge,
+            )
+            if self.cloud.ready:
+                self._switch_to("cloud", f"已切换至云端 TTS ({provider})")
+            else:
+                self._switch_to("edge", "云端 TTS 未填写 API Key，暂用 Edge-TTS")
+        else:
+            self.cloud = None
+            if provider == "edge":
+                self._switch_to("edge", "已指定 Edge-TTS")
+            elif provider in {"auto", "gptsovits"}:
+                gpt_base = str(raw.get("gpt_api_base") or "").strip()
+                if gpt_base:
+                    import os as _os
+
+                    _os.environ["GPTSOVITS_BASE"] = gpt_base
+                if self.role_tts_config:
+                    self.apply_role_tts_config(self.role_tts_config)
+                elif provider == "auto":
+                    self._switch_to("edge", "等待角色 TTS 配置")
+        return self.tts_status()
 
     def apply_role_tts_config(self, cfg: Optional[dict] = None):
         cfg = cfg if isinstance(cfg, dict) else {}
         self.role_tts_config = cfg
+        provider = str((self.provider_config or {}).get("provider") or "auto").strip().lower()
+        if provider in {"openai_compatible", "fish_audio"}:
+            if self.cloud and self.cloud.ready:
+                self._switch_to("cloud", f"云端 TTS ({provider})")
+            else:
+                self._switch_to("edge", "云端 TTS 未就绪")
+            return
+        if provider == "edge":
+            self._switch_to("edge", "已指定 Edge-TTS")
+            return
         if not self.enabled:
             self._last_probe_at = 0.0
             self._switch_to("edge", "语音已关闭")
@@ -298,15 +368,26 @@ class TTSRouter:
 
     def tts_status(self) -> dict:
         cfg = self.role_tts_config if isinstance(self.role_tts_config, dict) else {}
+        provider = str((self.provider_config or {}).get("provider") or "auto").strip().lower()
         enabled = bool(cfg.get("enabled"))
         gpt_ready = bool(self.gpt and getattr(self.gpt, "ready", False))
+        cloud_ready = bool(self.cloud and self.cloud.ready)
         backend = self._active
-        fallback = enabled and backend != "gpt"
+        fallback = (
+            provider in {"auto", "gptsovits"} and enabled and backend != "gpt"
+        ) or (
+            provider in {"openai_compatible", "fish_audio"} and backend != "cloud"
+        )
         return {
             "enabled": enabled,
+            "provider": provider,
             "backend": backend,
             "display": "edge(fallback)" if fallback else backend,
             "gpt_ready": gpt_ready,
+            "cloud_ready": cloud_ready,
+            "cloud_error": str(getattr(self.cloud, "last_error", "") or ""),
+            "edge_voice": str(getattr(self.edge, "voice", "") or ""),
+            "edge_rate": str(getattr(self.edge, "rate", "+0%") or "+0%"),
             "reason": self._last_fallback_reason if fallback else "",
             "last_error": self._last_probe_error,
             "last_probe_at": self._last_probe_at,
@@ -380,32 +461,48 @@ Output:
     # ==================== 接口逻辑 ====================
 
     async def synthesize_once(
-        self, text: str, emotion: Optional[str] = None
+        self,
+        text: str,
+        emotion: Optional[str] = None,
+        *,
+        ignore_desktop_mute: bool = False,
     ) -> tuple[Optional[str], float]:
-        if not self.enabled:
+        if not self.enabled and not ignore_desktop_mute:
             return None, 0.0
         clean = self._sanitize_tts_text(text)
         if not clean:
             return None, 0.0
 
-        self.probe_role_tts()
-        text_to_speak = clean
-        if (
-            self.gpt
-            and self._active == "gpt"
-            and TTS_AUTO_TRANSLATE
-            and len(clean) > 1
-            and self._current_prompt_lang() in {"ja", "jp", "japanese"}
-        ):
-            jp = await self._translate_to_jp(clean)
-            if jp and len(jp) > 1:
-                text_to_speak = jp
+        provider = str((self.provider_config or {}).get("provider") or "auto").strip().lower()
 
-        if self.gpt and self._active == "gpt":
-            path, duration = await self.gpt.synthesize(text_to_speak, emotion)
+        if provider in {"openai_compatible", "fish_audio"} and self.cloud and self.cloud.ready:
+            path, duration = await self.cloud.synthesize(clean, emotion)
             if path:
                 return path, duration
-            self._switch_to("edge", "GPT外发合成失败")
+            self._last_fallback_reason = self.cloud.last_error or "云端 TTS 合成失败"
+
+        if provider == "edge":
+            return await self.edge.synthesize(clean)
+
+        if self.enabled or provider == "gptsovits":
+            self.probe_role_tts()
+            text_to_speak = clean
+            if (
+                self.gpt
+                and self._active == "gpt"
+                and TTS_AUTO_TRANSLATE
+                and len(clean) > 1
+                and self._current_prompt_lang() in {"ja", "jp", "japanese"}
+            ):
+                jp = await self._translate_to_jp(clean)
+                if jp and len(jp) > 1:
+                    text_to_speak = jp
+
+            if self.gpt and self._active == "gpt":
+                path, duration = await self.gpt.synthesize(text_to_speak, emotion)
+                if path:
+                    return path, duration
+                self._switch_to("edge", "GPT外发合成失败")
 
         return await self.edge.synthesize(clean)
 
@@ -582,9 +679,24 @@ Output:
                     audio_path = None
                     duration = 0.0
                     backend = None
+                    provider = str((self.provider_config or {}).get("provider") or "auto").strip().lower()
+
+                    # 尝试云端 TTS
+                    if (
+                        provider in {"openai_compatible", "fish_audio"}
+                        and self.cloud
+                        and self.cloud.ready
+                    ):
+                        path, dur = await self.cloud.synthesize(seg, item.emotion)
+                        if path:
+                            audio_path = path
+                            duration = dur
+                            backend = self.cloud
+                        else:
+                            self._last_fallback_reason = self.cloud.last_error or "云端TTS合成失败"
 
                     # 尝试 GPT
-                    if self.gpt and self._active == "gpt":
+                    if not audio_path and provider in {"auto", "gptsovits"} and self.gpt and self._active == "gpt":
                         path, dur = await self.gpt.synthesize(
                             text_to_speak, item.emotion
                         )

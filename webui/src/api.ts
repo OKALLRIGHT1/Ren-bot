@@ -1043,6 +1043,20 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) }
     ),
 
+  // TTS configuration & test
+  getTtsConfig: () =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>("/gui/tts/config"),
+  saveTtsConfig: (payload: Record<string, unknown>) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>(
+      "/gui/tts/config",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  testTts: (text?: string) =>
+    reqJson<{ ok: boolean; data?: Record<string, unknown>; error?: string }>(
+      "/gui/tts/test",
+      { method: "POST", body: JSON.stringify(text ? { text } : {}) }
+    ),
+
   // Memory Center
   listCoreMemory: (category = "", person = "", keyword = "") => {
     const q = new URLSearchParams();

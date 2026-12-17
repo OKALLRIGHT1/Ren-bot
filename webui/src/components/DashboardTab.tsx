@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Activity,
   BellOff,
@@ -10,8 +10,11 @@ import {
   Heart,
   HeartPulse,
   Layers,
+  MessageCircle,
   Puzzle,
   Sparkles,
+  Volume2,
+  VolumeX,
   Zap,
   AlertTriangle,
   ArrowRight,
@@ -66,6 +69,26 @@ export const DashboardTab: React.FC<Props> = ({
   const { kpi, health, model_health, recent_failures, companion, system } = overview;
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState("");
+  const [desktopTts, setDesktopTts] = useState(false);
+  const [qqVoice, setQqVoice] = useState(false);
+  const [qqVoiceProb, setQqVoiceProb] = useState(5);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .getRuntimeStatus()
+      .then((res) => {
+        if (!alive || !res.ok || !res.data) return;
+        const comp = (res.data.companion_state as Record<string, unknown>) || {};
+        setDesktopTts(Boolean(comp.tts));
+        setQqVoice(Boolean(comp.qq_voice));
+        setQqVoiceProb(Number(comp.qq_voice_probability ?? 5));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [overview]);
 
   const charName = companion.active_character?.name || "Suzu";
   const currentCostume = companion.active_character?.current_costume || "";
@@ -194,6 +217,62 @@ export const DashboardTab: React.FC<Props> = ({
 
           {/* Quick Control Pills */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction("tts");
+                try {
+                  const next = !desktopTts;
+                  const res = await api.runCompanionAction({ action: "tts", enabled: next });
+                  if (res.ok) {
+                    setDesktopTts(next);
+                    setToast(next ? "🔊 已开启桌面 Live2D 语音" : "🔇 已静音桌面 Live2D 语音（不影响 QQ 语音）");
+                    onRefresh();
+                  } else {
+                    setToast(`操作失败：${res.error || "未知错误"}`);
+                  }
+                } finally {
+                  setBusyAction(null);
+                  window.setTimeout(() => setToast(""), 4000);
+                }
+              }}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition ${
+                desktopTts ? "badge-ok" : "soft-panel text-sub hover:text-main"
+              }`}
+              title="仅控制本地 Live2D 桌宠语音播报，与 QQ 线上语音独立"
+            >
+              {desktopTts ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              {desktopTts ? "桌面语音：开" : "桌面语音：关"}
+            </button>
+
+            <button
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction("qq_voice");
+                try {
+                  const next = !qqVoice;
+                  const res = await api.runCompanionAction({ action: "qq_voice", enabled: next });
+                  if (res.ok) {
+                    setQqVoice(next);
+                    setToast(res.message || (next ? "🐧 已开启 QQ 线上语音回复" : "🐧 已关闭 QQ 线上语音回复"));
+                    onRefresh();
+                  } else {
+                    setToast(`操作失败：${res.error || "未知错误"}`);
+                  }
+                } finally {
+                  setBusyAction(null);
+                  window.setTimeout(() => setToast(""), 4000);
+                }
+              }}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition ${
+                qqVoice ? "badge-ok" : "soft-panel text-sub hover:text-main"
+              }`}
+              title="独立控制 QQ 线上语音回复（不受桌面静音影响）"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              {qqVoice ? `QQ 语音：开 (${qqVoiceProb}%)` : "QQ 语音：关"}
+            </button>
+
             <button
               disabled={busyAction !== null}
               onClick={() =>

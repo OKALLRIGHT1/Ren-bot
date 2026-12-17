@@ -934,9 +934,26 @@ class GuiHttpServer:
                 if active_id
                 else active.get("current_costume") or ""
             ).strip()
+            qq_voice_enabled = False
+            qq_voice_prob = 5
+            tts_provider = "auto"
+            tts_backend = "edge"
+            if self.app_ref is not None and hasattr(self.app_ref, "get_tts_settings_snapshot"):
+                try:
+                    tts_snap = self.app_ref.get_tts_settings_snapshot()
+                    qq_voice_enabled = bool(tts_snap.get("qq_voice_reply_enabled", False))
+                    qq_voice_prob = int(tts_snap.get("qq_voice_reply_probability", 5) or 0)
+                    tts_provider = str(tts_snap.get("provider") or "auto")
+                    tts_backend = str((tts_snap.get("status") or {}).get("backend") or "edge")
+                except Exception:
+                    pass
             companion_state = {
                 "dnd": bool(getattr(runtime_config, "DND_MODE", False)),
                 "tts": bool(getattr(runtime_config, "TTS_ENABLED", False)),
+                "qq_voice": qq_voice_enabled,
+                "qq_voice_probability": qq_voice_prob,
+                "tts_provider": tts_provider,
+                "tts_backend": tts_backend,
                 "voice": bool(
                     getattr(getattr(self.app_ref, "voice_sensor", None), "running", False)
                 ),
@@ -2392,6 +2409,26 @@ class GuiHttpServer:
                 return self._json_response(
                     {"ok": True, "data": self._build_runtime_status()}
                 )
+            if action == "qq_voice":
+                enabled = bool(payload.get("enabled"))
+                prob = payload.get("probability")
+                fn = getattr(app_ref, "set_qq_voice_reply_enabled", None)
+                if not callable(fn):
+                    return self._json_response(
+                        {"ok": False, "error": "qq_voice_unavailable"}, status=409
+                    )
+                res_qq = fn(enabled, int(prob) if prob is not None else None)
+                return self._json_response(
+                    {
+                        "ok": True,
+                        "message": (
+                            f"已开启 QQ 线上语音回复（概率 {res_qq.get('probability', 5)}%）"
+                            if res_qq.get("enabled")
+                            else "已关闭 QQ 线上语音回复"
+                        ),
+                        "data": self._build_runtime_status(),
+                    }
+                )
             if action == "costume":
                 costume_name = str(
                     payload.get("costume") or payload.get("name") or ""
@@ -3835,6 +3872,81 @@ class GuiHttpServer:
             return self._json_response(result, status=self._meme_result_status(result))
         return self._json_response(result)
 
+    async def _handle_tts_config_get(self, _request: web.Request) -> web.Response:
+        app_ref = self.app_ref
+        if app_ref is None or not hasattr(app_ref, "get_tts_settings_snapshot"):
+            return self._json_response(
+                {"ok": False, "error": "tts_config_unavailable"}, status=503
+            )
+        return self._json_response({"ok": True, "data": app_ref.get_tts_settings_snapshot()})
+
+    async def _handle_tts_config_save(self, request: web.Request) -> web.Response:
+        app_ref = self.app_ref
+        if app_ref is None or not hasattr(app_ref, "save_tts_settings"):
+            return self._json_response(
+                {"ok": False, "error": "tts_config_unavailable"}, status=503
+            )
+        payload = await self._read_payload(request)
+        try:
+            saved = app_ref.save_tts_settings(payload)
+            return self._json_response(
+                {"ok": True, "data": saved, "runtime": self._build_runtime_status()}
+            )
+        except Exception as exc:
+            return self._json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def _handle_tts_test(self, request: web.Request) -> web.Response:
+        app_ref = self.app_ref
+        tts_obj = getattr(app_ref, "tts", None) if app_ref is not None else None
+        if tts_obj is None:
+            return self._json_response(
+                {"ok": False, "error": "tts_not_initialized"}, status=503
+            )
+        payload = await self._read_payload(request)
+        sample_text = str(
+            payload.get("text") or "你好呀，这是当前语音合成模型的测试声音。"
+        ).strip()[:120]
+        if not sample_text:
+            return self._json_response({"ok": False, "error": "empty_text"}, status=400)
+        t0 = time.monotonic()
+        audio_path = None
+        try:
+            audio_path, duration = await tts_obj.synthesize_once(
+                sample_text, ignore_desktop_mute=True
+            )
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            if not audio_path or not os.path.isfile(audio_path):
+                status = tts_obj.tts_status() if hasattr(tts_obj, "tts_status") else {}
+                err = status.get("cloud_error") or status.get("reason") or "语音合成未返回音频"
+                return self._json_response({"ok": False, "error": str(err)}, status=502)
+            raw = Path(audio_path).read_bytes()
+            ext = Path(audio_path).suffix.lower()
+            mime = "audio/wav" if ext == ".wav" else "audio/mpeg"
+            b64 = base64.b64encode(raw).decode("ascii")
+            status = tts_obj.tts_status() if hasattr(tts_obj, "tts_status") else {}
+            return self._json_response(
+                {
+                    "ok": True,
+                    "data": {
+                        "audio_data_url": f"data:{mime};base64,{b64}",
+                        "duration_sec": round(float(duration or 0.0), 2),
+                        "elapsed_ms": elapsed_ms,
+                        "size_bytes": len(raw),
+                        "provider": status.get("provider") or "auto",
+                        "backend": status.get("backend") or "edge",
+                        "reason": status.get("reason") or "",
+                    },
+                }
+            )
+        except Exception as exc:
+            return self._json_response({"ok": False, "error": str(exc)}, status=500)
+        finally:
+            if audio_path:
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass
+
     async def _handle_asr_get(self, _request: web.Request) -> web.Response:
         result = self._asr_gui_service().get_settings()
         if not result.get("ok"):
@@ -4340,6 +4452,9 @@ class GuiHttpServer:
             self._api_path("/meme-pack/set-enabled"), self._handle_meme_set_enabled
         )
         app.router.add_post(self._api_path("/meme-pack/delete"), self._handle_meme_delete)
+        app.router.add_get(self._api_path("/tts/config"), self._handle_tts_config_get)
+        app.router.add_post(self._api_path("/tts/config"), self._handle_tts_config_save)
+        app.router.add_post(self._api_path("/tts/test"), self._handle_tts_test)
         app.router.add_post(
             self._api_path("/activity-ingest"), self._handle_activity_ingest
         )

@@ -806,7 +806,10 @@ class Live2DApplication:
         if not clean or self.tts is None:
             return None
         try:
-            path, _duration = await self.tts.synthesize_once(clean, emotion=emotion)
+            # QQ 线上语音回复独立于桌面 Live2D 静音开关，直接合成。
+            path, _duration = await self.tts.synthesize_once(
+                clean, emotion=emotion, ignore_desktop_mute=True
+            )
             return path
         except Exception as e:
             if self.logger:
@@ -1390,6 +1393,12 @@ class Live2DApplication:
             lip_sync_smooth_window=LIP_SYNC_SMOOTH_WINDOW,
         )
         self.tts.enabled = self.tts_enabled
+        try:
+            saved_tts_cfg = self._load_runtime_settings().get("tts_config")
+            if isinstance(saved_tts_cfg, dict) and saved_tts_cfg:
+                self.tts.apply_provider_config(saved_tts_cfg)
+        except Exception:
+            pass
         try:
             from modules.character_manager import character_manager
 
@@ -3793,6 +3802,120 @@ class Live2DApplication:
 
         if self.presenter:
             self.presenter.set_tts_enabled(enabled)
+
+        health = getattr(self, "runtime_health", None)
+        if health is not None and hasattr(health, "report"):
+            health.report(
+                "tts",
+                "healthy" if enabled else "disabled",
+                "桌面 TTS 已启用" if enabled else "桌面 TTS 已静音",
+            )
+
+    def _mask_secret(self, value: str) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        if len(raw) <= 8:
+            return "*" * len(raw)
+        return f"{raw[:4]}***{raw[-4:]}"
+
+    def set_qq_voice_reply_enabled(
+        self, enabled: bool, probability: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Toggle QQ online voice reply independently of desktop Live2D mute."""
+        settings = self._load_runtime_settings()
+        want_enabled = bool(enabled)
+        if probability is None:
+            prob = int(settings.get("napcat_voice_reply_probability", 5) or 0)
+            if want_enabled and prob <= 0:
+                prob = 10
+        else:
+            prob = max(0, min(100, int(probability)))
+        self._save_runtime_settings(
+            {
+                "napcat_voice_reply_enabled": want_enabled,
+                "napcat_voice_reply_probability": prob,
+            }
+        )
+        if self.chat_service is not None:
+            self.chat_service.configure_gateway_voice_reply(
+                enabled=want_enabled,
+                probability=prob,
+                renderer=self.render_gateway_voice_reply,
+            )
+        return {"enabled": want_enabled, "probability": prob}
+
+    def get_tts_settings_snapshot(self) -> Dict[str, Any]:
+        settings = self._load_runtime_settings()
+        raw_cfg = settings.get("tts_config")
+        cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+        api_key = str(cfg.get("cloud_api_key") or "").strip()
+        tts_obj = getattr(self, "tts", None)
+        status = tts_obj.tts_status() if tts_obj is not None and hasattr(tts_obj, "tts_status") else {}
+        edge_voice = str(cfg.get("edge_voice") or status.get("edge_voice") or VOICE_NAME)
+        edge_rate = str(cfg.get("edge_rate") or status.get("edge_rate") or TTS_RATE or "+0%")
+        return {
+            "desktop_tts_enabled": bool(self.tts_enabled),
+            "qq_voice_reply_enabled": bool(settings.get("napcat_voice_reply_enabled", False)),
+            "qq_voice_reply_probability": int(settings.get("napcat_voice_reply_probability", 5) or 0),
+            "provider": str(cfg.get("provider") or status.get("provider") or "auto"),
+            "edge_voice": edge_voice,
+            "edge_rate": edge_rate,
+            "cloud_api_base": str(cfg.get("cloud_api_base") or "https://api.siliconflow.cn/v1"),
+            "cloud_api_key_masked": self._mask_secret(api_key),
+            "has_cloud_api_key": bool(api_key),
+            "cloud_model": str(cfg.get("cloud_model") or "FunAudioLLM/CosyVoice2-0.5B"),
+            "cloud_voice": str(cfg.get("cloud_voice") or ""),
+            "cloud_speed": float(cfg.get("cloud_speed") or 1.0),
+            "gpt_api_base": str(cfg.get("gpt_api_base") or os.environ.get("GPTSOVITS_BASE", "")),
+            "status": status,
+        }
+
+    def save_tts_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        data = dict(payload or {})
+        settings = self._load_runtime_settings()
+        prev_cfg = settings.get("tts_config")
+        next_cfg = dict(prev_cfg) if isinstance(prev_cfg, dict) else {}
+
+        if "desktop_tts_enabled" in data:
+            self.set_tts_enabled(bool(data["desktop_tts_enabled"]))
+        if "qq_voice_reply_enabled" in data or "qq_voice_reply_probability" in data:
+            qq_enabled = (
+                bool(data["qq_voice_reply_enabled"])
+                if "qq_voice_reply_enabled" in data
+                else bool(settings.get("napcat_voice_reply_enabled", False))
+            )
+            qq_prob = (
+                int(data["qq_voice_reply_probability"])
+                if "qq_voice_reply_probability" in data and data["qq_voice_reply_probability"] is not None
+                else None
+            )
+            self.set_qq_voice_reply_enabled(qq_enabled, qq_prob)
+
+        if "provider" in data:
+            prov = str(data.get("provider") or "auto").strip().lower()
+            if prov in {"auto", "edge", "openai_compatible", "fish_audio", "gptsovits"}:
+                next_cfg["provider"] = prov
+        for key in ("edge_voice", "edge_rate", "cloud_api_base", "cloud_model", "cloud_voice", "gpt_api_base"):
+            if key in data:
+                next_cfg[key] = str(data.get(key) or "").strip()
+        if "cloud_speed" in data:
+            try:
+                next_cfg["cloud_speed"] = max(0.5, min(2.0, float(data.get("cloud_speed") or 1.0)))
+            except Exception:
+                next_cfg["cloud_speed"] = 1.0
+        if "cloud_api_key" in data:
+            incoming_key = str(data.get("cloud_api_key") or "").strip()
+            # Keep existing saved key if UI sends empty or masked placeholder; explicit clear via clear_cloud_api_key
+            if incoming_key and "***" not in incoming_key:
+                next_cfg["cloud_api_key"] = incoming_key
+        if data.get("clear_cloud_api_key"):
+            next_cfg["cloud_api_key"] = ""
+
+        self._save_runtime_settings({"tts_config": next_cfg})
+        if getattr(self, "tts", None) is not None and hasattr(self.tts, "apply_provider_config"):
+            self.tts.apply_provider_config(next_cfg)
+        return self.get_tts_settings_snapshot()
 
 
     def set_think_motion_enabled(self, enabled: bool):

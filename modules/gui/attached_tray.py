@@ -465,6 +465,8 @@ class AttachedTray(QtChatTrayApp):
         self._remote_avatar_data: Any = None
         self._remote_costumes: list[str] = []
         self._remote_current_costume: str = ""
+        self._remote_qq_voice: bool = False
+        self._remote_qq_voice_prob: int = 5
         self._remote_device_routing: Dict[str, Any] = {}
         self._restart_requested: bool = False
         self._remote_bridge: Optional[RemoteBrainBridge] = None
@@ -534,6 +536,11 @@ class AttachedTray(QtChatTrayApp):
                 self._peer_name = str(comp["character_name"])
             config.DND_MODE = bool(comp.get("dnd", False))
             config.TTS_ENABLED = bool(comp.get("tts", False))
+            self._remote_qq_voice = bool(comp.get("qq_voice", False))
+            try:
+                self._remote_qq_voice_prob = int(comp.get("qq_voice_probability", 5) or 0)
+            except Exception:
+                self._remote_qq_voice_prob = 5
             agent = getattr(self._chat, "device_agent", None)
             if agent is not None:
                 agent.set_dnd(config.DND_MODE)
@@ -640,7 +647,19 @@ class AttachedTray(QtChatTrayApp):
         config.TTS_ENABLED = bool(enabled)
         self._remote_bridge.send_companion_action_async(
             {"action": "tts", "enabled": bool(enabled)},
-            ok_message="已开启远程语音播报（由本机 Live2D 桌宠播放）" if enabled else "已关闭语音播报",
+            ok_message=(
+                "已开启桌面 Live2D 语音（QQ 线上语音独立控制）"
+                if enabled
+                else "已静音桌面 Live2D 语音（不影响 QQ 线上语音）"
+            ),
+        )
+
+    def _remote_toggle_qq_voice(self, enabled: bool) -> None:
+        if not self._remote_bridge:
+            return
+        self._remote_qq_voice = bool(enabled)
+        self._remote_bridge.send_companion_action_async(
+            {"action": "qq_voice", "enabled": bool(enabled)},
         )
 
     def _client_toggle_voice(self, enabled: bool) -> None:
@@ -885,6 +904,20 @@ class AttachedTray(QtChatTrayApp):
             menu.addAction("🌐 打开 Web 控制台", self._open_remote_webui)
         if self._remote_bridge is not None:
             menu.addAction("🩺 运行健康中心", self._on_runtime_health_clicked)
+            tts_menu = menu.addMenu("🔊 语音开关（桌面 / QQ 独立）")
+            act_desk_tts = tts_menu.addAction("🔊 桌面 Live2D 语音")
+            act_desk_tts.setCheckable(True)
+            act_desk_tts.setChecked(bool(config.TTS_ENABLED))
+            act_desk_tts.triggered.connect(self._remote_toggle_tts)
+            act_qq_tts = tts_menu.addAction(
+                f"🐧 QQ 线上语音回复（{self._remote_qq_voice_prob}%）"
+            )
+            act_qq_tts.setCheckable(True)
+            act_qq_tts.setChecked(bool(self._remote_qq_voice))
+            act_qq_tts.triggered.connect(self._remote_toggle_qq_voice)
+            if self._webui_url:
+                tts_menu.addSeparator()
+                tts_menu.addAction("🎛️ 在 Web 控制台配置 TTS 模型", self._open_remote_webui)
             if self._remote_costumes:
                 sub = menu.addMenu("👗 切换服装")
                 for name in self._remote_costumes:
